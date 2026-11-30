@@ -561,6 +561,7 @@ func tenantsFake(t *testing.T) *fakeKagent {
 		"Bearer alice": {"kagent", "org-acme"},
 		"Bearer bob":   {"kagent", "org-beta"},
 	}
+	f.organizations = map[string]string{"acme": "org-acme", "beta": "org-beta"}
 	return f
 }
 

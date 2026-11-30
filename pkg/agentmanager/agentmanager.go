@@ -7,8 +7,8 @@
 // The tool is reached by its aggregated name, the configured prefix joined
 // with the tool's own name (x_agent-manager_start_session).
 //
-// An organization's agent is started by the organization's name where the
-// installation's agent-manager takes it: the Starter's Target learns the
+// An organization's agent is started by the organization's name, which
+// agent-manager 4.0.0 and later take: the Starter's Target learns the
 // organization from agent-manager's list_organizations, as the person, once
 // for each start.
 package agentmanager
@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -47,7 +46,6 @@ type Starter struct {
 	tool              string
 	listOrganizations string
 	platform          []string
-	logger            *slog.Logger
 }
 
 var _ pkga2a.SessionStarter = (*Starter)(nil)
@@ -58,32 +56,24 @@ type Options struct {
 	// Agent there is no organization's, so its Session starts by namespace
 	// without asking agent-manager for the person's organizations.
 	PlatformNamespaces []string
-	// Logger logs a lookup of the organizations that failed; nil is
-	// slog.Default().
-	Logger *slog.Logger
 }
 
 // New returns a Starter that calls prefix + start_session through tools.
 func New(tools ToolCaller, prefix string, opts Options) *Starter {
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return &Starter{
 		tools:             tools,
 		tool:              prefix + toolStartSession,
 		listOrganizations: prefix + toolListOrganizations,
 		platform:          slices.Clone(opts.PlatformNamespaces),
-		logger:            logger,
 	}
 }
 
 // Target is how a start names the Agent namespace/name, asked as the person
-// bearer belongs to: the Agent of an organization by the organization's name
-// where agent-manager takes the organization (organizationOf), any other
-// Agent by its namespace. Its refusals are those of organizationOf.
+// bearer belongs to: the Agent of a platform namespace by its namespace, any
+// other Agent by the name of its organization (organizationOf). Its refusals
+// are those of organizationOf.
 func (s *Starter) Target(ctx context.Context, bearer, namespace, name string) (pkga2a.SessionTarget, error) {
-	organization, err := s.organizationOf(ctx, bearer, namespace)
+	organization, err := s.organizationOf(ctx, bearer, namespace, name)
 	if err != nil {
 		return pkga2a.SessionTarget{}, err
 	}
@@ -188,63 +178,56 @@ func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a
 }
 
 // organizationOf is the name of the organization whose Agent Platform
-// namespace namespace is, when the installation's agent-manager starts its
-// Sessions by the organization's name; "" starts the Session by namespace.
+// namespace namespace is, for the start of the Agent namespace/name; "" for a
+// platform namespace, which starts by namespace and asks nothing.
 //
 // The organizations are agent-manager's list_organizations, asked as the
-// person, never derived from the namespace's name. Its entries also tell the
-// two contracts apart: the agent-manager whose start_session takes
-// organization lists an organization by name and namespace alone, while the
-// one before it (AgentPlatformOrganizations, start_session by namespace)
-// lists each with its parent namespace. Nothing is cached: an organization
-// is looked up again for every Session start (the gateway's unnamed retry of
-// a start takes the start's Target), so a namespace that changed hands never
-// sends a start to another organization.
+// person, never derived from the namespace's name. Nothing is cached: an
+// organization is looked up again for every Session start (the gateway's
+// unnamed retry of a start takes the start's Target), so a namespace that
+// changed hands never sends a start to another organization.
 //
-// A platform namespace asks nothing. A lookup that does not answer starts by
-// namespace: that is the earlier contract's start, and the later one refuses
-// an organization's namespace given as namespace, so it never reaches another
-// Agent. Only a refused token and a sign-in muster asks for are returned,
-// since the start would meet them too.
-func (s *Starter) organizationOf(ctx context.Context, bearer, namespace string) (string, error) {
+// A lookup that does not answer, or whose answer lists no organization of the
+// person's with namespace, refuses the start with a
+// pkga2a.OrganizationLookupError: agent-manager takes namespace for its
+// platform namespaces only. A refused token and a sign-in muster asks for are
+// returned as the start would meet them.
+func (s *Starter) organizationOf(ctx context.Context, bearer, namespace, name string) (string, error) {
 	if namespace == "" || slices.Contains(s.platform, namespace) {
 		return "", nil
+	}
+	ref := namespace + "/" + name
+	unanswered := func(cause error) error {
+		return &pkga2a.OrganizationLookupError{Ref: ref, Reason: "the organization of the agent's namespace " + namespace + " could not be looked up at agent-manager", Cause: cause}
 	}
 	res, err := s.tools.CallTool(ctx, bearer, s.listOrganizations, nil)
 	switch {
 	case err != nil && tokenRefused(err):
 		return "", fmt.Errorf("%w: muster refused the caller's token for %s: %v", pkga2a.ErrNoIdentity, s.listOrganizations, err)
 	case err != nil:
-		s.logger.Warn("agentmanager: organizations unavailable, starting by namespace", "namespace", namespace, "error", err)
-		return "", nil
+		return "", unanswered(err)
 	case res.SignIn != nil:
 		return "", &pkga2a.ConnectRequiredError{SignIn: res.SignIn}
 	case callerUnauthenticated(res):
 		return "", &pkga2a.TokenRefusedError{Reason: res.Text}
 	case !res.Dispatched || res.IsError:
-		s.logger.Warn("agentmanager: organizations unavailable, starting by namespace", "namespace", namespace, "answer", res.Text)
-		return "", nil
+		return "", unanswered(fmt.Errorf("%s answered: %s", s.listOrganizations, res.Text))
 	}
 	var listing struct {
-		Organizations []map[string]json.RawMessage `json:"organizations"`
+		Organizations []struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"organizations"`
 	}
 	if err := json.Unmarshal([]byte(res.Text), &listing); err != nil {
-		s.logger.Warn("agentmanager: organizations unreadable, starting by namespace", "namespace", namespace, "error", err)
-		return "", nil
+		return "", unanswered(fmt.Errorf("decode the answer of %s: %w", s.listOrganizations, err))
 	}
-	for _, entry := range listing.Organizations {
-		var name, ns string
-		_ = json.Unmarshal(entry["name"], &name)
-		_ = json.Unmarshal(entry["namespace"], &ns)
-		if ns != namespace || name == "" {
-			continue
+	for _, organization := range listing.Organizations {
+		if organization.Namespace == namespace && organization.Name != "" {
+			return organization.Name, nil
 		}
-		if _, earlier := entry["parent"]; earlier {
-			return "", nil
-		}
-		return name, nil
 	}
-	return "", nil
+	return "", &pkga2a.OrganizationLookupError{Ref: ref, Reason: "the agent's namespace " + namespace + " is in none of your organizations"}
 }
 
 func callerUnauthenticated(result muster.Result) bool {

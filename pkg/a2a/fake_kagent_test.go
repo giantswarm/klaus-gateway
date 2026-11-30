@@ -75,10 +75,10 @@ type fakeKagent struct {
 	// createDenied refuses every Session create with PermissionDenied: access
 	// revoked between the roster read and the start.
 	createDenied bool
-	// organizations, when set, makes the fake agent-manager the one whose
-	// start_session takes an organization's Agent by the organization's name:
-	// its list_organizations lists these, organization name -> namespace.
-	// Unset, list_organizations is not behind muster.
+	// organizations are the organizations the fake agent-manager's
+	// list_organizations lists and its start_session takes by name,
+	// organization name -> namespace. Unset, list_organizations is not behind
+	// muster, so only an Agent of kagent starts.
 	organizations map[string]string
 
 	serverOpts []grpc.ServerOption // the controller's gRPC options (size limits)

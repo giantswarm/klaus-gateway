@@ -24,6 +24,19 @@ already uses this list format.
 turn timeout or renewal mechanism. Set Dex's `expiry.idTokens` above that floor.
 A turn that outlasts its token can still fail; the runtime does not refresh it.
 
+## Next — an organization's agent starts by the organization's name only
+
+- Run agent-manager 4.0.0 or later before this release. The gateway starts an organization's
+  agent only with `start_session`'s `organization`, and an older agent-manager does not take
+  it: there, a conversation with an organization's agent does not start.
+- A first message to an agent outside `a2a.namespace` needs agent-manager's
+  `list_organizations` to name the agent's organization for the person. When it does not
+  answer, or lists no organization of the person's with the agent's namespace, the
+  conversation does not start and the thread says why; the gateway no longer tries a start by
+  namespace.
+- An agent in a namespace that agent-manager manages besides `a2a.namespace`
+  (`kagent.additionalNamespaces`) does not start from the gateway.
+
 ## Next - agentgateway checks and exchanges A2A client tokens
 
 - The A2A server accepts only the platform token agentgateway's exchange issues. Before enabling
