@@ -190,8 +190,8 @@ func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a
 // A lookup that does not answer, or whose answer lists no organization of the
 // person's with namespace, refuses the start with a
 // pkga2a.OrganizationLookupError: agent-manager takes namespace for its
-// platform namespaces only. A refused token and a sign-in muster asks for are
-// returned as the start would meet them.
+// platform namespaces only. A refused token (muster's or agent-manager's) and
+// a sign-in muster asks for are returned as the start would meet them.
 func (s *Starter) organizationOf(ctx context.Context, bearer, namespace, name string) (string, error) {
 	if namespace == "" || slices.Contains(s.platform, namespace) {
 		return "", nil
@@ -210,6 +210,10 @@ func (s *Starter) organizationOf(ctx context.Context, bearer, namespace, name st
 		return "", &pkga2a.ConnectRequiredError{SignIn: res.SignIn}
 	case callerUnauthenticated(res):
 		return "", &pkga2a.TokenRefusedError{Reason: res.Text}
+	case res.Dispatched && res.IsError && errors.Is(refusal(ref, res.Text), pkga2a.ErrNoIdentity):
+		// agent-manager's own refusal of the caller is a sign-in, as on the
+		// start.
+		return "", refusal(ref, res.Text)
 	case !res.Dispatched || res.IsError:
 		return "", unanswered(fmt.Errorf("%s answered: %s", s.listOrganizations, res.Text))
 	}

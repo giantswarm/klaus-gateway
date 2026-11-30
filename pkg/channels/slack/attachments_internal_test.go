@@ -197,11 +197,13 @@ func TestAttachmentsTooLargeNote_QuotesTotalSize(t *testing.T) {
 // A turn refused as too large before its stream started says so, and names the
 // attachments when the message carried some. A parked message replayed after a
 // sign-in or a grant gets the same note in place of "send it again", which
-// would fail the same way; any other replay failure is left to the caller.
+// would fail the same way; any other replay failure is left to the caller,
+// which gives a Session start refused with a reason the live turn's note.
 func TestPostDispatchFailureNote_Oversize(t *testing.T) {
 	tooLarge := fmt.Errorf("%w: rpc error: code = ResourceExhausted", pkga2a.ErrPayloadTooLarge)
 	files := []channels.Attachment{{Filename: "a.png", Bytes: make([]byte, 3<<20)}}
 	replay := context.WithValue(context.Background(), replayContextKey{}, true)
+	noOrganization := &pkga2a.OrganizationLookupError{Ref: "agents-acme/billing", Reason: "the agent's namespace agents-acme is in none of your organizations"}
 	for _, tc := range []struct {
 		name        string
 		ctx         context.Context
@@ -213,6 +215,8 @@ func TestPostDispatchFailureNote_Oversize(t *testing.T) {
 		{"attachments", context.Background(), files, tooLarge, []string{"Those attachments (3.0 MB in total) were too large for the agent to accept, so they were not sent. Try again with smaller files."}},
 		{"replayed", replay, nil, tooLarge, []string{payloadTooLargeNote}},
 		{"replayed, other failure", replay, nil, errors.New("boom"), []string{"Your message could not be picked up again. Send it again."}},
+		{"replayed, start refused with a reason", replay, nil, fmt.Errorf("channels: start: %w", noOrganization),
+			[]string{"The conversation did not start: the agent's namespace agents-acme is in none of your organizations. Nothing was sent to the agent."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, srv := newTestAdapter(t)

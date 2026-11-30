@@ -166,8 +166,9 @@ thread to exactly one session:
    the gateway. The lookup runs once for each start, and the start's unnamed retry (below)
    names the Agent by its answer; nothing of it is kept between starts, so a first turn costs
    one more muster call for an organization's Agent, and none more for an Agent of
-   `a2a.namespace`. A refused token or a sign-in muster asks for on the lookup is answered as
-   on the start. A start by `organization` whose answer does not name that organization (an
+   `a2a.namespace`. A refused token (muster's, or agent-manager's `unauthenticated` or
+   `auth_required`) or a sign-in muster asks for on the lookup is answered as on the start. A
+   start by `organization` whose answer does not name that organization (an
    agent-manager older than 4.0.0 answered it, which drops the argument) is refused: nothing is
    sent to that Session. agent-manager's refusal of the organization (not found, its Agent
    Platform not enabled, or not ready yet) and of an Agent it cannot run is shown to the person

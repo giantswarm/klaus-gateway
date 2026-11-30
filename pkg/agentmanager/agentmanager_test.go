@@ -422,6 +422,19 @@ func TestStartSession_MusterSignInIsConnectRequired(t *testing.T) {
 	_, err = start(starter, "kagent", "sre-agent", "", workspaces.Grant{})
 	require.ErrorIs(t, err, pkga2a.ErrNoIdentity)
 
+	// The same refusal of the lookup of the person's organizations (the API
+	// server refused the token muster passed on) is no identity too, and
+	// nothing is started.
+	starter, srv = starterWith(t, map[string]func(map[string]any) mustertest.Answer{
+		prefix + "list_organizations": func(map[string]any) mustertest.Answer {
+			return mustertest.Answer{IsError: true, Text: "unauthenticated: the API server refused your token (401): sign in again"}
+		},
+		tool: startedAsAgentManagerAnswers,
+	})
+	_, err = start(starter, "agents-acme", "billing", "", workspaces.Grant{})
+	require.ErrorIs(t, err, pkga2a.ErrNoIdentity)
+	require.Len(t, srv.Calls(), 1)
+
 	// A refusal that names a server and carries a link, without muster's
 	// sign-in markers, is no challenge: the person gets no Connect prompt.
 	starter, _ = starterAnswering(t, mustertest.Answer{IsError: true, Text: "rate limited by server 'agent-manager', see https://docs.example/limits"})
