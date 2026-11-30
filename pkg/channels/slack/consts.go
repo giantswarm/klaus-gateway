@@ -759,8 +759,9 @@ func failureLogLevel(err error) slog.Level {
 }
 
 // startRefusedNoteFormat is the refusal of a Session start that names its
-// reason: an Agent that cannot run, or one (or its organization) that is not
-// there. The reason is agent-manager's or the controller's own sentence.
+// reason: an Agent that cannot run, one (or its organization) that is not
+// there, or one whose organization the gateway could not look up. The reason
+// is agent-manager's, the controller's or the lookup's own sentence.
 const startRefusedNoteFormat = "The conversation did not start: %s. Nothing was sent to the agent."
 
 // startRefusedNote is the note of a Session start refused with a reason, when
@@ -769,11 +770,14 @@ func startRefusedNote(err error) (string, bool) {
 	var reason string
 	var unavailable *pkga2a.AgentUnavailableError
 	var notFound *pkga2a.AgentNotFoundError
+	var lookup *pkga2a.OrganizationLookupError
 	switch {
 	case errors.As(err, &unavailable):
 		reason = unavailable.Reason
 	case errors.As(err, &notFound):
 		reason = notFound.Reason
+	case errors.As(err, &lookup):
+		reason = lookup.Reason
 	default:
 		return "", false
 	}

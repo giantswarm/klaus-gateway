@@ -88,9 +88,8 @@ func (f *fakeKagent) startSession(call mustertest.Call) mustertest.Answer {
 	return mustertest.Answer{Text: string(out)}
 }
 
-// listOrganizations is the list_organizations of the agent-manager that takes
-// an organization's Agent by the organization's name: each organization by
-// name and namespace.
+// listOrganizations is agent-manager's list_organizations: each organization
+// by name and namespace.
 func (f *fakeKagent) listOrganizations(mustertest.Call) mustertest.Answer {
 	entries := []map[string]string{}
 	for name, namespace := range f.organizations {

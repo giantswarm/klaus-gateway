@@ -176,6 +176,26 @@ func (e *AgentNotFoundError) Error() string {
 
 func (e *AgentNotFoundError) Is(target error) bool { return target == ErrAgentUnknown }
 
+// OrganizationLookupError refuses the Session start of an Agent outside the
+// installation's platform namespace before anything is started: agent-manager's
+// list_organizations, asked as the person, did not answer (Cause), or named
+// no organization of theirs whose namespace is the Agent's. Reason is the
+// sentence a channel shows the person.
+type OrganizationLookupError struct {
+	Ref    string
+	Reason string
+	Cause  error
+}
+
+func (e *OrganizationLookupError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("a2a: no organization for %s: %s: %v", e.Ref, e.Reason, e.Cause)
+	}
+	return fmt.Sprintf("a2a: no organization for %s: %s", e.Ref, e.Reason)
+}
+
+func (e *OrganizationLookupError) Unwrap() error { return e.Cause }
+
 // ConnectRequiredError is the sign-in muster asks for on the way to the
 // controller: the caller is signed in, but the muster server a call goes
 // through (agent-manager, for a Session start) waits for their one-time
@@ -254,8 +274,9 @@ type OrganizationNames interface {
 // resolves the target once for each start, and its unnamed retry takes the
 // same target. Their refusals are the errors a channel renders:
 // AgentUnavailableError, ErrNoIdentity, ErrAgentUnknown,
-// ErrInvalidSessionName, and ErrAgentNotPermitted for a caller the controller
-// refuses the Agent to. *agentmanager.Starter satisfies it.
+// ErrInvalidSessionName, OrganizationLookupError, and ErrAgentNotPermitted
+// for a caller the controller refuses the Agent to. *agentmanager.Starter
+// satisfies it.
 type SessionStarter interface {
 	Target(ctx context.Context, bearer, namespace, name string) (SessionTarget, error)
 	StartSession(ctx context.Context, bearer string, target SessionTarget, requestID, sessionName string, grant workspaces.Grant) (Session, error)
@@ -263,7 +284,8 @@ type SessionStarter interface {
 
 // SessionTarget is the Agent namespace/name as SessionStarter.Target resolved
 // it for one start: named by Organization, the name of the organization whose
-// namespace Namespace is, when that is set, else by Namespace. It is not
+// namespace Namespace is, when that is set, else by Namespace (a platform
+// namespace of the installation). It is not
 // Config.Target, the controller's address, and Organization is the Agent
 // Platform organization the Agent's namespace is of.
 type SessionTarget struct {

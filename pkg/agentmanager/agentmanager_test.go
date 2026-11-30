@@ -53,64 +53,36 @@ func start(starter *agentmanager.Starter, namespace, name, sessionName string, g
 	return starter.StartSession(ctx, bearer, target, "req-1", sessionName, grant)
 }
 
-// The two contracts of agent-manager: the one whose start_session takes an
-// organization's agent by the organization's name (list_organizations lists
-// an organization by name and namespace), and the one before it, whose
-// start_session takes the namespace (list_organizations lists each with its
-// parent). Whatever the person's organizations, an Agent outside them starts
-// by namespace, and a platform namespace asks for none.
-func TestStartSession_NamesTheAgentAsTheInstallationsAgentManagerTakesIt(t *testing.T) {
-	byOrganization := map[string]any{"organization": "acme", "name": "billing", "requestId": "req-1", "noWorkspace": true}
-	byNamespace := func(ns string) map[string]any {
-		return map[string]any{"namespace": ns, "name": "billing", "requestId": "req-1", "noWorkspace": true}
-	}
+// An organization's Agent starts by the organization's name, which the
+// person's list_organizations gives for the Agent's namespace; an Agent of the
+// installation's platform namespace starts by namespace and asks for none.
+func TestStartSession_NamesAnOrganizationsAgentByTheOrganization(t *testing.T) {
 	for name, tc := range map[string]struct {
-		namespace     string
-		organizations *mustertest.Answer
-		want          map[string]any
-		calls         int
+		namespace string
+		want      map[string]any
+		calls     int
 	}{
-		"an organization's agent, agent-manager takes the organization": {
+		"an organization's agent": {
 			namespace: "agents-acme",
-			organizations: &mustertest.Answer{Text: `{"organizations":[` +
-				`{"name":"payments","namespace":"agents-payments","permissions":{"manage":false,"member":true}},` +
-				`{"name":"acme","namespace":"agents-acme","permissions":{"manage":true,"member":true}}]}`},
-			want: byOrganization, calls: 2,
-		},
-		"an organization's agent, agent-manager takes the namespace": {
-			namespace: "agents-acme-x7k2p",
-			organizations: &mustertest.Answer{Text: `{"organizations":[` +
-				`{"name":"acme","parent":"org-giantswarm","namespace":"agents-acme-x7k2p","permissions":{"manage":true,"member":true}}]}`},
-			want: byNamespace("agents-acme-x7k2p"), calls: 2,
-		},
-		"a namespace of none of the person's organizations": {
-			namespace:     "team-a",
-			organizations: &mustertest.Answer{Text: `{"organizations":[],"none":"you manage and belong to no organization"}`},
-			want:          byNamespace("team-a"), calls: 2,
-		},
-		"an agent-manager without organizations": {
-			namespace:     "team-a",
-			organizations: &mustertest.Answer{IsError: true, Text: "unsupported: organization management is not configured"},
-			want:          byNamespace("team-a"), calls: 2,
-		},
-		"list_organizations not behind muster": {
-			namespace: "team-a",
-			want:      byNamespace("team-a"), calls: 2,
+			want:      map[string]any{"organization": "acme", "name": "billing", "requestId": "req-1", "noWorkspace": true},
+			calls:     2,
 		},
 		"the installation's platform namespace": {
-			namespace:     "kagent",
-			organizations: &mustertest.Answer{Text: `{"organizations":[{"name":"acme","namespace":"kagent"}]}`},
-			want:          byNamespace("kagent"), calls: 1,
+			namespace: "kagent",
+			want:      map[string]any{"namespace": "kagent", "name": "billing", "requestId": "req-1", "noWorkspace": true},
+			calls:     1,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			tools := map[string]func(map[string]any) mustertest.Answer{
+			starter, srv := starterWith(t, map[string]func(map[string]any) mustertest.Answer{
 				tool: startedAsAgentManagerAnswers,
-			}
-			if tc.organizations != nil {
-				tools[prefix+"list_organizations"] = func(map[string]any) mustertest.Answer { return *tc.organizations }
-			}
-			starter, srv := starterWith(t, tools)
+				prefix + "list_organizations": func(map[string]any) mustertest.Answer {
+					return mustertest.Answer{Text: `{"organizations":[` +
+						`{"name":"payments","namespace":"agents-payments","permissions":{"manage":false,"member":true}},` +
+						`{"name":"acme","namespace":"agents-acme","permissions":{"manage":true,"member":true}},` +
+						`{"name":"platform","namespace":"kagent"}]}`}
+				},
+			})
 
 			_, err := start(starter, tc.namespace, "billing", "", workspaces.Grant{})
 			require.NoError(t, err)
@@ -124,6 +96,71 @@ func TestStartSession_NamesTheAgentAsTheInstallationsAgentManagerTakesIt(t *test
 			}
 		})
 	}
+}
+
+// An Agent outside the platform namespace whose organization the lookup does
+// not name is never started, by namespace or otherwise: the start fails with
+// a sentence for the person, after the lookup alone.
+func TestStartSession_RefusesAnAgentWhoseOrganizationIsNotNamed(t *testing.T) {
+	const (
+		noneOfYours = "the agent's namespace agents-acme is in none of your organizations"
+		notLooked   = "the organization of the agent's namespace agents-acme could not be looked up at agent-manager"
+	)
+	for name, tc := range map[string]struct {
+		organizations *mustertest.Answer
+		reason        string
+	}{
+		"a namespace of none of the person's organizations": {
+			organizations: &mustertest.Answer{Text: `{"organizations":[{"name":"payments","namespace":"agents-payments"}]}`},
+			reason:        noneOfYours,
+		},
+		"a person of no organization": {
+			organizations: &mustertest.Answer{Text: `{"organizations":[],"none":"you manage and belong to no organization"}`},
+			reason:        noneOfYours,
+		},
+		"an agent-manager without organizations": {
+			organizations: &mustertest.Answer{IsError: true, Text: "unsupported: organization management is not configured"},
+			reason:        notLooked,
+		},
+		"list_organizations not behind muster": {
+			reason: notLooked,
+		},
+		"an answer that is no listing": {
+			organizations: &mustertest.Answer{Text: "acme"},
+			reason:        notLooked,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tools := map[string]func(map[string]any) mustertest.Answer{tool: startedAsAgentManagerAnswers}
+			if tc.organizations != nil {
+				tools[prefix+"list_organizations"] = func(map[string]any) mustertest.Answer { return *tc.organizations }
+			}
+			starter, srv := starterWith(t, tools)
+
+			_, err := start(starter, "agents-acme", "billing", "", workspaces.Grant{})
+			var lookup *pkga2a.OrganizationLookupError
+			require.ErrorAs(t, err, &lookup)
+			require.Equal(t, tc.reason, lookup.Reason)
+			require.Len(t, srv.Calls(), 1, "nothing is started after the lookup")
+		})
+	}
+
+	// muster's call itself failing is a lookup that did not answer too.
+	tools := &unreachableMuster{}
+	_, err := start(agentmanager.New(tools, prefix, options), "agents-acme", "billing", "", workspaces.Grant{})
+	var lookup *pkga2a.OrganizationLookupError
+	require.ErrorAs(t, err, &lookup)
+	require.Equal(t, notLooked, lookup.Reason)
+	require.Equal(t, []string{prefix + "list_organizations"}, tools.called)
+}
+
+// unreachableMuster is a muster whose every call fails before it reaches a
+// tool.
+type unreachableMuster struct{ called []string }
+
+func (m *unreachableMuster) CallTool(_ context.Context, _, tool string, _ map[string]any) (muster.Result, error) {
+	m.called = append(m.called, tool)
+	return muster.Result{}, errors.New("dial tcp 10.0.0.1:8090: connect: connection refused")
 }
 
 // startedAsAgentManagerAnswers is start_session's answer: a ready Session,
@@ -384,6 +421,19 @@ func TestStartSession_MusterSignInIsConnectRequired(t *testing.T) {
 	starter, _ = starterAnswering(t, mustertest.Answer{IsError: true, Text: "auth_required: auth required: a commit without the caller's GitHub authorization"})
 	_, err = start(starter, "kagent", "sre-agent", "", workspaces.Grant{})
 	require.ErrorIs(t, err, pkga2a.ErrNoIdentity)
+
+	// The same refusal of the lookup of the person's organizations (the API
+	// server refused the token muster passed on) is no identity too, and
+	// nothing is started.
+	starter, srv = starterWith(t, map[string]func(map[string]any) mustertest.Answer{
+		prefix + "list_organizations": func(map[string]any) mustertest.Answer {
+			return mustertest.Answer{IsError: true, Text: "unauthenticated: the API server refused your token (401): sign in again"}
+		},
+		tool: startedAsAgentManagerAnswers,
+	})
+	_, err = start(starter, "agents-acme", "billing", "", workspaces.Grant{})
+	require.ErrorIs(t, err, pkga2a.ErrNoIdentity)
+	require.Len(t, srv.Calls(), 1)
 
 	// A refusal that names a server and carries a link, without muster's
 	// sign-in markers, is no challenge: the person gets no Connect prompt.
