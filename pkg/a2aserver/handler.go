@@ -12,6 +12,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
+	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/workspaces"
 )
 
@@ -25,14 +26,15 @@ type Agents interface {
 	Subscribe(ctx context.Context, taskID a2a.TaskID) iter.Seq2[a2a.Event, error]
 	GetTaskWithHistory(ctx context.Context, taskID a2a.TaskID, historyLength *int) (*a2a.Task, error)
 	CancelTask(ctx context.Context, taskID a2a.TaskID) (*a2a.Task, error)
+	// AgentCard is the Agent Card of the agent ctx names (pkga2a.WithAgentRef).
+	AgentCard(ctx context.Context) (*a2a.AgentCard, error)
 }
 
 // Handler serves the A2A protocol methods of the channel. Push notification
 // configs and task listing are not offered.
 type Handler struct {
 	Agents Agents
-	// Card is the public Agent Card; the extended card adds one interface per
-	// agent the caller may use.
+	// Card supplies the public endpoint and security schemes for per-agent cards.
 	Card *a2a.AgentCard
 	// Organizations names the organization of an agent's namespace. An
 	// A2A client addresses an agent as <organization>/<agent>; agents
@@ -40,6 +42,8 @@ type Handler struct {
 	// unique, are not offered.
 	Organizations pkga2a.OrganizationNames
 	Logger        *slog.Logger
+
+	cards cardCache
 }
 
 var _ a2asrv.RequestHandler = (*Handler)(nil)
@@ -208,35 +212,12 @@ func (h *Handler) SubscribeToTask(ctx context.Context, req *a2a.SubscribeToTaskR
 	}
 }
 
-// GetExtendedAgentCard answers the public card with one JSON-RPC interface
-// per agent the caller may use, its tenant naming the agent.
-func (h *Handler) GetExtendedAgentCard(ctx context.Context, _ *a2a.GetExtendedAgentCardRequest) (*a2a.AgentCard, error) {
-	if h.Card == nil || len(h.Card.SupportedInterfaces) == 0 {
+// GetExtendedAgentCard answers the card of the agent the request names.
+func (h *Handler) GetExtendedAgentCard(ctx context.Context, request *a2a.GetExtendedAgentCardRequest) (*a2a.AgentCard, error) {
+	if request == nil || request.Tenant == "" {
 		return nil, a2a.ErrExtendedCardNotConfigured
 	}
-	agents, err := h.Agents.ListAgents(ctx)
-	if err != nil {
-		return nil, h.refusal(ctx, "list agents", err)
-	}
-	card := *h.Card
-	base := h.Card.SupportedInterfaces[0]
-	card.SupportedInterfaces = make([]*a2a.AgentInterface, 0, len(agents))
-	card.Skills = make([]a2a.AgentSkill, 0, len(agents))
-	for _, agent := range agents {
-		tenant, ok := h.tenant(agent)
-		if !ok {
-			continue
-		}
-		card.SupportedInterfaces = append(card.SupportedInterfaces, &a2a.AgentInterface{
-			URL: base.URL, ProtocolBinding: base.ProtocolBinding, ProtocolVersion: base.ProtocolVersion, Tenant: tenant,
-		})
-		name := agent.DisplayName
-		if name == "" {
-			name = agent.Name
-		}
-		card.Skills = append(card.Skills, a2a.AgentSkill{ID: tenant, Name: name, Description: agent.Description, Tags: []string{"agent"}})
-	}
-	return &card, nil
+	return h.agentCard(ctx, request.Tenant)
 }
 
 // ListTasks is not offered.
@@ -272,7 +253,14 @@ func (h *Handler) refusal(ctx context.Context, op string, err error) error {
 		logger = slog.Default()
 	}
 	logger.InfoContext(ctx, "a2a server: request refused", "op", op, "agent", pkga2a.AgentRefFromContext(ctx), "error", err)
+	var connect *pkga2a.ConnectRequiredError
+	var refused *pkga2a.TokenRefusedError
 	switch {
+	case errors.As(err, &connect) && connect.SignIn != nil:
+		return actionRequired(connect.SignIn)
+	case errors.As(err, &refused):
+		return a2a.NewError(a2a.ErrUnauthenticated, "the platform could not authenticate the forwarded token").
+			WithErrorInfoMeta(map[string]string{"reason": refused.Reason})
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
 	case errors.Is(err, pkga2a.ErrNoIdentity):
@@ -296,4 +284,14 @@ func (h *Handler) refusal(ctx context.Context, op string, err error) error {
 		}
 	}
 	return fmt.Errorf("%w: the request could not be completed", a2a.ErrInternalError)
+}
+
+// actionRequired asks the caller to act at signIn's URL, a sign-in or an
+// approval muster asks for before the agent can start, then to send the same
+// message again: agent-manager starts a Session once per message id. The URL
+// and message travel as metadata of the error's ErrorInfo, named as in an
+// MCP URL elicitation.
+func actionRequired(signIn *muster.SignIn) error {
+	return a2a.NewError(a2a.ErrUnauthorized, "the caller must complete the step at the URL, then send the same message again").
+		WithErrorInfoMeta(map[string]string{"url": signIn.URL, "message": signIn.Message})
 }

@@ -190,6 +190,22 @@ func (e *ConnectRequiredError) Error() string {
 	return "a2a: muster waits for the caller's sign-in"
 }
 
+// TokenRefusedError is muster refusing to run a call as the caller's token
+// itself: the token lacks an audience muster needs, or the Kubernetes API
+// rejects it. Reason is muster's own explanation. It is ErrNoIdentity.
+type TokenRefusedError struct {
+	Reason string
+}
+
+func (e *TokenRefusedError) Error() string {
+	return "a2a: muster refused the caller's token: " + e.Reason
+}
+
+// Is makes a refused token ErrNoIdentity for every caller that checks for it.
+func (e *TokenRefusedError) Is(target error) bool {
+	return target == ErrNoIdentity
+}
+
 // Config configures a Client.
 type Config struct {
 	// Target is the controller's gRPC endpoint, reached through agentgateway:
@@ -337,7 +353,7 @@ func NewClient(conn grpc.ClientConnInterface, cfg Config) (*Client, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	transport := a2agrpc.NewGRPCTransportFromClient(a2apb.NewA2AServiceClient(conn))
+	transport := a2agrpc.NewGRPCTransportFromClient(skillFillingClient{a2apb.NewA2AServiceClient(conn)})
 	// NewFromEndpoints does no I/O: the factory below hands back the transport
 	// on the shared connection, so the only error source is a configuration
 	// mismatch between the endpoint and the registered transport.
@@ -643,6 +659,24 @@ func (c *Client) GetTaskWithHistory(ctx context.Context, taskID a2apkg.TaskID, h
 	return task, nil
 }
 
+// AgentCard returns the Agent Card of the Agent ctx names (WithAgentRef), as
+// the caller: the controller's extended card for the Agent's tenant.
+func (c *Client) AgentCard(ctx context.Context) (*a2apkg.AgentCard, error) {
+	callCtx, err := c.a2aCtx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tenant, err := c.tenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	card, err := c.a2a.GetExtendedAgentCard(callCtx, &a2apkg.GetExtendedAgentCardRequest{Tenant: tenant})
+	if err != nil {
+		return nil, c.mapA2AError(ctx, err)
+	}
+	return card, nil
+}
+
 // CancelTask cancels a running task server-side and returns its final state.
 func (c *Client) CancelTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
 	callCtx, err := c.a2aCtx(ctx)
@@ -706,10 +740,14 @@ func isMessageSizeLimit(err error) bool {
 	return errors.Is(err, a2apkg.ErrInternalError) && strings.Contains(err.Error(), "larger than max")
 }
 
-// metadataPropagator forwards the metadata recorded by the server propagator.
+// metadataPropagator forwards the request metadata and the requested
+// extensions (A2A-Extensions) the server propagator recorded, next to the
+// HITL extension every call requests.
 func metadataPropagator() a2aclient.CallInterceptor {
 	return a2aext.NewClientPropagator(&a2aext.ClientPropagatorConfig{
 		MetadataPredicate: func(context.Context, *a2apkg.AgentCard, string) bool { return true },
-		HeaderPredicate:   func(context.Context, *a2apkg.AgentCard, string, string) bool { return false },
+		HeaderPredicate: func(_ context.Context, _ *a2apkg.AgentCard, key, _ string) bool {
+			return strings.EqualFold(key, a2apkg.SvcParamExtensions)
+		},
 	})
 }

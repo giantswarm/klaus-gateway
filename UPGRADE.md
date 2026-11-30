@@ -26,6 +26,48 @@ stable release tag while a `Next` section with content is left.
   one replica (the chart's default).
 - A prompt posted before the upgrade continues nothing; the person sends their message again.
 
+## Next - A2A server issuer configuration
+
+The single-issuer flags `--a2a-server-issuer`, `--a2a-server-jwks-url`,
+`--a2a-server-audience`, `--a2a-server-allowed-clients`, `--a2a-server-token-url`,
+`--a2a-server-exchange-connector-id` and `--a2a-server-allow-private-ip-jwks-hosts`
+are removed. They shipped in 4.20.0 release candidates only. Move their values to one
+entry in the YAML list named by `--a2a-server-issuers-file`: `issuer`, `jwksUrl`,
+`audience`, `allowedClients`, `tokenUrl`, `connectorId` and `allowPrivateIpJwksHosts`.
+Every entry needs a nonempty `allowedClients` list. The chart's `a2aServer.issuers`
+already uses this list format.
+
+`a2aServer.minTokenLifetime` is a minimum remaining lifetime at admission, not a
+turn timeout or renewal mechanism. Set Dex's `expiry.idTokens` above that floor.
+A turn that outlasts its token can still fail; the runtime does not refresh it.
+
+## Next - agentgateway checks and exchanges A2A client tokens
+
+- The A2A server accepts only the platform token agentgateway's exchange issues. Before enabling
+  `a2aServer`, render agentgateway's JWT authentication, authorization rule and
+  `oauthTokenExchange` backend auth on the `/a2a` route (agent-platform does this), as
+  described in `docs/a2a-server.md`.
+- New: `a2aServer.token.{issuer, jwksUrl, audience, allowedClients, allowPrivateIpJwksHosts}`
+  (flags `--a2a-server-token-*`). `allowedClients` lists agentgateway's exchange client.
+- Removed, shipped only in 4.20.0 release candidates: `a2aServer.exchange.*` and its Secret,
+  and the `a2aServer.issuers[]` fields `jwksUrl`, `allowedClients`, `connectorId`,
+  `subjectTokenType`, `caFile` and `allowPrivateIpJwksHosts` (they move to agentgateway's
+  policy). The flags `--a2a-server-exchange-token-url`, `--a2a-server-exchange-client-id`,
+  `--a2a-server-exchange-client-secret-file` and `--a2a-server-exchange-audiences` are gone.
+  An issuer entry with a removed field fails the values schema and the gateway's start.
+- `a2aServer.caSecret` and `caFile` now trust a CA for `a2aServer.token.jwksUrl`.
+  `a2aServer.caSecretKey` selects the CA bundle's key in that Secret and defaults
+  to `ca.crt`.
+- Run muster 5.67.0-rc.18 or later to identify caller-token refusals through
+  `structuredContent.status: unauthenticated`. Older versions do not supply that
+  status, so the gateway cannot classify their refusal text as `UNAUTHENTICATED`.
+- Configure each application's Agent Card URL as
+  `/a2a/<organization>/<agent>/.well-known/agent-card.json`. The root card no longer
+  offers a tenantless extended card listing different agents as interfaces.
+  `/a2a` requests with an explicit tenant keep working, including `GetExtendedAgentCard`
+  for that agent. Per-agent cards advertise streaming and extended cards, with push
+  notification configuration disabled.
+
 ## 4.16.32 — sign-in links open unchanged
 
 - The gateway's muster client declares URL mode elicitation on MCP protocol 2026-07-28 and no

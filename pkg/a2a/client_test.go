@@ -343,6 +343,67 @@ func TestClient_GetAndCancelTask(t *testing.T) {
 	require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
 }
 
+func TestClient_AgentCard_IsTheAgentsOwnAsTheCaller(t *testing.T) {
+	f := readyFake(t)
+	extension := a2apkg.AgentExtension{URI: pkga2a.HITLExtensionURI, Params: map[string]any{"kinds": []any{"tool_approval"}}}
+	f.cards = map[string]*a2apkg.AgentCard{sreTenant: {
+		Name:               "sre-agent",
+		Description:        "Runs the platform.",
+		Version:            "1",
+		DefaultInputModes:  []string{"text/plain"},
+		DefaultOutputModes: []string{"text/plain"},
+		Skills:             []a2apkg.AgentSkill{{ID: "sre", Name: "SRE", Description: "Operates clusters.", Tags: []string{"sre"}}},
+		Capabilities:       a2apkg.AgentCapabilities{Streaming: true, Extensions: []a2apkg.AgentExtension{extension}},
+		SupportedInterfaces: []*a2apkg.AgentInterface{
+			{URL: "http://kagent-controller.kagent:8083/agents/kagent/sre-agent", ProtocolBinding: a2apkg.TransportProtocolJSONRPC, ProtocolVersion: a2apkg.Version},
+		},
+	}}
+	f.permitted = map[string][]string{"Bearer " + userToken: {"kagent"}}
+	client := f.serve(t, pkga2a.Config{})
+
+	card, err := client.AgentCard(asUser(t.Context(), userToken))
+	require.NoError(t, err)
+	require.Equal(t, "sre-agent", card.Name)
+	require.Len(t, card.Skills, 1)
+	require.Equal(t, "sre", card.Skills[0].ID, "an Agent's own skills are kept")
+	require.Equal(t, []a2apkg.AgentExtension{extension}, card.Capabilities.Extensions)
+	require.Equal(t, []string{sreTenant}, f.tenants, "the card is read for the Agent's tenant")
+	require.Equal(t, []string{"Bearer " + userToken}, f.lastMD("GetExtendedAgentCard").Get("authorization"))
+
+	_, err = client.AgentCard(asUser(t.Context(), "stranger"))
+	require.ErrorIs(t, err, pkga2a.ErrAgentNotPermitted, "a caller who may not use the Agent gets no card")
+}
+
+// kagent gives an Agent without A2A skills a card with an empty skill list,
+// which a2a-go's conversion refuses; the card then carries one skill named
+// after the Agent, and a card with skills keeps them.
+func TestClient_AgentCard_WithoutSkillsGetsOneNamedAfterTheAgent(t *testing.T) {
+	f := readyFake(t)
+	f.cards = map[string]*a2apkg.AgentCard{sreTenant: {
+		Name:               "sre-agent",
+		Description:        "Runs the platform.",
+		Version:            "1",
+		DefaultInputModes:  []string{"text/plain"},
+		DefaultOutputModes: []string{"text/plain"},
+		Skills:             []a2apkg.AgentSkill{},
+		SupportedInterfaces: []*a2apkg.AgentInterface{
+			{URL: "http://kagent-controller.kagent:8083/agents/kagent/sre-agent", ProtocolBinding: a2apkg.TransportProtocolJSONRPC, ProtocolVersion: a2apkg.Version},
+		},
+	}}
+	f.permitted = map[string][]string{"Bearer " + userToken: {"kagent"}}
+	client := f.serve(t, pkga2a.Config{})
+
+	card, err := client.AgentCard(asUser(t.Context(), userToken))
+	require.NoError(t, err)
+	require.Len(t, card.Skills, 1)
+	skill := card.Skills[0]
+	require.Equal(t, "agent", skill.ID)
+	require.NotContains(t, skill.ID, "kagent")
+	require.Equal(t, "sre-agent", skill.Name)
+	require.Equal(t, "Runs the platform.", skill.Description)
+	require.Equal(t, []string{"agent"}, skill.Tags)
+}
+
 // A task over gRPC's message size, on the controller's send side or this
 // client's receive side, is ErrTaskTooLarge: reading it again does not help.
 func TestClient_GetTask_OverTheMessageSizeIsErrTaskTooLarge(t *testing.T) {
@@ -1109,22 +1170,25 @@ func TestClient_Stream_RefusesACollaboratorWithoutTheAgent(t *testing.T) {
 	require.Len(t, f.sent, 1)
 }
 
-func TestClientStreamPassesOrdinaryRequestMetadata(t *testing.T) {
-	const unrelated = "https://example.com/extensions/other/v1"
+func TestClientStreamPassesRequestMetadataAndRequestedExtensions(t *testing.T) {
+	const requested = "https://example.com/extensions/other/v1"
 	fake := readyFake(t)
 	client := fake.serve(t, pkga2a.Config{})
-	ctx, callContext := a2asrv.NewCallContext(asUser(t.Context(), userToken), a2asrv.NewServiceParams(map[string][]string{a2apkg.SvcParamExtensions: {unrelated}}))
+	ctx, callContext := a2asrv.NewCallContext(asUser(t.Context(), userToken), a2asrv.NewServiceParams(map[string][]string{a2apkg.SvcParamExtensions: {requested}}))
 	values := map[string]any{"com.example/session": "ref-1", "plain": "y", "options": map[string]any{"any field": true}}
-	ctx, _, err := a2aext.NewServerPropagator(&a2aext.ServerPropagatorConfig{MetadataPredicate: func(context.Context, string) bool { return true }}).Before(ctx, callContext, &a2asrv.Request{Payload: &a2apkg.SendMessageRequest{Message: a2apkg.NewMessage(a2apkg.MessageRoleUser), Metadata: values}})
+	ctx, _, err := a2aext.NewServerPropagator(&a2aext.ServerPropagatorConfig{
+		MetadataPredicate: func(context.Context, string) bool { return true },
+		HeaderPredicate:   func(_ context.Context, key string) bool { return strings.EqualFold(key, a2apkg.SvcParamExtensions) },
+	}).Before(ctx, callContext, &a2asrv.Request{Payload: &a2apkg.SendMessageRequest{Message: a2apkg.NewMessage(a2apkg.MessageRoleUser), Metadata: values}})
 	require.NoError(t, err)
 	for _, err := range client.StreamWithConfig(ctx, sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, values, fake.requestMetadata)
-	require.NotContains(t, fake.requestExtensions, unrelated)
-	require.Contains(t, fake.requestExtensions, pkga2a.HITLExtensionURI)
+	require.Equal(t, []string{pkga2a.HITLExtensionURI, requested}, fake.requestExtensions, "the caller's extensions are requested next to HITL")
 	for _, err := range client.StreamWithConfig(asUser(t.Context(), userToken), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
 		require.NoError(t, err)
 	}
 	require.Empty(t, fake.requestMetadata)
+	require.Equal(t, []string{pkga2a.HITLExtensionURI}, fake.requestExtensions, "a call without a caller requests HITL alone")
 }

@@ -9,10 +9,10 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -22,41 +22,27 @@ import (
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/a2aserver"
+	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/server"
 	"github.com/giantswarm/klaus-gateway/pkg/workspaces"
 )
 
 const (
-	clientToken    = "app-token"
-	exchangedToken = "exchanged-token"
-	tenant         = "acme/export-agent"
-	agentRef       = "agents-acme-x7k2q/export-agent"
-	newSessionID   = "session-1"
+	// clientToken is the platform token agentgateway sends on the caller's
+	// behalf.
+	clientToken  = "platform-token"
+	tenant       = "acme/export-agent"
+	agentRef     = "agents-acme-x7k2q/export-agent"
+	newSessionID = "session-1"
 )
-
-// issuerConnector is the connector the trusted issuer's tokens are exchanged
-// through.
-const issuerConnector = "dex-self"
 
 type staticVerifier struct{ accept string }
 
-func (v staticVerifier) Verify(_ context.Context, raw string) (a2aserver.TrustedIssuer, error) {
+func (v staticVerifier) Verify(_ context.Context, raw string) (a2aserver.VerifiedToken, error) {
 	if raw != v.accept {
-		return a2aserver.TrustedIssuer{}, errors.New("bad token")
+		return a2aserver.VerifiedToken{}, errors.New("bad token")
 	}
-	return a2aserver.TrustedIssuer{Name: "dex", ConnectorID: issuerConnector}, nil
-}
-
-type staticExchanger struct{ err error }
-
-func (e staticExchanger) Exchange(_ context.Context, subject string, issuer a2aserver.TrustedIssuer) (string, error) {
-	if e.err != nil {
-		return "", e.err
-	}
-	if subject != clientToken || issuer.ConnectorID != issuerConnector {
-		return "", a2aserver.ErrExchangeRefused
-	}
-	return exchangedToken, nil
+	return a2aserver.VerifiedToken{Expiry: time.Now().Add(time.Hour)}, nil
 }
 
 // fakeAgents records what the channel asks of the platform.
@@ -72,6 +58,12 @@ type fakeAgents struct {
 	extensions    [][]string
 	streamErr     error
 	configuration *a2a.SendMessageConfig
+	// startErrs are returned by the next Session starts, one each.
+	startErrs []error
+	// cardReads counts the agent cards read from the controller; cardErr,
+	// when set, is the controller's refusal.
+	cardReads int
+	cardErr   error
 }
 
 // propagatedExtensions are the A2A-Extensions values ctx passes on.
@@ -99,6 +91,11 @@ func (f *fakeAgents) StartSession(ctx context.Context, agentRef, requestID, _ st
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.started = append(f.started, requestID)
+	if len(f.startErrs) > 0 {
+		err := f.startErrs[0]
+		f.startErrs = f.startErrs[1:]
+		return pkga2a.Session{}, err
+	}
 	return pkga2a.Session{ID: newSessionID, State: "READY"}, nil
 }
 
@@ -146,6 +143,44 @@ func (f *fakeAgents) CancelTask(_ context.Context, id a2a.TaskID) (*a2a.Task, er
 	return &a2a.Task{ID: id, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}, nil
 }
 
+// AgentCard answers the controller's card of the agent ctx names, which
+// lives at the controller's own URL.
+func (f *fakeAgents) AgentCard(ctx context.Context) (*a2a.AgentCard, error) {
+	f.record(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cardReads++
+	if f.cardErr != nil {
+		return nil, f.cardErr
+	}
+	ref := pkga2a.AgentRefFromContext(ctx)
+	return &a2a.AgentCard{
+		Name:        "export-agent",
+		Description: "Exports data.",
+		Version:     "1.2.3",
+		SupportedInterfaces: []*a2a.AgentInterface{
+			{URL: "http://kagent-controller.kagent.svc:8083/agents/" + ref, ProtocolBinding: a2a.TransportProtocolJSONRPC, ProtocolVersion: a2a.Version},
+			{URL: "grpc://kagent-controller.kagent.svc:8080", ProtocolBinding: a2a.TransportProtocolGRPC, ProtocolVersion: a2a.Version, Tenant: ref},
+		},
+		Capabilities:       a2a.AgentCapabilities{Streaming: true, PushNotifications: true, ExtendedAgentCard: true, Extensions: agentExtensions()},
+		DefaultInputModes:  []string{"text/plain"},
+		DefaultOutputModes: []string{"text/plain", "application/json"},
+		Skills:             []a2a.AgentSkill{{ID: "export", Name: "Export", Description: "Exports data.", Tags: []string{"export"}}},
+		Provider:           &a2a.AgentProvider{Org: "kagent", URL: "http://kagent-controller.kagent.svc:8083"},
+		IconURL:            "http://kagent-controller.kagent.svc:8083/icons/" + ref,
+		Signatures:         []a2a.AgentCardSignature{{Protected: "e30", Signature: "c2ln"}},
+	}, nil
+}
+
+// agentExtensions are the extensions the controller declares on an agent's
+// card: kagent's HITL and usage extensions, with parameters.
+func agentExtensions() []a2a.AgentExtension {
+	return []a2a.AgentExtension{
+		{URI: pkga2a.HITLExtensionURI, Description: "Human in the loop.", Params: map[string]any{"kinds": []any{"tool_approval", "ask_user"}}},
+		{URI: "https://kagent.dev/extensions/usage/v1", Required: false, Params: map[string]any{"unit": "tokens"}},
+	}
+}
+
 func (f *fakeAgents) record(ctx context.Context) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -183,20 +218,21 @@ const testBodyLimit = 4 << 10
 // sessionKey identifies the tests' application session metadata.
 const sessionKey = "com.example/session"
 
-func serve(t *testing.T, agents a2aserver.Agents, exchanger a2aserver.TokenExchanger) (*httptest.Server, *a2a.AgentCard) {
+func serve(t *testing.T, agents a2aserver.Agents) (*httptest.Server, *a2a.AgentCard) {
 	t.Helper()
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(server.New(server.Options{Public: mux}).PublicHandler())
 	t.Cleanup(srv.Close)
-	card := a2aserver.NewCard(a2aserver.CardConfig{URL: srv.URL + "/a2a", Version: "test", Issuers: []a2aserver.TrustedIssuer{
+	card := a2aserver.NewCard(a2aserver.CardConfig{URL: srv.URL + "/a2a", Version: "test", Issuers: []a2aserver.CardIssuer{
 		{Name: "dex", Issuer: "https://dex.example", Audience: clientAudience, TokenURL: "https://dex.example/token"}, //nolint:gosec // G101: a test URL
 		{Name: "outside", Issuer: "https://idp.example.org", Audience: outsideAudience, OpenIDConnectURL: "https://idp.example.org/.well-known/openid-configuration"},
 		{Name: "rfc8414", Issuer: "https://as.example.net", Audience: outsideAudience, TokenURL: "https://as.example.net/oauth/token", MetadataURL: "https://as.example.net/.well-known/oauth-authorization-server"}, //nolint:gosec // G101: a test URL
 	}})
-	auth := &a2aserver.Authenticator{Verifier: staticVerifier{accept: clientToken}, Exchanger: exchanger, Realm: "klaus-gateway"}
+	auth := &a2aserver.Authenticator{Verifier: staticVerifier{accept: clientToken}, MaxBodyBytes: testBodyLimit, Realm: "klaus-gateway"}
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card))
-	handler := a2aserver.NewRequestHandler(&a2aserver.Handler{Agents: agents, Card: card, Organizations: organizations{}})
-	mux.Handle("/a2a", a2aserver.LimitBody(testBodyLimit, auth.Middleware(a2asrv.NewJSONRPCHandler(handler))))
+	server := &a2aserver.Handler{Agents: agents, Card: card, Organizations: organizations{}}
+	mux.Handle("/a2a", auth.Middleware(a2asrv.NewJSONRPCHandler(a2aserver.NewRequestHandler(server))))
+	mux.Handle("/a2a/", auth.Middleware(a2aserver.NewAgentPaths(server, "/a2a/")))
 	return srv, card
 }
 
@@ -211,7 +247,7 @@ func client(t *testing.T, card *a2a.AgentCard, token string, extensions ...strin
 }
 
 func TestUnauthenticatedRequestsAreChallenged(t *testing.T) {
-	srv, _ := serve(t, &fakeAgents{}, staticExchanger{})
+	srv, _ := serve(t, &fakeAgents{})
 	for name, test := range map[string]struct {
 		header    string
 		challenge string
@@ -234,20 +270,8 @@ func TestUnauthenticatedRequestsAreChallenged(t *testing.T) {
 	}
 }
 
-func TestRefusedExchangeIsChallenged(t *testing.T) {
-	srv, _ := serve(t, &fakeAgents{}, staticExchanger{err: a2aserver.ErrExchangeRefused})
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/a2a", nil)
-	require.NoError(t, err)
-	req.Header.Set("Authorization", "Bearer "+clientToken)
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-	require.Contains(t, resp.Header.Get("WWW-Authenticate"), `error="invalid_token"`)
-}
-
 func TestPublicCardOffersEachIssuer(t *testing.T) {
-	srv, _ := serve(t, &fakeAgents{}, staticExchanger{})
+	srv, _ := serve(t, &fakeAgents{})
 	resp, err := http.Get(srv.URL + a2asrv.WellKnownAgentCardPath)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
@@ -256,6 +280,7 @@ func TestPublicCardOffersEachIssuer(t *testing.T) {
 		Capabilities        map[string]any            `json:"capabilities"`
 		SecuritySchemes     map[string]map[string]any `json:"securitySchemes"`
 		Security            []map[string]any          `json:"securityRequirements"`
+		Skills              []a2a.AgentSkill          `json:"skills"`
 	}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&card))
 
@@ -277,17 +302,21 @@ func TestPublicCardOffersEachIssuer(t *testing.T) {
 			"description":      "A token issued by https://idp.example.org for the audience klaus-gateway-outside.",
 			"openIdConnectUrl": "https://idp.example.org/.well-known/openid-configuration",
 		},
-	}, card.SecuritySchemes["outside"], "an issuer without a token endpoint names its metadata only, never the exchange's identity provider")
+	}, card.SecuritySchemes["outside"], "an issuer without a token endpoint names its discovery document")
 	require.Len(t, card.Security, 3, "any one scheme is enough")
 	require.Empty(t, card.Capabilities["extensions"])
+	require.NotEqual(t, true, card.Capabilities["extendedAgentCard"])
 	require.Len(t, card.SupportedInterfaces, 1)
 	require.Equal(t, "1.0", card.SupportedInterfaces[0]["protocolVersion"])
 	require.NotContains(t, card.SupportedInterfaces[0], "tenant", "the public card names no agent")
+	require.Equal(t, []a2a.AgentSkill{{
+		ID: "agent", Name: "Run an agent", Description: "Run the agent selected by the request's tenant.", Tags: []string{"agent"},
+	}}, card.Skills)
 }
 
 func TestConversationForwardsRawMetadataWithoutActivation(t *testing.T) {
 	agents := &fakeAgents{}
-	_, card := serve(t, agents, staticExchanger{})
+	_, card := serve(t, agents)
 	caller := client(t, card, clientToken)
 	metadata := map[string]any{sessionKey: map[string]any{"sid": "ref-1"}, "format": "csv", "com.example/options": map[string]any{"any nested field": true}}
 	first := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("export as csv"))
@@ -305,7 +334,7 @@ func TestConversationForwardsRawMetadataWithoutActivation(t *testing.T) {
 	require.Equal(t, metadata, agents.metadata[0])
 	require.Empty(t, agents.metadata[1])
 	for index, token := range agents.tokens {
-		require.Equal(t, exchangedToken, token)
+		require.Equal(t, clientToken, token, "the platform token is forwarded unchanged")
 		if agents.refs[index] != "" {
 			require.Equal(t, agentRef, agents.refs[index])
 		}
@@ -321,7 +350,7 @@ func TestRequestMetadataValuesRemainOpaque(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			agents := &fakeAgents{}
-			server, _ := serve(t, agents, staticExchanger{})
+			server, _ := serve(t, agents)
 			response, body := postJSONRPC(t, server.URL, "", map[string]any{"tenant": tenant, "message": map[string]any{"messageId": "m-1", "role": "ROLE_USER", "parts": []any{map[string]any{"text": "hi"}}}, "metadata": metadata})
 			require.Equal(t, http.StatusOK, response.StatusCode)
 			require.Nil(t, body.Error)
@@ -338,10 +367,14 @@ func TestRequestMetadataValuesRemainOpaque(t *testing.T) {
 }
 
 func TestMalformedRequestMetadataIsRefusedBeforeDispatch(t *testing.T) {
-	for _, key := range []string{"not valid/key", "io.modelcontextprotocol/protocolVersion", "io.modelcontextprotocol/clientInfo", "io.modelcontextprotocol/clientCapabilities", "progressToken", "traceparent"} {
+	for _, key := range []string{
+		"not valid/key", "", "io.modelcontextprotocol/protocolVersion", "io.modelcontextprotocol/clientInfo",
+		"io.modelcontextprotocol/clientCapabilities", "io.modelcontextprotocol/related-task", "io.modelcontextprotocol/model-immediate-response",
+		"dev.mcp/anything", "org.modelcontextprotocol.api/x", "com.mcp.tools/x", "progressToken", "traceparent",
+	} {
 		t.Run(key, func(t *testing.T) {
 			agents := &fakeAgents{}
-			server, _ := serve(t, agents, staticExchanger{})
+			server, _ := serve(t, agents)
 			response, body := postJSONRPC(t, server.URL, "", map[string]any{"tenant": tenant, "message": map[string]any{"messageId": "m-1", "role": "ROLE_USER", "parts": []any{map[string]any{"text": "hi"}}}, "metadata": map[string]any{key: "ref-1"}})
 			require.Equal(t, http.StatusOK, response.StatusCode)
 			require.NotNil(t, body.Error)
@@ -354,9 +387,9 @@ func TestMalformedRequestMetadataIsRefusedBeforeDispatch(t *testing.T) {
 	}
 }
 
-func TestStreamingMetadataNeedsNoExtensionHeader(t *testing.T) {
+func TestRequestedExtensionsReachTheAgent(t *testing.T) {
 	agents := &fakeAgents{}
-	server, _ := serve(t, agents, staticExchanger{})
+	server, _ := serve(t, agents)
 	values := map[string]any{sessionKey: "ref-1"}
 	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "SendStreamingMessage", "params": map[string]any{"tenant": tenant, "message": map[string]any{"messageId": "m-1", "role": "ROLE_USER", "parts": []any{map[string]any{"text": "hi"}}}, "metadata": values}})
 	require.NoError(t, err)
@@ -375,7 +408,59 @@ func TestStreamingMetadataNeedsNoExtensionHeader(t *testing.T) {
 	require.Empty(t, response.Header.Get("A2A-Extensions"))
 	require.Contains(t, string(events), "TASK_STATE_COMPLETED")
 	require.Equal(t, values, agents.metadata[0])
-	require.Empty(t, agents.extensions[0])
+	require.Equal(t, []string{"https://example.com/extensions/other/v1"}, agents.extensions[0])
+}
+
+func TestRequestedExtensionsCannotBypassMCPMetadataValidation(t *testing.T) {
+	for _, method := range []string{"SendMessage", "SendStreamingMessage", "CancelTask"} {
+		for _, key := range []string{"https://example.com/extensions/geolocation/v1", "progressToken", "traceparent", "tracestate", "baggage", "io.modelcontextprotocol/related-task", "IO.MCP/x"} {
+			t.Run(method+"/"+key, func(t *testing.T) {
+				for _, requested := range []string{"", key} {
+					agents := &fakeAgents{}
+					server, _ := serve(t, agents)
+					params := map[string]any{"tenant": tenant, "metadata": map[string]any{key: map[string]any{"private": "value"}}}
+					if method == "CancelTask" {
+						params["id"] = "task-1"
+					} else {
+						params["message"] = map[string]any{"messageId": "m-1", "role": "ROLE_USER", "parts": []any{map[string]any{"text": "hi"}}}
+					}
+					_, body := postJSONRPCRequest(t, server.URL, requested, method, params)
+					require.NotNil(t, body.Error)
+					require.Equal(t, -32602, body.Error.Code)
+					require.NotContains(t, body.Error.Message, "private")
+					require.Empty(t, agents.started)
+					require.Empty(t, agents.streamed)
+					require.Empty(t, agents.refs)
+				}
+			})
+		}
+	}
+}
+
+type messageMetadataAgents struct {
+	fakeAgents
+	messages chan *a2a.Message
+}
+
+func (agents *messageMetadataAgents) SendMessage(ctx context.Context, sessionID string, message *a2a.Message, configuration *a2a.SendMessageConfig) (a2a.SendMessageResult, error) {
+	agents.messages <- message
+	return agents.fakeAgents.SendMessage(ctx, sessionID, message, configuration)
+}
+
+func TestExtensionMessageAndPartMetadataRemainUnchanged(t *testing.T) {
+	const extension = "https://example.com/extensions/geolocation/v1"
+	agents := &messageMetadataAgents{messages: make(chan *a2a.Message, 1)}
+	_, card := serve(t, agents)
+	part := a2a.NewTextPart("hi")
+	part.Metadata = map[string]any{extension: map[string]any{"latitude": 37.7749}}
+	message := a2a.NewMessage(a2a.MessageRoleUser, part)
+	message.Metadata = map[string]any{extension: "message data"}
+	_, err := client(t, card, clientToken).SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: tenant, Message: message})
+	require.NoError(t, err)
+	forwarded := <-agents.messages
+	require.Equal(t, message.Metadata, forwarded.Metadata)
+	require.Equal(t, part.Metadata, forwarded.Parts[0].Metadata)
+	require.Empty(t, agents.metadata[0])
 }
 
 type jsonrpcResponse struct {
@@ -387,12 +472,23 @@ type jsonrpcResponse struct {
 
 func postJSONRPC(t *testing.T, base, extensions string, params map[string]any) (*http.Response, jsonrpcResponse) {
 	t.Helper()
-	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": params})
+	return postJSONRPCRequest(t, base, extensions, "SendMessage", params)
+}
+
+func postJSONRPCMethod(t *testing.T, base, method string, params map[string]any) (*http.Response, jsonrpcResponse) {
+	t.Helper()
+	return postJSONRPCRequest(t, base, "", method, params)
+}
+
+func postJSONRPCRequest(t *testing.T, base, extensions, method string, params map[string]any) (*http.Response, jsonrpcResponse) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 	require.NoError(t, err)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+"/a2a", bytes.NewReader(payload))
 	require.NoError(t, err)
 	req.Header.Set("Authorization", "Bearer "+clientToken)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
 	req.Header.Set("A2A-Version", "1.0")
 	if extensions != "" {
 		req.Header.Set("A2A-Extensions", extensions)
@@ -406,7 +502,7 @@ func postJSONRPC(t *testing.T, base, extensions string, params map[string]any) (
 }
 
 func TestTenantMustNameTheAgent(t *testing.T) {
-	_, card := serve(t, &fakeAgents{}, staticExchanger{})
+	_, card := serve(t, &fakeAgents{})
 	c := client(t, card, clientToken)
 	_, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: "export-agent", Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
 	require.ErrorIs(t, err, a2a.ErrInvalidParams)
@@ -414,7 +510,7 @@ func TestTenantMustNameTheAgent(t *testing.T) {
 
 func TestOnlyOrganizationAgentsAreAddressable(t *testing.T) {
 	agents := &fakeAgents{}
-	_, card := serve(t, agents, staticExchanger{})
+	_, card := serve(t, agents)
 	c := client(t, card, clientToken)
 	for _, refused := range []string{"kagent/default-agent", "shared/twin", "acme/broken", "acme/unknown", "agents-acme-x7k2q/export-agent"} {
 		_, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: refused, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
@@ -425,7 +521,7 @@ func TestOnlyOrganizationAgentsAreAddressable(t *testing.T) {
 
 func TestPlatformErrorsNameNothingBehindTheGateway(t *testing.T) {
 	agents := &fakeAgents{streamErr: errors.New("kagent controller kagent-controller.kagent.svc: connection refused")}
-	_, card := serve(t, agents, staticExchanger{})
+	_, card := serve(t, agents)
 	c := client(t, card, clientToken)
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
 	msg.ContextID = newSessionID
@@ -434,59 +530,18 @@ func TestPlatformErrorsNameNothingBehindTheGateway(t *testing.T) {
 	require.NotContains(t, err.Error(), "kagent")
 }
 
-func TestExtendedCardListsTheCallersAgents(t *testing.T) {
+func TestRootCardOffersNoAgentDirectory(t *testing.T) {
 	agents := &fakeAgents{}
-	_, card := serve(t, agents, staticExchanger{})
+	_, card := serve(t, agents)
 	c := client(t, card, clientToken)
-	extended, err := c.GetExtendedAgentCard(t.Context(), &a2a.GetExtendedAgentCardRequest{})
-	require.NoError(t, err)
-	require.Len(t, extended.SupportedInterfaces, 1, "unavailable agents, agents outside an organization and of an ambiguous organization are left out")
-	require.Equal(t, tenant, extended.SupportedInterfaces[0].Tenant)
-	require.Equal(t, card.SupportedInterfaces[0].URL, extended.SupportedInterfaces[0].URL)
+	_, err := c.GetExtendedAgentCard(t.Context(), &a2a.GetExtendedAgentCardRequest{})
+	require.ErrorIs(t, err, a2a.ErrExtendedCardNotConfigured)
+	require.Zero(t, agents.cardReads)
 }
 
-func TestExchangerSendsAnRFC8693Request(t *testing.T) {
-	var form url.Values
-	var user, pass string
-	dex := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, r.ParseForm())
-		form = r.PostForm
-		user, pass, _ = r.BasicAuth()
-		if form.Get("subject_token") != clientToken {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"invalid subject_token"}`))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"` + exchangedToken + `","issued_token_type":"urn:ietf:params:oauth:token-type:id_token","token_type":"bearer"}`))
-	}))
-	t.Cleanup(dex.Close)
-	e := &a2aserver.Exchanger{TokenURL: dex.URL, ClientID: "klaus-gateway-app", ClientSecret: "s3cr3t:/", Audiences: []string{"kagent", "dex-k8s-authenticator"}, HTTPClient: dex.Client()}
-
-	token, err := e.Exchange(t.Context(), clientToken, a2aserver.TrustedIssuer{ConnectorID: "dex-self"})
-	require.NoError(t, err)
-	require.Equal(t, exchangedToken, token)
-	require.Equal(t, "urn:ietf:params:oauth:grant-type:token-exchange", form.Get("grant_type"))
-	require.Equal(t, "urn:ietf:params:oauth:token-type:id_token", form.Get("subject_token_type"))
-	require.Equal(t, "urn:ietf:params:oauth:token-type:id_token", form.Get("requested_token_type"))
-	require.Equal(t, "dex-self", form.Get("connector_id"))
-	require.Equal(t, "openid email profile groups audience:server:client_id:kagent audience:server:client_id:dex-k8s-authenticator", form.Get("scope"))
-	require.Equal(t, "klaus-gateway-app", user)
-	require.Equal(t, url.QueryEscape("s3cr3t:/"), pass)
-
-	_, err = e.Exchange(t.Context(), "forged", a2aserver.TrustedIssuer{ConnectorID: "dex-self"})
-	require.ErrorIs(t, err, a2aserver.ErrExchangeRefused)
-
-	_, err = e.Exchange(t.Context(), clientToken, a2aserver.TrustedIssuer{AccessTokens: true})
-	require.NoError(t, err)
-	require.NotContains(t, form, "connector_id", "an issuer without a connector names none")
-	require.Equal(t, "urn:ietf:params:oauth:token-type:access_token", form.Get("subject_token_type"), "an access token is named as one")
-	require.Equal(t, "urn:ietf:params:oauth:token-type:id_token", form.Get("requested_token_type"), "the platform still gets an ID token")
-}
-
-func TestOversizedBodyIsRefusedBeforeAnything(t *testing.T) {
+func TestOversizedBodyIsRefused(t *testing.T) {
 	agents := &fakeAgents{}
-	srv, _ := serve(t, agents, staticExchanger{})
+	srv, _ := serve(t, agents)
 	text := strings.Repeat("x", testBodyLimit)
 	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": map[string]any{
 		"tenant":  tenant,
@@ -514,4 +569,111 @@ func TestOversizedBodyIsRefusedBeforeAnything(t *testing.T) {
 	_, err = client(t, &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{{URL: srv.URL + "/a2a", ProtocolBinding: a2a.TransportProtocolJSONRPC, ProtocolVersion: a2a.Version}}}, clientToken).
 		SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: tenant, Message: small})
 	require.NoError(t, err, "a body under the cap is served whole")
+}
+
+// unreadBody fails the test when it is read.
+type unreadBody struct{ t *testing.T }
+
+func (b unreadBody) Read([]byte) (int, error) {
+	b.t.Error("the body of an unauthenticated request was read")
+	return 0, io.EOF
+}
+
+func TestUnauthenticatedBodyIsNeverRead(t *testing.T) {
+	auth := &a2aserver.Authenticator{Verifier: staticVerifier{accept: clientToken}, MaxBodyBytes: testBodyLimit, Realm: "klaus-gateway"}
+	handler := auth.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("an unauthenticated request was served") }))
+	for name, header := range map[string]string{"no token": "", "invalid token": "Bearer forged"} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/a2a", unreadBody{t: t})
+			if header != "" {
+				req.Header.Set("Authorization", header)
+			}
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+			require.Equal(t, http.StatusUnauthorized, recorder.Code)
+		})
+	}
+}
+
+func TestCancelMetadataIsValidated(t *testing.T) {
+	agents := &fakeAgents{}
+	server, _ := serve(t, agents)
+	response, body := postJSONRPCMethod(t, server.URL, "CancelTask", map[string]any{"tenant": tenant, "id": "task-1", "metadata": map[string]any{"io.modelcontextprotocol/related-task": "x"}})
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	require.NotNil(t, body.Error)
+	require.Equal(t, -32602, body.Error.Code)
+	require.Empty(t, agents.refs, "the cancel never reaches the platform")
+}
+
+func TestReservedMCPPrefixIgnoresCase(t *testing.T) {
+	for _, key := range []string{"IO.ModelContextProtocol/x", "io.MCP/x", "com.MCP.example/x", "Org.ModelContextProtocol.Api/x"} {
+		t.Run("SendMessage "+key, func(t *testing.T) {
+			agents := &fakeAgents{}
+			server, _ := serve(t, agents)
+			_, body := postJSONRPC(t, server.URL, "", map[string]any{"tenant": tenant, "message": map[string]any{"messageId": "m-1", "role": "ROLE_USER", "parts": []any{map[string]any{"text": "hi"}}}, "metadata": map[string]any{key: "v"}})
+			require.NotNil(t, body.Error)
+			require.Equal(t, -32602, body.Error.Code)
+			require.Empty(t, agents.started)
+		})
+		t.Run("CancelTask "+key, func(t *testing.T) {
+			agents := &fakeAgents{}
+			server, _ := serve(t, agents)
+			_, body := postJSONRPCMethod(t, server.URL, "CancelTask", map[string]any{"tenant": tenant, "id": "task-1", "metadata": map[string]any{key: "v"}})
+			require.NotNil(t, body.Error)
+			require.Equal(t, -32602, body.Error.Code)
+			require.Empty(t, agents.refs, "the cancel never reaches the platform")
+		})
+	}
+}
+
+func TestMetadataPrefixesOutsideMCPsReservationPass(t *testing.T) {
+	for _, key := range []string{"com.example.mcp/x", "mcp/x", "io.example/modelcontextprotocol", "MCP/x", "com.Example.MCP/x"} {
+		t.Run(key, func(t *testing.T) {
+			agents := &fakeAgents{}
+			server, _ := serve(t, agents)
+			_, body := postJSONRPC(t, server.URL, "", map[string]any{"tenant": tenant, "message": map[string]any{"messageId": "m-1", "role": "ROLE_USER", "parts": []any{map[string]any{"text": "hi"}}}, "metadata": map[string]any{key: "v"}})
+			require.Nil(t, body.Error, "only a second label of modelcontextprotocol or mcp is reserved")
+			require.Equal(t, map[string]any{key: "v"}, agents.metadata[0])
+		})
+	}
+}
+
+func TestSessionStartTokenRefusalReachesTheCaller(t *testing.T) {
+	const reason = `Your session token does not carry the "kubernetes" audience the Kubernetes API needs. A re-login is required: sign in again to get a fresh session token, then retry.`
+	agents := &fakeAgents{startErrs: []error{&pkga2a.TokenRefusedError{Reason: reason}}}
+	_, card := serve(t, agents)
+	caller := client(t, card, clientToken)
+
+	_, err := caller.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: tenant, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
+	require.ErrorIs(t, err, a2a.ErrUnauthenticated)
+	require.NotErrorIs(t, err, a2a.ErrInternalError)
+	var refusal *a2a.Error
+	require.ErrorAs(t, err, &refusal)
+	metadata, ok := refusal.ErrorInfo().Value["metadata"].(map[string]string)
+	require.True(t, ok, "the reason travels in the ErrorInfo detail: %#v", refusal.ErrorInfo().Value)
+	require.Equal(t, reason, metadata["reason"])
+	require.Empty(t, agents.streamed)
+}
+
+func TestSessionStartSignInReachesTheCaller(t *testing.T) {
+	const approval = "https://muster.example/approvals/1"
+	agents := &fakeAgents{startErrs: []error{&pkga2a.ConnectRequiredError{SignIn: &muster.SignIn{Message: "Confirm Start session in agent-manager.", URL: approval}}}}
+	_, card := serve(t, agents)
+	caller := client(t, card, clientToken)
+	message := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
+
+	_, err := caller.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: tenant, Message: message})
+	require.ErrorIs(t, err, a2a.ErrUnauthorized)
+	var refusal *a2a.Error
+	require.ErrorAs(t, err, &refusal)
+	metadata, ok := refusal.ErrorInfo().Value["metadata"].(map[string]string)
+	require.True(t, ok, "the step travels in the ErrorInfo detail: %#v", refusal.ErrorInfo().Value)
+	require.Equal(t, approval, metadata["url"])
+	require.Equal(t, "Confirm Start session in agent-manager.", metadata["message"])
+	require.Empty(t, agents.streamed, "no turn runs before the step")
+
+	_, err = caller.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: tenant, Message: message})
+	require.NoError(t, err, "the same message sent again starts the Session")
+	require.Equal(t, []string{message.ID, message.ID}, agents.started, "both starts carry the message id agent-manager deduplicates by")
+	require.Len(t, agents.streamed, 1)
 }

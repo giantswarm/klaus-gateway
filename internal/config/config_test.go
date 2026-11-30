@@ -458,76 +458,66 @@ func appBase() config.Config {
 	base.A2A.Enabled = true
 	base.A2A.URL = "grpc://agentgateway.agent-platform.svc.cluster.local:8080"
 	base.OBO.MusterURL = "https://muster.example.com"
-	base.A2AServer = config.A2AServerConfig{ //nolint:gosec // G101: a file path, not a credential
-		Enabled:                  true,
-		PublicURL:                "https://gateway.example.com",
-		Issuer:                   "https://dex.example.com",
-		Audience:                 "klaus-gateway-app",
-		ExchangeClientID:         "klaus-gateway-exchange",
-		ExchangeClientSecretFile: "/etc/klaus-gateway/a2a-server/client-secret",
-		ExchangeAudiences:        []string{"kagent"},
-		MaxBodyBytes:             base.A2AServer.MaxBodyBytes,
+	base.A2AServer = config.A2AServerConfig{
+		Enabled:   true,
+		PublicURL: "https://gateway.example.com",
+		Issuers: []config.CardIssuer{{
+			Name: "dex", Issuer: "https://dex.example.com", Audience: "klaus-gateway-app",
+		}},
+		Token: config.PlatformToken{
+			Issuer: "https://dex.example.com", JWKSURL: "https://dex.example.com/keys",
+			Audience: "klaus-gateway", AllowedClients: []string{"klaus-gateway-exchange"},
+		},
+		MaxBodyBytes:     base.A2AServer.MaxBodyBytes,
+		MinTokenLifetime: base.A2AServer.MinTokenLifetime,
 	}
 	return base
 }
 
-func TestValidate_AppAllowedClients(t *testing.T) {
-	base := appBase()
-	require.NoError(t, base.Validate())
-
-	cfg := base
-	cfg.A2AServer.AllowedClients = []string{"example-app"}
-	require.NoError(t, cfg.Validate())
-
-	cfg.A2AServer.AllowedClients = []string{"example-app", "klaus-gateway-exchange"}
-	require.ErrorContains(t, cfg.Validate(), "exchange client")
+func TestValidate_AppPlatformToken(t *testing.T) {
+	require.NoError(t, appBase().Validate())
+	for name, test := range map[string]struct {
+		change func(*config.PlatformToken)
+		want   string
+	}{
+		"no issuer":          {func(token *config.PlatformToken) { token.Issuer = "" }, "--a2a-server-token-issuer"},
+		"no key set":         {func(token *config.PlatformToken) { token.JWKSURL = "" }, "--a2a-server-token-jwks-url"},
+		"no audience":        {func(token *config.PlatformToken) { token.Audience = "" }, "--a2a-server-token-audience"},
+		"no allowed clients": {func(token *config.PlatformToken) { token.AllowedClients = nil }, "--a2a-server-token-allowed-clients"},
+		"plain key set":      {func(token *config.PlatformToken) { token.JWKSURL = "http://dex.example.com/keys" }, "HTTPS"},
+		"key set userinfo":   {func(token *config.PlatformToken) { token.JWKSURL = "https://u:p@dex.example.com/keys" }, "HTTPS"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := appBase()
+			test.change(&cfg.A2AServer.Token)
+			require.ErrorContains(t, cfg.Validate(), test.want)
+		})
+	}
 }
 
-func TestLoad_AppAllowedClients(t *testing.T) {
-	cfg, err := config.Load([]string{"--a2a-server-allowed-clients", "example-app, other-app"})
+func TestLoad_AppPlatformToken(t *testing.T) {
+	cfg, err := config.Load([]string{
+		"--a2a-server-token-issuer", "https://dex.example.com",
+		"--a2a-server-token-jwks-url", "https://dex.example.com/keys",
+		"--a2a-server-token-audience", "klaus-gateway",
+		"--a2a-server-token-allowed-clients", "klaus-gateway-exchange, other-exchange",
+		"--a2a-server-token-allow-private-ip-jwks-hosts", "dex.giantswarm.svc",
+	})
 	require.NoError(t, err)
-	require.Equal(t, []string{"example-app", "other-app"}, cfg.A2AServer.AllowedClients)
-}
-
-func TestAppConfig_SingleIssuerIsAOneEntryList(t *testing.T) {
-	cfg := appBase().A2AServer
-	cfg.AllowedClients = []string{"example-app"}
-	cfg.ExchangeConnectorID = "dex-self"
-	cfg.CAFile = "/etc/ca.crt"
-	require.Equal(t, []config.TrustedIssuer{{ //nolint:gosec // G101: test URLs, not credentials
-		Name:           "oauth2",
-		Issuer:         "https://dex.example.com",
-		JWKSURL:        "https://dex.example.com/keys",
-		TokenURL:       "https://dex.example.com/token",
-		Audience:       "klaus-gateway-app",
-		AllowedClients: []string{"example-app"},
-		ConnectorID:    "dex-self",
-		CAFile:         "/etc/ca.crt",
-	}}, cfg.TrustedIssuers())
-	require.Equal(t, "https://dex.example.com/token", cfg.ExchangeEndpoint())
-
-	cfg.TokenURL = "https://dex.example.com/oauth/token"
-	require.Equal(t, "https://dex.example.com/oauth/token", cfg.ExchangeEndpoint())
-	cfg.ExchangeTokenURL = "https://dex.internal/token"
-	require.Equal(t, "https://dex.internal/token", cfg.ExchangeEndpoint())
-	require.Equal(t, "https://dex.example.com/oauth/token", cfg.TrustedIssuers()[0].TokenURL, "the card names the issuer's endpoint")
+	require.Equal(t, config.PlatformToken{
+		Issuer: "https://dex.example.com", JWKSURL: "https://dex.example.com/keys", Audience: "klaus-gateway",
+		AllowedClients:          []string{"klaus-gateway-exchange", "other-exchange"},
+		AllowPrivateIPJWKSHosts: []string{"dex.giantswarm.svc"},
+	}, cfg.A2AServer.Token)
 }
 
 const issuersFile = `- name: dex
   issuer: https://dex.example.com
-  jwksUrl: https://dex.example.com/keys
   tokenUrl: https://dex.example.com/token
   audience: klaus-gateway-app
-  allowedClients: [example-app]
-  connectorId: dex-self
 - name: outside
   issuer: https://idp.example.org
-  jwksUrl: https://idp.example.org/keys
   audience: klaus-gateway-outside
-  allowedClients: [outside-backend, outside-backend-2]
-  connectorId: outside-idp
-  subjectTokenType: urn:ietf:params:oauth:token-type:access_token
-  caFile: /etc/klaus-gateway/a2a-server-ca/ca.crt
 `
 
 func writeIssuers(t *testing.T, content string) string {
@@ -539,18 +529,17 @@ func writeIssuers(t *testing.T, content string) string {
 
 func TestLoad_AppIssuersFile(t *testing.T) {
 	path := writeIssuers(t, issuersFile)
-	cfg, err := config.Load([]string{"--a2a-server-issuers-file", path, "--a2a-server-exchange-token-url", "https://dex.example.com/token"})
+	cfg, err := config.Load([]string{"--a2a-server-issuers-file", path})
 	require.NoError(t, err)
-	require.Equal(t, []config.TrustedIssuer{
-		{Name: "dex", Issuer: "https://dex.example.com", JWKSURL: "https://dex.example.com/keys", TokenURL: "https://dex.example.com/token", //nolint:gosec // G101: test URLs, not credentials
-			Audience: "klaus-gateway-app", AllowedClients: []string{"example-app"}, ConnectorID: "dex-self"},
-		{Name: "outside", Issuer: "https://idp.example.org", JWKSURL: "https://idp.example.org/keys", Audience: "klaus-gateway-outside",
-			AllowedClients: []string{"outside-backend", "outside-backend-2"}, ConnectorID: "outside-idp", SubjectTokenType: config.SubjectTokenAccessToken, CAFile: "/etc/klaus-gateway/a2a-server-ca/ca.crt"},
-	}, cfg.A2AServer.TrustedIssuers())
-	require.Equal(t, "https://dex.example.com/token", cfg.A2AServer.ExchangeEndpoint())
+	require.Equal(t, []config.CardIssuer{
+		{Name: "dex", Issuer: "https://dex.example.com", TokenURL: "https://dex.example.com/token", Audience: "klaus-gateway-app"}, //nolint:gosec // G101: a test URL, not a credential
+		{Name: "outside", Issuer: "https://idp.example.org", Audience: "klaus-gateway-outside"},
+	}, cfg.A2AServer.Issuers)
 
-	_, err = config.Load([]string{"--a2a-server-issuers-file", writeIssuers(t, "- name: dex\n  jwks: https://dex.example.com/keys\n")})
-	require.ErrorContains(t, err, "jwks", "an unknown field is refused")
+	for _, field := range []string{"jwksUrl", "allowedClients", "connectorId", "subjectTokenType", "caFile"} {
+		_, err = config.Load([]string{"--a2a-server-issuers-file", writeIssuers(t, "- name: dex\n  "+field+": x\n")})
+		require.ErrorContains(t, err, field, "agentgateway checks the tokens: a token check field is refused")
+	}
 
 	_, err = config.Load([]string{"--a2a-server-issuers-file", filepath.Join(t.TempDir(), "missing.yaml")})
 	require.Error(t, err)
@@ -561,33 +550,23 @@ func TestValidate_AppIssuers(t *testing.T) {
 	loaded, err := config.Load([]string{"--a2a-server-issuers-file", path})
 	require.NoError(t, err)
 	base := appBase()
-	base.A2AServer.Issuer, base.A2AServer.Audience = "", ""
 	base.A2AServer.Issuers = loaded.A2AServer.Issuers
-	base.A2AServer.ExchangeTokenURL = "https://dex.example.com/token"
 	require.NoError(t, base.Validate())
 
 	for name, test := range map[string]struct {
 		change func(*config.A2AServerConfig)
 		want   string
 	}{
-		"both forms":           {func(c *config.A2AServerConfig) { c.Issuer = "https://dex.example.com" }, "exclusive"},
-		"connector flag too":   {func(c *config.A2AServerConfig) { c.ExchangeConnectorID = "dex-self" }, "exclusive"},
-		"no exchange endpoint": {func(c *config.A2AServerConfig) { c.ExchangeTokenURL = "" }, "--a2a-server-exchange-token-url"},
-		"no issuer at all":     {func(c *config.A2AServerConfig) { c.Issuers = nil }, "--a2a-server-issuers-file"},
-		"duplicate name":       {func(c *config.A2AServerConfig) { c.Issuers[1].Name = "dex" }, "name \"dex\" is not unique"},
-		"duplicate issuer":     {func(c *config.A2AServerConfig) { c.Issuers[1].Issuer = "https://dex.example.com" }, "is not unique"},
-		"no key set":           {func(c *config.A2AServerConfig) { c.Issuers[1].JWKSURL = "" }, "jwksUrl"},
-		"no audience":          {func(c *config.A2AServerConfig) { c.Issuers[0].Audience = "" }, "audience"},
+		"no issuer at all": {func(c *config.A2AServerConfig) { c.Issuers = nil }, "--a2a-server-issuers-file"},
+		"duplicate name":   {func(c *config.A2AServerConfig) { c.Issuers[1].Name = "dex" }, "name \"dex\" is not unique"},
+		"duplicate issuer": {func(c *config.A2AServerConfig) { c.Issuers[1].Issuer = "https://dex.example.com" }, "is not unique"},
+		"no audience":      {func(c *config.A2AServerConfig) { c.Issuers[0].Audience = "" }, "audience"},
 		"metadata without token endpoint": {func(c *config.A2AServerConfig) {
 			c.Issuers[1].MetadataURL = "https://idp.example.org/.well-known/oauth-authorization-server"
 		}, "metadataUrl needs tokenUrl"},
 		"discovery with token endpoint": {func(c *config.A2AServerConfig) {
 			c.Issuers[0].OpenIDConnectURL = "https://dex.example.com/.well-known/openid-configuration"
 		}, "exclusive"},
-		"unknown token type": {func(c *config.A2AServerConfig) { c.Issuers[0].SubjectTokenType = "jwt" }, "subjectTokenType"},
-		"exchange client allowed": {func(c *config.A2AServerConfig) {
-			c.Issuers[1].AllowedClients = append(c.Issuers[1].AllowedClients, "klaus-gateway-exchange")
-		}, "exchange client"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := base
@@ -610,4 +589,18 @@ func TestAppMaxBodyBytes(t *testing.T) {
 	invalid := appBase()
 	invalid.A2AServer.MaxBodyBytes = 0
 	require.ErrorContains(t, invalid.Validate(), "--a2a-server-max-body-bytes")
+}
+
+func TestAppMinTokenLifetime(t *testing.T) {
+	cfg, err := config.Load(nil)
+	require.NoError(t, err)
+	require.Equal(t, 25*time.Minute, cfg.A2AServer.MinTokenLifetime, "a Slack turn's default")
+
+	cfg, err = config.Load([]string{"--a2a-server-min-token-lifetime", "40m"})
+	require.NoError(t, err)
+	require.Equal(t, 40*time.Minute, cfg.A2AServer.MinTokenLifetime)
+
+	invalid := appBase()
+	invalid.A2AServer.MinTokenLifetime = 30 * time.Second
+	require.ErrorContains(t, invalid.Validate(), "--a2a-server-min-token-lifetime")
 }
