@@ -441,7 +441,8 @@
             }
         },
         "replicaCount": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Gateway pods. With slack.enabled it must stay 1 and the Deployment uses the Recreate strategy: the Slack adapter serialises a thread's turns and its row's updates inside one process. Without Slack (the A2A server alone) the pods hold no thread state and may scale."
         },
         "resources": {
             "type": "object",

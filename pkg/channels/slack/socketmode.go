@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	appsConnectionsOpen = "https://slack.com/api/apps.connections.open"
+	appsConnectionsOpen = "apps.connections.open"
 	smReconnectDelay    = 5 * time.Second
 	smTypeHello         = "hello"
 	smTypeSlashCommands = "slash_commands"
@@ -22,6 +22,9 @@ const (
 // socketModeClient connects to Slack Socket Mode and forwards events to the
 // adapter. Intended for development environments; use Events API in production.
 type socketModeClient struct {
+	// apiBase is the Slack Web API base URL apps.connections.open is
+	// called under.
+	apiBase  string
 	appToken string
 	botToken string
 	adapter  *Adapter
@@ -45,7 +48,7 @@ func (c *socketModeClient) run(ctx context.Context) {
 
 // openWSURL calls apps.connections.open and returns the wss:// URL.
 func (c *socketModeClient) openWSURL(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, appsConnectionsOpen, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiBase+"/"+appsConnectionsOpen, nil)
 	if err != nil {
 		return "", err
 	}

@@ -169,8 +169,10 @@ key, so a channel's entries share a prefix) with the JSON entry as its value; an
 expires server-side. Team reviews sit next to them under `klaus-gateway:review:` + the review id
 (the seven days as the key's expiry; the prefix follows `keyPrefix`, `route:` swapped for
 `review:`), and their updates are a compare-and-set, so replicas sharing the server cannot both
-approve one review. The gateway needs no volume and no API-server access, and replicas can
-share the table. The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`,
+approve one review. The gateway needs no volume and no API-server access. A thread's row has no
+such compare-and-set: its updates are serialised inside the one process that runs the Slack
+adapter, so with `slack.enabled` the chart keeps `replicaCount` at 1 and rolls the pod with the
+`Recreate` strategy. The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`,
 password under `valkey-password` in the platform Secret), which the gateway can share:
 
 ```yaml

@@ -137,7 +137,7 @@ func TestRecoverTurns_DeliversTheAnswerIntoTheThread(t *testing.T) {
 	}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "recovered answer")
@@ -199,7 +199,7 @@ func TestRecoverTurns_GoneTaskPostsANote(t *testing.T) {
 	}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(allBlockText(fake.pathCalls("chat.postMessage")), "could not be recovered")
@@ -269,7 +269,7 @@ func TestRecoverTurns_RetriesUntilTheTokenMints(t *testing.T) {
 	obo := &flakyOBO{failures: 6}
 	a, _ := newEventsAdapter(t, recoveringGateway(), fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = obo })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "recovered answer")
@@ -288,7 +288,7 @@ func TestRecoverTurns_RetriesTheListing(t *testing.T) {
 	gw.resumes.listFailures = 4
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "recovered answer")
@@ -304,7 +304,7 @@ func TestRecoverTurns_GivingUpTellsTheThreadToReply(t *testing.T) {
 	gw := recoveringGateway()
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = &flakyOBO{failures: 1 << 30} })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(allBlockText(fake.pathCalls("chat.postMessage")), "Reply in this thread to get it")
@@ -323,7 +323,7 @@ func TestRecoverTurns_SignedOutUserIsToldToReply(t *testing.T) {
 	gw := recoveringGateway()
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = &fakeOBO{linkedUser: "U999", token: "tok"} })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(allBlockText(fake.pathCalls("chat.postMessage")), "Reply in this thread to get it")

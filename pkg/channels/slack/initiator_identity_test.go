@@ -166,7 +166,7 @@ func TestInitiator_RecoveredCollaboratorTurnRunsAsTheCollaborator(t *testing.T) 
 	obo := perUserOBO{tokens: map[string]string{"U001": "tok-initiator", "U002": "tok-collab"}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = obo })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		gw.mu.Lock()
@@ -230,7 +230,7 @@ func TestInitiator_RecordedInstanceCreatorIsTheOwner(t *testing.T) {
 	obo := perUserOBO{tokens: map[string]string{"U001": "tok-initiator", "U002": "tok-collab"}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = obo })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		gw.mu.Lock()
