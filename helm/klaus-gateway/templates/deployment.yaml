@@ -6,13 +6,15 @@ metadata:
   labels:
     {{- include "labels.common" . | nindent 4 }}
 spec:
+  {{- if and .Values.slack.enabled (gt (int .Values.replicaCount) 1) }}
+  {{- fail "replicaCount above 1 with slack.enabled: the Slack adapter runs as one instance (a thread's turn slot and its row's updates are serialised inside the process)" }}
+  {{- end }}
   replicas: {{ .Values.replicaCount }}
-  {{- if include "obo.boltVolume" . }}
-  # A single ReadWriteOnce link-store PVC cannot be mounted by two pods at once,
-  # so a rolling update would deadlock (new pod pending on a volume the old pod
-  # still holds). Recreate releases the volume before the replacement starts.
-  # The Secret backend without persistence mounts no volume and keeps the
-  # default RollingUpdate.
+  {{- if or .Values.slack.enabled (include "obo.boltVolume" .) }}
+  # Recreate stops the old pod before the new one starts. The Slack adapter
+  # runs as one instance: two pods overlapping in a rolling update would both
+  # write a thread's row and both resubscribe its turn in flight. A single
+  # ReadWriteOnce link-store PVC cannot be mounted by two pods either.
   strategy:
     type: Recreate
   {{- end }}
