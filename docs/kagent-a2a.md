@@ -187,8 +187,8 @@ thread to exactly one session:
    name it is stored under; key
    `slack|<channelID>|<threadID>`, one row for the thread, which its participants share) — the
    same row a channel's own facts about the thread live in, so the binding is written through
-   the store's `Update`, which serialises a read-modify-write per key against
-   every other writer of the row. It survives a gateway restart on the bolt and Valkey stores and
+   the store's `Update`, an atomic read-modify-write per key against every other writer of
+   the row, other gateway processes included. It survives a gateway restart on the bolt and Valkey stores and
    slides with the thread's lifetime (`--thread-ttl`, 90 days by default): every turn refreshes
    the row, and after that long of silence the conversation has ended and the binding reads as
    absent. The row itself is kept for twice the lifetime, so a reply in a thread that ended gets

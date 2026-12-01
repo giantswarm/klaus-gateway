@@ -115,7 +115,7 @@ func (f *Facade) ThreadRecord(ctx context.Context, channel, channelID, threadID 
 }
 
 // UpdateThreadRecord applies mutate to the thread's row through the store's
-// per-key serialisation and, when mutate reports a change, stamps LastSeen =
+// per-key update and, when mutate reports a change, stamps LastSeen =
 // now, CreatedAt when unset and the facade's storeTTL: every handled message
 // slides the thread's lifetime and brings the row to the configured one. A
 // row whose conversation has ended is handed to mutate empty and as not

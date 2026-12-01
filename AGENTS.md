@@ -109,7 +109,8 @@ The store key is `<channel>|<channelID>|<threadID>` (three parts; the user slot 
 per-user web and CLI routes). A Slack thread's agent, initiator, grants, Session binding,
 in-flight task and held state (messages parked for a sign-in or an approval, a paused prompt) are one row in the store, sharing one sliding lifetime (`routing.threadTTL`, default 90 days). Every writer
 of that row (a channel's grant, the facade's task record, the binding) goes through
-`Store.Update`, which serialises a read-modify-write per key inside the process.
+`Store.Update`, an atomic read-modify-write per key against every other writer, other
+processes included (a compare-and-set on Valkey, so `mutate` may run more than once).
 
 ## Local testing
 
