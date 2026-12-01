@@ -9,7 +9,7 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next — one Slack prompt for every URL elicitation
+## 4.20.0 — one Slack prompt for every URL elicitation
 
 - Sign-ins, tool approvals muster asks for and any later URL elicitation get one Slack prompt:
   muster's message, *Open ↗ <host>*, *Done*, *Not now*. Opening the link no longer continues the
@@ -26,7 +26,7 @@ stable release tag while a `Next` section with content is left.
   one replica (the chart's default).
 - A prompt posted before the upgrade continues nothing; the person sends their message again.
 
-## Next - A2A server issuer configuration
+## 4.20.0 - A2A server issuer configuration
 
 The single-issuer flags `--a2a-server-issuer`, `--a2a-server-jwks-url`,
 `--a2a-server-audience`, `--a2a-server-allowed-clients`, `--a2a-server-token-url`,
@@ -41,7 +41,7 @@ already uses this list format.
 turn timeout or renewal mechanism. Set Dex's `expiry.idTokens` above that floor.
 A turn that outlasts its token can still fail; the runtime does not refresh it.
 
-## Next — an organization's agent starts by the organization's name only
+## 4.20.0 — an organization's agent starts by the organization's name only
 
 - Run agent-manager 4.0.0 or later before this release. The gateway starts an organization's
   agent only with `start_session`'s `organization`, and an older agent-manager does not take
@@ -54,7 +54,7 @@ A turn that outlasts its token can still fail; the runtime does not refresh it.
 - An agent in a namespace that agent-manager manages besides `a2a.namespace`
   (`kagent.additionalNamespaces`) does not start from the gateway.
 
-## Next - agentgateway checks and exchanges A2A client tokens
+## 4.20.0 - agentgateway checks and exchanges A2A client tokens
 
 - The A2A server accepts only the platform token agentgateway's exchange issues. Before enabling
   `a2aServer`, render agentgateway's JWT authentication, authorization rule and
