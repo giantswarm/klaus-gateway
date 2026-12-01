@@ -110,7 +110,7 @@ or `helm/`. Add a line when a review finds a new one.
 - **Every write of a thread's row is a compare-and-set.** `Store.Update` on Valkey writes only
   when the row is unchanged since it was read and runs `mutate` again otherwise, so a closure
   resets what it reports to its caller on every run; otherwise a retry keeps the outcome of an
-  attempt that was not written (#646).
+  attempt that was not written (#652).
 - **Valkey expires and evicts silently.** The gateway acts before a row's expiry, never on
   it; a row that must outlive its conversation carries its own longer TTL (#307).
 - **The Session request id is `SynthesizeContextID(channel, channelID, "", threadID, agentRef, workspace)`**
