@@ -9,6 +9,18 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next — the Slack adapter runs as one instance
+
+- With `slack.enabled` the chart refuses `replicaCount` above 1 and always uses the `Recreate`
+  strategy, not only when the bolt link-store volume is mounted. The adapter serialises a
+  thread's turns and its row's updates inside one process; two pods overlapping in a rolling
+  update both wrote the row and both resubscribed its turn in flight. A rollout now has a few
+  seconds without a gateway pod: Slack retries the Events API deliveries it makes meanwhile, and
+  a button clicked in that window shows Slack's error and is clicked again.
+- The note in 1.3.0 that a second replica works once the routing store is Valkey no longer
+  holds for Slack: the Secret link store and team reviews are safe across replicas, a thread's
+  row is not. Without Slack (the A2A server alone) the pods hold no thread state and may scale.
+
 ## 4.20.0 — one Slack prompt for every URL elicitation
 
 - Sign-ins, tool approvals muster asks for and any later URL elicitation get one Slack prompt:
