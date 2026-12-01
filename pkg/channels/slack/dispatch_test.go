@@ -48,7 +48,7 @@ func TestDispatch_TransientOBOError_PreservesPendingTask(t *testing.T) {
 	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", Subject: "U1", Text: "my answer"}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 
-	require.NotNil(t, a.takePendingTask("T1"), "transient OBO error must not consume the paused task")
+	require.NotNil(t, a.takePendingTask("D1", "T1"), "transient OBO error must not consume the paused task")
 }
 
 // A message arriving while another turn holds the thread slot pays the
@@ -64,8 +64,10 @@ func TestDispatch_BusyThread_TransientTokenErrorSurfaces(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	require.NoError(t, a.bindThreadAgent(t.Context(), "C1", "T1", "agent"))
-	require.True(t, a.acquireThread("T1"))
-	t.Cleanup(func() { a.releaseThread("T1") })
+	require.True(t, a.acquireThread("C1", "T1"))
+	t.Cleanup(func() {
+		a.releaseThread("C1", "T1")
+	})
 
 	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "T1", MessageID: "M2", Subject: "U1", Text: "follow-up"}
 	err := a.dispatch(t.Context(), msg, "C1")

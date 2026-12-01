@@ -208,7 +208,7 @@ func (a *Adapter) dropAfterDecline(ctx context.Context, entry connectorCompletio
 	}
 	switch {
 	case entry.held != nil:
-		a.settleSessionConnect(ctx, entry.slackUser, entry.threadTS, sessionConnectDeclined)
+		a.settleSessionConnect(ctx, entry.channel, entry.slackUser, entry.threadTS, sessionConnectDeclined)
 	case entry.answer != nil:
 		if rv, ok := a.decisionFor(ctx, entry.review, entry.slackUser); ok {
 			a.showDecisionStatus(ctx, rv, "")
@@ -301,7 +301,7 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion
 			reason = truncateRunes(escapeMrkdwn(res.Text), teamReviewReasonMax)
 		}
 		card := fmt.Sprintf(sessionConnectCardRefused, reason)
-		a.settleSessionConnectAs(ctx, entry.slackUser, entry.threadTS, fmt.Sprintf(sessionConnectRefusedFormat, entry.slackUser), card)
+		a.settleSessionConnectAs(ctx, entry.channel, entry.slackUser, entry.threadTS, fmt.Sprintf(sessionConnectRefusedFormat, entry.slackUser), card)
 		if err := a.apiClient().postEphemeralText(ctx, entry.channel, entry.slackUser, entry.threadTS, card); err != nil {
 			a.Logger.Warn("slack: session start refusal note failed", "thread", entry.threadTS, "error", err)
 		}
@@ -313,7 +313,7 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion
 		a.promptSessionConnect(ctx, entry.held.Msg, entry.held.SlackChannel, entry.slackUser, "", false, &pkga2a.ConnectRequiredError{SignIn: res.SignIn})
 		return
 	case ok:
-		a.settleSessionConnect(ctx, entry.slackUser, entry.threadTS, sessionConnectDelivered)
+		a.settleSessionConnect(ctx, entry.channel, entry.slackUser, entry.threadTS, sessionConnectDelivered)
 	}
 	if err := a.replayDispatch(ctx, entry.held.Msg, entry.held.SlackChannel); err != nil && !errors.Is(err, context.Canceled) {
 		a.Logger.Log(ctx, failureLogLevel(err), "slack: held message after Done failed", "user", entry.slackUser, "thread", entry.threadTS, "failure_class", channels.ClassifyFailure(err), "error", err)
@@ -324,7 +324,7 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion
 // resumeSignInTask resumes a task paused on a runtime's sign-in with accept,
 // if it is still paused on it.
 func (a *Adapter) resumeSignInTask(ctx context.Context, entry connectorCompletion) {
-	if a.pendingSignIn(entry.threadTS, entry.signInTask) == nil {
+	if a.pendingSignIn(entry.channel, entry.threadTS, entry.signInTask) == nil {
 		a.Logger.Info("slack: Done for a task no longer paused on it", "user", entry.slackUser, "thread", entry.threadTS, "task", entry.signInTask)
 		return
 	}

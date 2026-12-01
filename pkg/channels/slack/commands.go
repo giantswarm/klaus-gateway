@@ -133,7 +133,7 @@ func (a *Adapter) bareCommandFor(msg channels.InboundMessage) *command {
 	// rejection carrying that text, so the word stays the command and the
 	// card stays open. mute stays the command beside a question too, only to
 	// refuse: muting would leave the question unanswered (muteThread).
-	if task := a.peekPendingTask(msg.ThreadID); cmd.Name != cmdMute && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
+	if task := a.peekPendingTask(msg.ChannelID, msg.ThreadID); cmd.Name != cmdMute && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
 		return nil
 	}
 	return cmd
@@ -337,7 +337,7 @@ func (a *Adapter) handleCommand(ctx context.Context, cmd *command, slackUser, sl
 		if !permittedOnly() {
 			return true
 		}
-		if a.stopThread(threadID) {
+		if a.stopThread(slackChannel, threadID) {
 			note(stopStoppedNotice)
 			return true
 		}
@@ -345,7 +345,7 @@ func (a *Adapter) handleCommand(ctx context.Context, cmd *command, slackUser, sl
 		// paused task must be resolved with a rejection or the tool call dangles.
 		// Falling through to dispatch routes "stop" like a typed "stop" reply,
 		// which decisionFromText maps to a structured reject.
-		if a.hasPendingTask(threadID) {
+		if a.hasPendingTask(slackChannel, threadID) {
 			return false
 		}
 		note(stopNothingRunningNotice)

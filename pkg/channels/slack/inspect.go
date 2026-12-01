@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 // maxToolLogEntries bounds the retained tool-call log per thread: the last N
@@ -63,20 +65,20 @@ type threadToolLog struct {
 
 // beginToolLogTurn opens a new turn in threadID's tool log and returns its
 // ordinal. Called once per turn, on the first tool call the stream records.
-func (a *Adapter) beginToolLogTurn(threadID string) int {
+func (a *Adapter) beginToolLogTurn(slackChannel, threadID string) int {
 	a.toolLogMu.Lock()
 	defer a.toolLogMu.Unlock()
-	log := a.touchToolLogLocked(threadID)
+	log := a.touchToolLogLocked(slackChannel, threadID)
 	log.turns++
 	return log.turns
 }
 
 // appendToolLog retains one entry for threadID, evicting the oldest entries
 // past the per-thread cap.
-func (a *Adapter) appendToolLog(threadID string, e toolLogEntry) {
+func (a *Adapter) appendToolLog(slackChannel, threadID string, e toolLogEntry) {
 	a.toolLogMu.Lock()
 	defer a.toolLogMu.Unlock()
-	a.appendToolLogLocked(a.touchToolLogLocked(threadID), e)
+	a.appendToolLogLocked(a.touchToolLogLocked(slackChannel, threadID), e)
 }
 
 func (a *Adapter) appendToolLogLocked(log *threadToolLog, e toolLogEntry) {
@@ -96,10 +98,10 @@ func (a *Adapter) appendToolLogLocked(log *threadToolLog, e toolLogEntry) {
 // that has none either, first in, first out. A call_tool result is named by
 // the tool muster reports it dispatched; one that names none (a runtime error
 // before muster answered) closes the oldest call muster ran.
-func (a *Adapter) completeToolLog(threadID string, result toolLogEntry) {
+func (a *Adapter) completeToolLog(slackChannel, threadID string, result toolLogEntry) {
 	a.toolLogMu.Lock()
 	defer a.toolLogMu.Unlock()
-	log := a.touchToolLogLocked(threadID)
+	log := a.touchToolLogLocked(slackChannel, threadID)
 	for i := range log.entries {
 		e := &log.entries[i]
 		if e.turn != result.turn || e.state != toolRunning || e.callID != result.callID {
@@ -116,27 +118,27 @@ func (a *Adapter) completeToolLog(threadID string, result toolLogEntry) {
 
 // touchToolLogLocked returns threadID's log, creating it when absent, sweeping
 // expired siblings, and refreshing the entry's deadline. Caller holds toolLogMu.
-func (a *Adapter) touchToolLogLocked(threadID string) *threadToolLog {
+func (a *Adapter) touchToolLogLocked(slackChannel, threadID string) *threadToolLog {
 	now := time.Now()
 	if a.toolLogs == nil {
-		a.toolLogs = make(map[string]ttlEntry[*threadToolLog])
+		a.toolLogs = make(map[store.Key]ttlEntry[*threadToolLog])
 	}
 	sweepExpired(a.toolLogs, now)
-	entry, ok := a.toolLogs[threadID]
+	entry, ok := a.toolLogs[slackThreadKey(slackChannel, threadID)]
 	if !ok {
 		entry = ttlEntry[*threadToolLog]{value: &threadToolLog{}}
 	}
 	entry.expires = now.Add(threadStateTTL)
-	a.toolLogs[threadID] = entry
+	a.toolLogs[slackThreadKey(slackChannel, threadID)] = entry
 	return entry.value
 }
 
 // toolLogSnapshot returns a copy of threadID's retained entries and the count
 // of entries the cap evicted. Empty when the thread has no live log.
-func (a *Adapter) toolLogSnapshot(threadID string) (entries []toolLogEntry, dropped int) {
+func (a *Adapter) toolLogSnapshot(slackChannel, threadID string) (entries []toolLogEntry, dropped int) {
 	a.toolLogMu.Lock()
 	defer a.toolLogMu.Unlock()
-	entry, ok := a.toolLogs[threadID]
+	entry, ok := a.toolLogs[slackThreadKey(slackChannel, threadID)]
 	if !ok || time.Now().After(entry.expires) {
 		return nil, 0
 	}
@@ -232,14 +234,14 @@ func (a *Adapter) handleInspectOpen(ctx context.Context, payload interactionPayl
 // retained" guidance instead.
 func (a *Adapter) postInspection(ctx context.Context, slackChannel, threadID, slackUser, triggerID string) {
 	client := a.apiClient()
-	entries, dropped := a.toolLogSnapshot(threadID)
+	entries, dropped := a.toolLogSnapshot(slackChannel, threadID)
 	notice := ""
 	if len(entries) == 0 {
-		notice = a.inspectEmptyNotice(threadID)
+		notice = a.inspectEmptyNotice(slackChannel, threadID)
 	}
 
 	if triggerID != "" {
-		view := inspectionView(threadID, nil, a.inspectionModalBlocks(threadID, nil))
+		view := inspectionView(slackChannel, threadID, nil, a.inspectionModalBlocks(slackChannel, threadID, nil))
 		err := client.viewsOpen(ctx, triggerID, view)
 		if err == nil {
 			return
@@ -265,8 +267,8 @@ func (a *Adapter) postInspection(ctx context.Context, slackChannel, threadID, sl
 
 // inspectEmptyNotice is what the inspection says of a thread with no retained
 // tool activity.
-func (a *Adapter) inspectEmptyNotice(threadID string) string {
-	if a.threadEngaged(threadID) {
+func (a *Adapter) inspectEmptyNotice(slackChannel, threadID string) string {
+	if a.threadEngaged(slackChannel, threadID) {
 		return inspectRetainedElsewhereHint
 	}
 	return inspectNothingRetainedNotice
@@ -274,10 +276,10 @@ func (a *Adapter) inspectEmptyNotice(threadID string) string {
 
 // inspectionModalBlocks renders threadID's current log for the modal, the
 // calls expanded names open with their details.
-func (a *Adapter) inspectionModalBlocks(threadID string, expanded []int) []any {
-	entries, dropped := a.toolLogSnapshot(threadID)
+func (a *Adapter) inspectionModalBlocks(slackChannel, threadID string, expanded []int) []any {
+	entries, dropped := a.toolLogSnapshot(slackChannel, threadID)
 	if len(entries) == 0 {
-		return []any{sectionBlock(a.inspectEmptyNotice(threadID))}
+		return []any{sectionBlock(a.inspectEmptyNotice(slackChannel, threadID))}
 	}
 	return inspectionBlocks(entries, dropped, expanded, true)
 }
@@ -286,13 +288,14 @@ func (a *Adapter) inspectionModalBlocks(threadID string, expanded []int) []any {
 // for its "Show details" clicks: the thread it shows, and the ids of the calls
 // open with their details.
 type inspectViewState struct {
+	Channel  string `json:"c,omitempty"`
 	Thread   string `json:"t"`
 	Expanded []int  `json:"e,omitempty"`
 }
 
 // inspectionView is the modal that shows the inspection blocks.
-func inspectionView(threadID string, expanded []int, blocks []any) map[string]any {
-	state, _ := json.Marshal(inspectViewState{Thread: threadID, Expanded: expanded})
+func inspectionView(slackChannel, threadID string, expanded []int, blocks []any) map[string]any {
+	state, _ := json.Marshal(inspectViewState{Channel: slackChannel, Thread: threadID, Expanded: expanded})
 	return map[string]any{
 		bkType:            bkModal,
 		bkCallbackID:      inspectViewCallbackID,
@@ -312,7 +315,7 @@ func (a *Adapter) handleInspectToggle(ctx context.Context, payload interactionPa
 		return
 	}
 	var state inspectViewState
-	if err := json.Unmarshal([]byte(payload.View.PrivateMetadata), &state); err != nil || state.Thread == "" {
+	if err := json.Unmarshal([]byte(payload.View.PrivateMetadata), &state); err != nil || state.Thread == "" || state.Channel == "" {
 		return
 	}
 	id, err := strconv.Atoi(payload.Actions[0].Value)
@@ -324,7 +327,7 @@ func (a *Adapter) handleInspectToggle(ctx context.Context, payload interactionPa
 	} else {
 		state.Expanded = append(state.Expanded, id)
 	}
-	view := inspectionView(state.Thread, state.Expanded, a.inspectionModalBlocks(state.Thread, state.Expanded))
+	view := inspectionView(state.Channel, state.Thread, state.Expanded, a.inspectionModalBlocks(state.Channel, state.Thread, state.Expanded))
 	if err := a.apiClient().viewsUpdate(ctx, payload.View.ID, payload.View.Hash, view); err != nil {
 		a.Logger.Warn("slack: redraw the inspection modal failed", "thread", state.Thread, "user", payload.User.ID, "error", err)
 	}

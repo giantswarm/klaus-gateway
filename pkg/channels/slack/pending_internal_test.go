@@ -14,26 +14,26 @@ func TestStorePendingTask_SweepsExpiredEntries(t *testing.T) {
 	a := &Adapter{}
 	a.storePendingTask("t-old", &pendingTask{TaskID: "old"})
 	a.threadsMu.Lock()
-	a.threads["t-old"].pending.storedAt = time.Now().Add(-pendingTTL - time.Minute)
+	a.threads[slackThreadKey("", "t-old")].pending.storedAt = time.Now().Add(-pendingTTL - time.Minute)
 	a.threadsMu.Unlock()
 
 	a.storePendingTask("t-new", &pendingTask{TaskID: "new"})
 
-	require.False(t, a.hasPendingTask("t-old"), "expired pending task must be swept")
-	require.True(t, a.hasPendingTask("t-new"))
+	require.False(t, a.hasPendingTask("", "t-old"), "expired pending task must be swept")
+	require.True(t, a.hasPendingTask("", "t-new"))
 }
 
 func TestStorePendingAccess_SweepsExpiredEntries(t *testing.T) {
 	a := &Adapter{}
 	a.storePendingAccess("t1", "U-old", &pendingAccessReq{msg: channels.InboundMessage{Text: "old"}})
 	a.pendingAccessMu.Lock()
-	a.pendingAccess["t1"]["U-old"][0].storedAt = time.Now().Add(-pendingTTL - time.Minute)
+	a.pendingAccess[slackThreadKey("", "t1")]["U-old"][0].storedAt = time.Now().Add(-pendingTTL - time.Minute)
 	a.pendingAccessMu.Unlock()
 
 	a.storePendingAccess("t2", "U-new", &pendingAccessReq{msg: channels.InboundMessage{Text: "new"}})
 
-	require.Empty(t, a.takePendingAccess("t1", "U-old"), "expired parked request must be swept")
-	require.Len(t, a.takePendingAccess("t2", "U-new"), 1)
+	require.Empty(t, a.takePendingAccess("", "t1", "U-old"), "expired parked request must be swept")
+	require.Len(t, a.takePendingAccess("", "t2", "U-new"), 1)
 }
 
 // storePendingAccess reports new only for the first parked request per (thread,
@@ -59,14 +59,14 @@ func TestStorePendingAccess_QueueOrderAndCap(t *testing.T) {
 		require.Equal(t, i > maxParkedPerThread, dropped, "an eviction is reported exactly when the cap overflows (message %d)", i)
 	}
 
-	got := a.takePendingAccess("t1", "U1")
+	got := a.takePendingAccess("", "t1", "U1")
 	require.Len(t, got, maxParkedPerThread, "the queue is capped")
 	var texts []string
 	for _, r := range got {
 		texts = append(texts, r.msg.Text)
 	}
 	require.Equal(t, []string{"m3", "m4", "m5", "m6", "m7"}, texts, "oldest dropped past the cap, order preserved")
-	require.Empty(t, a.takePendingAccess("t1", "U1"), "take clears the queue")
+	require.Empty(t, a.takePendingAccess("", "t1", "U1"), "take clears the queue")
 }
 
 // takePendingLogin drops entries older than pendingTTL, so a sign-in completed
@@ -76,12 +76,12 @@ func TestTakePendingLogin_DropsExpiredEntries(t *testing.T) {
 	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T1", Text: "stale"}})
 	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T1", Text: "fresh"}})
 	a.pendingLoginMu.Lock()
-	a.pendingLogin["U1"]["T1"][0].storedAt = time.Now().Add(-pendingTTL - time.Minute)
+	a.pendingLogin["U1"][slackThreadKey("", "T1")][0].storedAt = time.Now().Add(-pendingTTL - time.Minute)
 	a.pendingLoginMu.Unlock()
 
 	got := a.takePendingLogin("U1")
-	require.Len(t, got["T1"], 1)
-	require.Equal(t, "fresh", got["T1"][0].msg.Text, "the expired entry is dropped, the fresh one survives")
+	require.Len(t, got[slackThreadKey("", "T1")], 1)
+	require.Equal(t, "fresh", got[slackThreadKey("", "T1")][0].msg.Text, "the expired entry is dropped, the fresh one survives")
 }
 
 func TestIsBareAuthUtterance(t *testing.T) {

@@ -227,7 +227,7 @@ func TestInteractionsHandler_Approve(t *testing.T) {
 	require.True(t, strings.HasPrefix(gotText.(string), "Approved by <@U001> · <!date^"), "the card names who approved, and when: %v", gotText)
 
 	// Pending task should be cleared.
-	require.Nil(t, a.takePendingTask("T001"))
+	require.Nil(t, a.takePendingTask("C001", "T001"))
 }
 
 // linkedOBO returns a fixed token for one linked Slack user and
@@ -422,7 +422,7 @@ func TestHandleDecision_CorruptSessionResetsUnderTurnIdentity(t *testing.T) {
 		"the reset deletes the initiator's session under the initiator's token")
 	require.Contains(t, strings.Join(posts(), "\n"), "The session is reset",
 		"the thread is told the session was reset")
-	require.False(t, a.hasPendingTask("T001"),
+	require.False(t, a.hasPendingTask("C001", "T001"),
 		"a task inside the deleted session must not stay pending")
 }
 
@@ -441,7 +441,7 @@ func TestHandleDecision_CorruptSessionPreStreamDropsPendingTask(t *testing.T) {
 	err := a.handleDecision(t.Context(), "C001", "T001", "MSG001", "U001", hitlAction{kind: hitlApprove})
 	require.Error(t, err)
 
-	require.False(t, a.hasPendingTask("T001"),
+	require.False(t, a.hasPendingTask("C001", "T001"),
 		"the re-stored task points into the deleted session and must be dropped")
 	all := strings.Join(posts(), "\n")
 	require.Contains(t, all, "The session is reset", "the reset notice is posted")
@@ -470,7 +470,7 @@ func TestSignInClickIsBareAck(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	posts, updates, ephemeral := sink.counts()
 	require.Zero(t, posts+updates+ephemeral, "a sign-in click must trigger no Slack call")
-	require.True(t, a.hasPendingTask("T001"), "a sign-in click must not consume the pending task")
+	require.True(t, a.hasPendingTask("C001", "T001"), "a sign-in click must not consume the pending task")
 }
 
 // A button decision that fails before the stream starts must tell the thread:
@@ -482,7 +482,7 @@ func TestHandleDecision_ResumeFailurePostsNote(t *testing.T) {
 
 	err := a.handleDecision(t.Context(), "C001", "T001", "MSG001", "U001", hitlAction{kind: hitlApprove})
 	require.Error(t, err)
-	require.NotNil(t, a.takePendingTask("T001"), "the task must be re-stored so a typed reply can retry")
+	require.NotNil(t, a.takePendingTask("C001", "T001"), "the task must be re-stored so a typed reply can retry")
 	require.Contains(t, paths(), "/chat.postMessage", "a failure note must reach the thread")
 }
 
@@ -642,7 +642,7 @@ func TestHandleDecision_OBO_TokenMintFailurePreservesTask(t *testing.T) {
 	}
 	sink.mu.Unlock()
 	require.Len(t, threadPosts, 1, "the thread notice must be the only message posted in the thread (no resume placeholder)")
-	require.True(t, a.hasPendingTask("T001"), "pending task must be preserved for retry")
+	require.True(t, a.hasPendingTask("C001", "T001"), "pending task must be preserved for retry")
 	require.Zero(t, gw.sendCount(), "the paused task must not be resumed on token-mint failure")
 }
 
@@ -678,7 +678,7 @@ func TestHandleDecision_OBO_SuccessResumes(t *testing.T) {
 	}, flowWait, 10*time.Millisecond, "a linked clicker must resume the paused task")
 
 	require.True(t, slices.ContainsFunc(sink.updateTexts(), func(s string) bool { return strings.HasPrefix(s, "Approved by <@U_LINKED> · ") }), "success path must rewrite the card to name who approved")
-	require.False(t, a.hasPendingTask("T001"), "resumed task must be consumed")
+	require.False(t, a.hasPendingTask("C001", "T001"), "resumed task must be consumed")
 	require.Equal(t, "human-token", gw.lastCompletion().BearerToken, "the resume must carry the clicker's human token")
 	require.NotNil(t, gw.lastCompletion().Decision, "the resume carries the decision")
 }
@@ -735,7 +735,7 @@ func TestInteractionsHandler_OnlookerCannotDecide(t *testing.T) {
 	mu.Lock()
 	require.Zero(t, resumes, "an onlooker click must not resume or cancel the task")
 	mu.Unlock()
-	require.NotNil(t, a.takePendingTask("T001"), "pending task left intact for the owner")
+	require.NotNil(t, a.takePendingTask("C001", "T001"), "pending task left intact for the owner")
 }
 
 func TestSelectedChoiceIndices(t *testing.T) {
@@ -975,7 +975,7 @@ func TestHandleDecision_FormIncompleteNudges(t *testing.T) {
 		return eph >= 1
 	}, flowWait, 10*time.Millisecond, "incomplete form must nudge the user")
 	require.Zero(t, gw.sendCount(), "incomplete form must not resume the task")
-	require.True(t, a.hasPendingTask("T001"), "incomplete form must leave the task pending")
+	require.True(t, a.hasPendingTask("C001", "T001"), "incomplete form must leave the task pending")
 	require.Contains(t, sink.ephemeralTexts(), formIncompleteNudge, "partial form must use the answer-every-question nudge")
 	posts, updates, _ := sink.counts()
 	require.Zero(t, posts, "incomplete form must not mint a token or prompt sign-in")
@@ -1014,7 +1014,7 @@ func TestHandleDecision_FormEmptyUsesFormNudge(t *testing.T) {
 		return slices.Contains(sink.ephemeralTexts(), formIncompleteNudge)
 	}, flowWait, 10*time.Millisecond, "empty form must use the answer-every-question nudge")
 	require.Zero(t, gw.sendCount(), "empty form must not resume the task")
-	require.True(t, a.hasPendingTask("T001"), "empty form must leave the task pending")
+	require.True(t, a.hasPendingTask("C001", "T001"), "empty form must leave the task pending")
 }
 
 // A Submit whose selected indices are all out of range for the pending prompt
@@ -1075,7 +1075,7 @@ func TestHandleDecision_FormStaleSelectionNudges(t *testing.T) {
 		return slices.Contains(sink.ephemeralTexts(), formIncompleteNudge)
 	}, flowWait, 10*time.Millisecond, "stale form selection must nudge, not resume")
 	require.Zero(t, gw.sendCount(), "stale form selection must not resume the task")
-	require.True(t, a.hasPendingTask("T001"), "stale form selection must leave the task pending")
+	require.True(t, a.hasPendingTask("C001", "T001"), "stale form selection must leave the task pending")
 }
 
 // A Submit click on a multi-select ask_user widget resumes the paused task with
@@ -1168,7 +1168,7 @@ func TestHandleDecision_SubmitWithNoSelectionIsNudged(t *testing.T) {
 	}, flowWait, 10*time.Millisecond, "empty submit must nudge the user")
 	require.Contains(t, sink.ephemeralTexts(), choiceSelectNudge, "the nudge asks for a choice")
 	require.Zero(t, gw.sendCount(), "empty submit must not resume the task")
-	require.True(t, a.hasPendingTask("T001"), "empty submit must leave the task pending")
+	require.True(t, a.hasPendingTask("C001", "T001"), "empty submit must leave the task pending")
 }
 
 // An onlooker clicking Submit with nothing selected must be refused by the
@@ -1203,7 +1203,7 @@ func TestHandleDecision_OnlookerEmptySubmitIsRefused(t *testing.T) {
 	require.Contains(t, sink.ephemeralTexts(), accessDecisionRefusal, "onlooker must be refused, not nudged")
 	require.NotContains(t, sink.ephemeralTexts(), choiceSelectNudge, "onlooker must not see the choice-select nudge")
 	require.Zero(t, gw.sendCount(), "onlooker submit must not resume the task")
-	require.True(t, a.hasPendingTask("T001"), "onlooker submit must leave the task pending")
+	require.True(t, a.hasPendingTask("C001", "T001"), "onlooker submit must leave the task pending")
 }
 
 func TestThreadGate_Active(t *testing.T) {
@@ -1224,7 +1224,7 @@ func TestThreadGate_Active(t *testing.T) {
 	require.True(t, active("T001"))
 
 	// Pending task on a different thread.
-	a.storePendingTask("T002", &pendingTask{TaskID: "x"})
+	a.storePendingTask("T002", &pendingTask{TaskID: "x", Channel: "C001"})
 	require.True(t, active("T002"))
 	require.False(t, active("T003"))
 }
@@ -1272,13 +1272,13 @@ func TestParkPendingLogin_OrderedAndCappedPerThread(t *testing.T) {
 	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T2", Text: "other"}})
 
 	got := a.takePendingLogin("U1")
-	require.Len(t, got["T1"], maxParkedPerThread, "each thread's queue is capped")
+	require.Len(t, got[slackThreadKey("", "T1")], maxParkedPerThread, "each thread's queue is capped")
 	var texts []string
-	for _, r := range got["T1"] {
+	for _, r := range got[slackThreadKey("", "T1")] {
 		texts = append(texts, r.msg.Text)
 	}
 	require.Equal(t, []string{"m3", "m4", "m5", "m6", "m7"}, texts, "oldest dropped past the cap, order preserved")
-	require.Len(t, got["T2"], 1, "other threads are independent")
+	require.Len(t, got[slackThreadKey("", "T2")], 1, "other threads are independent")
 	require.Nil(t, a.takePendingLogin("U1"), "take clears the user")
 }
 
@@ -1317,7 +1317,7 @@ func TestOnUserLinkedRewritesSignInAnchor(t *testing.T) {
 		Secrets: Secrets{BotToken: "test-bot-token"}, //nolint:gosec
 		APIBase: srv.URL,
 	}
-	a.recordSignInAnchor("U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
+	a.recordSignInAnchor("C1", "U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
 
 	a.OnUserLinked(t.Context(), "U001", "alice@example.com")
 	require.Eventually(t, func() bool { return len(updates()) == 1 },
@@ -1351,13 +1351,13 @@ func TestOnUserLinkedFailedRewriteRerecordsAnchor(t *testing.T) {
 		APIBase: srv.URL,
 		Logger:  slog.New(slog.DiscardHandler),
 	}
-	a.recordSignInAnchor("U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
+	a.recordSignInAnchor("C1", "U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
 
 	a.OnUserLinked(t.Context(), "U001", "alice@example.com")
 	require.Eventually(t, func() bool {
 		a.signInPromptedMu.Lock()
 		defer a.signInPromptedMu.Unlock()
-		entry, ok := a.signInPrompted["U001\x00T1"]
+		entry, ok := a.signInPrompted[userThreadKey("C1", "T1", "U001")]
 		return ok && entry.value.ts == "111.111"
 	}, flowWait, 10*time.Millisecond, "the anchor must survive a failed rewrite")
 }
@@ -1383,7 +1383,7 @@ func TestTokenUseConvergesFailedAnchorRewrite(t *testing.T) {
 		Logger:  slog.New(slog.DiscardHandler),
 		OBO:     linkedOBO{user: "U001", token: "human-token"},
 	}
-	a.recordSignInAnchor("U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
+	a.recordSignInAnchor("C1", "U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
 
 	a.OnUserLinked(t.Context(), "U001", "alice@example.com")
 	// updates==1 proves the link-time rewrite drained the anchor and failed;
@@ -1394,7 +1394,7 @@ func TestTokenUseConvergesFailedAnchorRewrite(t *testing.T) {
 		}
 		a.signInPromptedMu.Lock()
 		defer a.signInPromptedMu.Unlock()
-		entry, ok := a.signInPrompted["U001\x00T1"]
+		entry, ok := a.signInPrompted[userThreadKey("C1", "T1", "U001")]
 		return ok && entry.value.ts == "111.111"
 	}, flowWait, 10*time.Millisecond, "the first rewrite fails and re-records the anchor")
 
@@ -1406,7 +1406,7 @@ func TestTokenUseConvergesFailedAnchorRewrite(t *testing.T) {
 		}
 		a.signInPromptedMu.Lock()
 		defer a.signInPromptedMu.Unlock()
-		_, stillThere := a.signInPrompted["U001\x00T1"]
+		_, stillThere := a.signInPrompted[userThreadKey("C1", "T1", "U001")]
 		return !stillThere
 	}, flowWait, 10*time.Millisecond, "a successful token use must retry the rewrite and drain the anchor")
 }
@@ -1426,7 +1426,7 @@ func TestOnUserLinkedAnchorNeverNamesAgent(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), &fakeGateway{Facade: newMemoryRecorder()}))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	a.accessPolicy().SetInitiator(t.Context(), "C1", "T1", "U001") // the parked user owns the thread, so the replay reaches the agent
-	a.recordSignInAnchor("U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
+	a.recordSignInAnchor("C1", "U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
 	a.parkPendingLogin("U001", &pendingLoginReq{
 		msg:          channels.InboundMessage{Subject: "U001", ThreadID: "T1", MessageID: "T1", Text: "what failed?"},
 		slackChannel: "C1",
@@ -1470,7 +1470,7 @@ func TestOnUserLinkedDoesNotBlockOnAnchorRewrite(t *testing.T) {
 		Secrets: Secrets{BotToken: "test-bot-token"}, //nolint:gosec
 		APIBase: srv.URL,
 	}
-	a.recordSignInAnchor("U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
+	a.recordSignInAnchor("C1", "U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
 
 	returned := make(chan struct{})
 	go func() {
@@ -1501,7 +1501,7 @@ func TestOnUserLinkedEmptyEmailUsesGenericText(t *testing.T) {
 		Secrets: Secrets{BotToken: "test-bot-token"}, //nolint:gosec
 		APIBase: srv.URL,
 	}
-	a.recordSignInAnchor("U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
+	a.recordSignInAnchor("C1", "U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
 	a.OnUserLinked(t.Context(), "U001", "")
 
 	require.Eventually(t, func() bool { return len(updates()) == 1 },
@@ -1512,26 +1512,26 @@ func TestOnUserLinkedEmptyEmailUsesGenericText(t *testing.T) {
 }
 
 func TestTakeSignInAnchorsSkipsExpiredAndUnposted(t *testing.T) {
-	a := &Adapter{signInPrompted: map[string]ttlEntry[signInAnchor]{
-		"U1\x00T1": {value: signInAnchor{channel: "C1", ts: "1.1"}, expires: time.Now().Add(-time.Minute)},
-		"U1\x00T2": {expires: time.Now().Add(time.Hour)}, // reserved but the post failed: no ts
-		"U1\x00T3": {value: signInAnchor{channel: "C1", ts: "3.3"}, expires: time.Now().Add(time.Hour)},
-		"U2\x00T1": {value: signInAnchor{channel: "C1", ts: "9.9"}, expires: time.Now().Add(time.Hour)},
+	a := &Adapter{signInPrompted: map[userThread]ttlEntry[signInAnchor]{
+		userThreadKey("C1", "T1", "U1"): {value: signInAnchor{channel: "C1", ts: "1.1"}, expires: time.Now().Add(-time.Minute)},
+		userThreadKey("C1", "T2", "U1"): {expires: time.Now().Add(time.Hour)}, // reserved but the post failed: no ts
+		userThreadKey("C1", "T3", "U1"): {value: signInAnchor{channel: "C1", ts: "3.3"}, expires: time.Now().Add(time.Hour)},
+		userThreadKey("C1", "T1", "U2"): {value: signInAnchor{channel: "C1", ts: "9.9"}, expires: time.Now().Add(time.Hour)},
 	}}
-	require.Equal(t, []signInAnchor{{channel: "C1", ts: "3.3", threadID: "T3"}}, a.takeSignInAnchors("U1"))
+	require.Equal(t, []signInAnchor{{channel: "C1", ts: "3.3", threadID: "T3", originChannel: "C1"}}, a.takeSignInAnchors("U1"))
 	require.Empty(t, a.takeSignInAnchors("U1"), "take clears the user's entries")
 	require.Len(t, a.takeSignInAnchors("U2"), 1, "other users' entries are untouched")
 }
 
 func TestRecordSignInAnchorRePromptOverwrites(t *testing.T) {
 	a := &Adapter{}
-	a.recordSignInAnchor("U1", "T1", signInAnchor{channel: "C1", ts: "1.1"})
-	a.recordSignInAnchor("U1", "T1", signInAnchor{channel: "C1", ts: "2.2"})
+	a.recordSignInAnchor("C1", "U1", "T1", signInAnchor{channel: "C1", ts: "1.1"})
+	a.recordSignInAnchor("C1", "U1", "T1", signInAnchor{channel: "C1", ts: "2.2"})
 	anchors := a.takeSignInAnchors("U1")
 	require.Len(t, anchors, 1)
 	require.False(t, anchors[0].nudgedAt.IsZero(), "recording arms the nudge throttle")
 	anchors[0].nudgedAt = time.Time{}
-	require.Equal(t, []signInAnchor{{channel: "C1", ts: "2.2", threadID: "T1"}}, anchors)
+	require.Equal(t, []signInAnchor{{channel: "C1", ts: "2.2", threadID: "T1", originChannel: "C1"}}, anchors)
 }
 
 // A click on a prompt message whose task was already resumed (the thread
@@ -1597,7 +1597,7 @@ func TestHandleDecision_StaleSubmitRefusedAsSuperseded(t *testing.T) {
 		return false
 	}, flowWait, 10*time.Millisecond, "the stale prompt message is rewritten as superseded")
 	require.Zero(t, gw.sendCount(), "a stale click must not resume the newer pending task")
-	require.True(t, a.hasPendingTask("T001"), "the pending task stays resumable")
+	require.True(t, a.hasPendingTask("C001", "T001"), "the pending task stays resumable")
 }
 
 // A legacy button value (raw threadID, no task binding) still routes: the

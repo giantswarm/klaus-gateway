@@ -65,7 +65,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 		if !isCorruptSessionErr(err) {
 			return
 		}
-		a.takePendingTask(msg.ThreadID)
+		a.takePendingTask(msg.ChannelID, msg.ThreadID)
 		a.recoverCorruptSession(ctx, msg, slackChannel)
 	}()
 
@@ -100,7 +100,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 		}
 	}
 
-	turnCtx, done := a.registerTurn(ctx, msg.ThreadID)
+	turnCtx, done := a.registerTurn(ctx, msg.ChannelID, msg.ThreadID)
 	defer done()
 
 	a.logTurnDispatch(ctx, msg, slackUser, task != nil, agentSource)
@@ -137,7 +137,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// A Session start that went through settles the thread's Connect prompt
 	// surfaces, however the person connected; the message a prompt held
 	// stays unsent, this turn is the new message.
-	a.settleSessionConnect(ctx, slackUser, msg.ThreadID, sessionConnectSignedIn)
+	a.settleSessionConnect(ctx, msg.ChannelID, slackUser, msg.ThreadID, sessionConnectSignedIn)
 
 	// The turn context feeds the whole stream so a stop cancels the turn, and an
 	// aborted consumer releases the producer goroutine. The branding client is

@@ -70,7 +70,7 @@ func TestStorePendingTask_SweptPromptReleasesTheSession(t *testing.T) {
 
 	a.storePendingTask("1.0", &pendingTask{TaskID: "old", Channel: "C-old"})
 	a.threadsMu.Lock()
-	a.threads["1.0"].pending.storedAt = time.Now().Add(-pendingTTL - time.Minute)
+	a.threads[slackThreadKey("C-old", "1.0")].pending.storedAt = time.Now().Add(-pendingTTL - time.Minute)
 	a.threadsMu.Unlock()
 
 	a.storePendingTask("2.0", &pendingTask{TaskID: "new", Channel: "C-new"})

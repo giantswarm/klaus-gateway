@@ -77,8 +77,8 @@ func TestMaybePostSignIn_RepromptsAfterLinkExpiry(t *testing.T) {
 
 	staleAt := time.Now().Add(-signInNudgeTTL - time.Minute)
 	a.signInPromptedMu.Lock()
-	a.signInPrompted = map[string]ttlEntry[signInAnchor]{
-		"U1\x00T1": {
+	a.signInPrompted = map[userThread]ttlEntry[signInAnchor]{
+		userThreadKey("D1", "T1", "U1"): {
 			value:   signInAnchor{channel: "D1", ts: "old.000", nudgedAt: staleAt},
 			expires: time.Now().Add(pendingTTL),
 		},
@@ -146,7 +146,7 @@ func TestPostSignIn_DMPromptStaysAddressable(t *testing.T) {
 func TestUpdateSignInAnchors_ConfirmsPerSurface(t *testing.T) {
 	a, srv := newTestAdapter(t)
 
-	a.recordSignInAnchor("U1", "T1", signInAnchor{channel: "C1", ephemeral: true})
+	a.recordSignInAnchor("C1", "U1", "T1", signInAnchor{channel: "C1", ephemeral: true})
 	a.updateSignInAnchors(t.Context(), "U1")
 	require.Equal(t, int32(1), srv.ephemerals.Load(), "a channel prompt is confirmed privately")
 	require.Zero(t, srv.updates.Load(), "an ephemeral prompt has no message to rewrite")
@@ -154,7 +154,7 @@ func TestUpdateSignInAnchors_ConfirmsPerSurface(t *testing.T) {
 	require.Contains(t, srv.ephemeralTexts[0], "Signed in")
 	srv.mu.Unlock()
 
-	a.recordSignInAnchor("U2", "T2", signInAnchor{channel: "D2", ts: "p.000"})
+	a.recordSignInAnchor("C1", "U2", "T2", signInAnchor{channel: "D2", ts: "p.000"})
 	a.updateSignInAnchors(t.Context(), "U2")
 	require.Equal(t, int32(1), srv.updates.Load(), "a DM prompt is rewritten in place")
 	require.Equal(t, int32(1), srv.ephemerals.Load(), "the DM rewrite posts nothing new")
@@ -206,7 +206,7 @@ func TestUpdateSignInAnchors_ReplacesTheClickedChannelPrompt(t *testing.T) {
 	a, srv := newTestAdapter(t)
 	rec, responseURL := newResponseURLRecorder(t, http.StatusOK)
 
-	a.recordSignInAnchor("U1", "T1", signInAnchor{channel: "C1", ephemeral: true, promptID: "P1"})
+	a.recordSignInAnchor("C1", "U1", "T1", signInAnchor{channel: "C1", ephemeral: true, promptID: "P1"})
 	a.routeInteraction(t.Context(), signInClick("U1", "T1|P1", responseURL))
 	a.updateSignInAnchors(t.Context(), "U1")
 
@@ -226,8 +226,8 @@ func TestUpdateSignInAnchors_FailedReplacePostsTheConfirmation(t *testing.T) {
 	a, srv := newTestAdapter(t)
 	rec, responseURL := newResponseURLRecorder(t, http.StatusNotFound)
 
-	a.recordSignInAnchor("U1", "T1", signInAnchor{channel: "C1", ephemeral: true, promptID: "P1"})
-	a.recordSignInClick("U1", "T1|P1", responseURL)
+	a.recordSignInAnchor("C1", "U1", "T1", signInAnchor{channel: "C1", ephemeral: true, promptID: "P1"})
+	a.recordSignInClick("C1", "U1", "T1|P1", responseURL)
 	a.updateSignInAnchors(t.Context(), "U1")
 
 	require.Len(t, rec.calls(), 1, "the replace was tried")
@@ -242,32 +242,32 @@ func TestRecordSignInClick_OnlyFillsTheClickedPromptsAnchor(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	responseURL := "https://hooks.slack.test/actions/1"
 
-	a.recordSignInClick("U1", "T1|P1", responseURL)
+	a.recordSignInClick("C1", "U1", "T1|P1", responseURL)
 	require.Empty(t, a.takeSignInAnchors("U1"), "a click without a prompt records nothing")
 
-	a.recordSignInAnchor("U1", "T1", signInAnchor{channel: "C1", ephemeral: true, promptID: "P1"})
-	a.recordSignInClick("U1", "T2|P1", responseURL)
-	a.recordSignInClick("U2", "T1|P1", responseURL)
-	a.recordSignInClick("U1", "T1", responseURL)
+	a.recordSignInAnchor("C1", "U1", "T1", signInAnchor{channel: "C1", ephemeral: true, promptID: "P1"})
+	a.recordSignInClick("C1", "U1", "T2|P1", responseURL)
+	a.recordSignInClick("C1", "U2", "T1|P1", responseURL)
+	a.recordSignInClick("C1", "U1", "T1", responseURL)
 	anchors := a.takeSignInAnchors("U1")
 	require.Len(t, anchors, 1)
 	require.Empty(t, anchors[0].responseURL, "a click in another thread, by another user, or without a prompt ID is not filed")
 
-	a.recordSignInAnchor("U1", "T1", signInAnchor{channel: "C1", ephemeral: true, promptID: "P2"})
-	a.recordSignInClick("U1", "T1|P2", responseURL)
-	a.recordSignInClick("U1", "T1|P1", "https://hooks.slack.test/actions/old")
+	a.recordSignInAnchor("C1", "U1", "T1", signInAnchor{channel: "C1", ephemeral: true, promptID: "P2"})
+	a.recordSignInClick("C1", "U1", "T1|P2", responseURL)
+	a.recordSignInClick("C1", "U1", "T1|P1", "https://hooks.slack.test/actions/old")
 	anchors = a.takeSignInAnchors("U1")
 	require.Len(t, anchors, 1)
 	require.Equal(t, responseURL, anchors[0].responseURL, "a later click on the expired card keeps the current card's handle")
 
-	a.recordSignInAnchor("U1", "T1", signInAnchor{channel: "D1", ts: "p.000"})
-	a.recordSignInClick("U1", "T1|P1", responseURL)
+	a.recordSignInAnchor("C1", "U1", "T1", signInAnchor{channel: "D1", ts: "p.000"})
+	a.recordSignInClick("C1", "U1", "T1|P1", responseURL)
 	anchors = a.takeSignInAnchors("U1")
 	require.Len(t, anchors, 1)
 	require.Empty(t, anchors[0].responseURL, "a DM prompt is rewritten by its ts")
 
-	a.recordSignInAnchor("U1", "", signInAnchor{channel: "C1", ephemeral: true, promptID: "P3"})
-	a.recordSignInClick("U1", "|P3", responseURL)
+	a.recordSignInAnchor("C1", "U1", "", signInAnchor{channel: "C1", ephemeral: true, promptID: "P3"})
+	a.recordSignInClick("C1", "U1", "|P3", responseURL)
 	anchors = a.takeSignInAnchors("U1")
 	require.Len(t, anchors, 1)
 	require.Equal(t, responseURL, anchors[0].responseURL, "a top-level prompt takes its click")
@@ -396,8 +396,8 @@ func TestMaybePostSignIn_SupersededChannelPromptWarnsOnTheFreshOne(t *testing.T)
 
 	staleAt := time.Now().Add(-signInNudgeTTL - time.Minute)
 	a.signInPromptedMu.Lock()
-	a.signInPrompted = map[string]ttlEntry[signInAnchor]{
-		"U1\x00T1": {
+	a.signInPrompted = map[userThread]ttlEntry[signInAnchor]{
+		userThreadKey("C1", "T1", "U1"): {
 			value:   signInAnchor{channel: "C1", ephemeral: true, nudgedAt: staleAt},
 			expires: time.Now().Add(pendingTTL),
 		},
@@ -466,9 +466,9 @@ func TestMaybePostSignIn_LaterMentionReissuesTheChannelPrompt(t *testing.T) {
 	require.Equal(t, int32(1), srv.ephemerals.Load(), "a burst prompts once")
 
 	a.signInPromptedMu.Lock()
-	entry := a.signInPrompted["U1\x00T1"]
+	entry := a.signInPrompted[userThreadKey("C1", "T1", "U1")]
 	entry.value.nudgedAt = time.Now().Add(-signInReissueAfter)
-	a.signInPrompted["U1\x00T1"] = entry
+	a.signInPrompted[userThreadKey("C1", "T1", "U1")] = entry
 	a.signInPromptedMu.Unlock()
 	updates := srv.updates.Load()
 

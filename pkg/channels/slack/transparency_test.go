@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 func TestRecordTurnUsage_LastAndSession(t *testing.T) {
@@ -115,7 +116,7 @@ func TestBatchedWriter_ToolCallsPutNothingOnTheThread(t *testing.T) {
 
 	require.Empty(t, ft.streams(), "no message is opened for tool calls")
 	require.Equal(t, 0, ft.postCount(), "and none is posted")
-	entries, dropped := a.toolLogSnapshot("T1")
+	entries, dropped := a.toolLogSnapshot("C1", "T1")
 	require.Zero(t, dropped)
 	require.Len(t, entries, calls, "every call is recorded for the inspection shortcut")
 	for _, e := range entries {
@@ -207,7 +208,7 @@ func TestThreadState_EvictedAfterTTL(t *testing.T) {
 		a := &Adapter{Logger: slog.New(slog.DiscardHandler)}
 		a.recordTurnUsage("T-old", "D-old", channels.TurnUsage{TotalTokens: 1})
 		a.resumeMu.Lock()
-		a.resumeChecked = map[string]time.Time{"T-old": time.Now().Add(threadStateTTL)}
+		a.resumeChecked = map[store.Key]time.Time{slackThreadKey("D-old", "T-old"): time.Now().Add(threadStateTTL)}
 		a.resumeMu.Unlock()
 
 		time.Sleep(threadStateTTL + time.Minute)
@@ -219,14 +220,14 @@ func TestThreadState_EvictedAfterTTL(t *testing.T) {
 		a.maybeAnnounceResume(t.Context(), channels.InboundMessage{ThreadID: "T-new"}, "D-new")
 
 		a.usageMu.Lock()
-		require.NotContains(t, a.threadUsage, "T-old")
+		require.NotContains(t, a.threadUsage, slackThreadKey("D-old", "T-old"))
 		require.NotContains(t, a.channelUsage, "D-old")
-		require.Contains(t, a.threadUsage, "T-new")
+		require.Contains(t, a.threadUsage, slackThreadKey("D-new", "T-new"))
 		a.usageMu.Unlock()
 
 		a.resumeMu.Lock()
-		require.NotContains(t, a.resumeChecked, "T-old")
-		require.Contains(t, a.resumeChecked, "T-new")
+		require.NotContains(t, a.resumeChecked, slackThreadKey("D-old", "T-old"))
+		require.Contains(t, a.resumeChecked, slackThreadKey("D-new", "T-new"))
 		a.resumeMu.Unlock()
 	})
 }

@@ -575,7 +575,7 @@ func (w *batchedWriter) recordToolCall(e toolLogEntry) {
 		return
 	}
 	e.turn = w.logTurn()
-	w.adapter.appendToolLog(w.threadTS, e)
+	w.adapter.appendToolLog(w.channel, w.threadTS, e)
 }
 
 // recordToolResult retains a result: it completes its call's entry in this
@@ -585,13 +585,13 @@ func (w *batchedWriter) recordToolResult(e toolLogEntry) {
 		return
 	}
 	e.turn = w.logTurn()
-	w.adapter.completeToolLog(w.threadTS, e)
+	w.adapter.completeToolLog(w.channel, w.threadTS, e)
 }
 
 // logTurn is this turn's ordinal in the tool log, opened on first use.
 func (w *batchedWriter) logTurn() int {
 	if w.toolLogTurn == 0 {
-		w.toolLogTurn = w.adapter.beginToolLogTurn(w.threadTS)
+		w.toolLogTurn = w.adapter.beginToolLogTurn(w.channel, w.threadTS)
 	}
 	return w.toolLogTurn
 }
@@ -2204,7 +2204,7 @@ const sessionTitleMax = 200
 // reads as the opener. The turn that finally sends the processing status
 // takes the title. An empty title (a bare command, an upload with no caption)
 // parks nothing, so Slack names that session itself.
-func (a *Adapter) storeSessionTitle(threadID, title string) {
+func (a *Adapter) storeSessionTitle(slackChannel string, threadID, title string) {
 	if title == "" {
 		return
 	}
@@ -2212,22 +2212,22 @@ func (a *Adapter) storeSessionTitle(threadID, title string) {
 	a.sessionTitleMu.Lock()
 	defer a.sessionTitleMu.Unlock()
 	if a.sessionTitles == nil {
-		a.sessionTitles = make(map[string]ttlEntry[string])
+		a.sessionTitles = make(map[store.Key]ttlEntry[string])
 	}
 	sweepExpired(a.sessionTitles, now)
-	a.sessionTitles[threadID] = ttlEntry[string]{value: title, expires: now.Add(threadStateTTL)}
+	a.sessionTitles[slackThreadKey(slackChannel, threadID)] = ttlEntry[string]{value: title, expires: now.Add(threadStateTTL)}
 }
 
 // takeSessionTitle returns and clears threadID's parked session title, or ""
 // when this turn is not the conversation's first.
-func (a *Adapter) takeSessionTitle(threadID string) string {
+func (a *Adapter) takeSessionTitle(slackChannel, threadID string) string {
 	a.sessionTitleMu.Lock()
 	defer a.sessionTitleMu.Unlock()
-	entry, ok := a.sessionTitles[threadID]
+	entry, ok := a.sessionTitles[slackThreadKey(slackChannel, threadID)]
 	if !ok {
 		return ""
 	}
-	delete(a.sessionTitles, threadID)
+	delete(a.sessionTitles, slackThreadKey(slackChannel, threadID))
 	if time.Now().After(entry.expires) {
 		return ""
 	}

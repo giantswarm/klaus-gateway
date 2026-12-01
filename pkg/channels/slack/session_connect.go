@@ -42,13 +42,15 @@ func (s sessionConnectSurfaces) lastState() string {
 	return s.states[len(s.states)-1]
 }
 
-func sessionConnectKey(slackUser, threadID string) string { return slackUser + "\x00" + threadID }
+func sessionConnectKey(slackChannel, slackUser, threadID string) userThread {
+	return userThreadKey(slackChannel, threadID, slackUser)
+}
 
 // sessionConnectFor returns the live surfaces of (slackUser, threadID).
-func (a *Adapter) sessionConnectFor(slackUser, threadID string) (sessionConnectSurfaces, bool) {
+func (a *Adapter) sessionConnectFor(slackChannel, slackUser, threadID string) (sessionConnectSurfaces, bool) {
 	a.sessionConnectMu.Lock()
 	defer a.sessionConnectMu.Unlock()
-	entry, ok := a.sessionConnects[sessionConnectKey(slackUser, threadID)]
+	entry, ok := a.sessionConnects[sessionConnectKey(slackChannel, slackUser, threadID)]
 	if !ok || !time.Now().Before(entry.expires) {
 		return sessionConnectSurfaces{}, false
 	}
@@ -61,20 +63,20 @@ func (a *Adapter) recordSessionConnect(slackUser, threadID string, s sessionConn
 	a.sessionConnectMu.Lock()
 	defer a.sessionConnectMu.Unlock()
 	if a.sessionConnects == nil {
-		a.sessionConnects = make(map[string]ttlEntry[sessionConnectSurfaces])
+		a.sessionConnects = make(map[userThread]ttlEntry[sessionConnectSurfaces])
 	}
 	sweepExpired(a.sessionConnects, now)
-	a.sessionConnects[sessionConnectKey(slackUser, threadID)] = ttlEntry[sessionConnectSurfaces]{value: s, expires: now.Add(pendingTTL)}
+	a.sessionConnects[sessionConnectKey(s.channel, slackUser, threadID)] = ttlEntry[sessionConnectSurfaces]{value: s, expires: now.Add(pendingTTL)}
 }
 
 // takeSessionConnect returns and forgets the surfaces of (slackUser,
 // threadID), so the settled consent rewrites them once and a later prompt in
 // the thread starts afresh.
-func (a *Adapter) takeSessionConnect(slackUser, threadID string) (sessionConnectSurfaces, bool) {
+func (a *Adapter) takeSessionConnect(slackChannel, slackUser, threadID string) (sessionConnectSurfaces, bool) {
 	a.sessionConnectMu.Lock()
 	defer a.sessionConnectMu.Unlock()
-	entry, ok := a.sessionConnects[sessionConnectKey(slackUser, threadID)]
-	delete(a.sessionConnects, sessionConnectKey(slackUser, threadID))
+	entry, ok := a.sessionConnects[sessionConnectKey(slackChannel, slackUser, threadID)]
+	delete(a.sessionConnects, sessionConnectKey(slackChannel, slackUser, threadID))
 	if !ok || !time.Now().Before(entry.expires) {
 		return sessionConnectSurfaces{}, false
 	}
@@ -128,7 +130,7 @@ func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.Inbound
 		return
 	}
 	signIn := challenge.SignIn
-	surfaces, _ := a.sessionConnectFor(slackUser, msg.ThreadID)
+	surfaces, _ := a.sessionConnectFor(msg.ChannelID, slackUser, msg.ThreadID)
 	surfaces.channel, surfaces.threadTS = slackChannel, msg.ThreadID
 	held := heldMessageOf(msg, slackChannel, time.Now())
 	stateID, link := a.mintPrompt(connectorCompletion{slackUser: slackUser, channel: slackChannel, threadTS: msg.ThreadID, signIn: signIn, held: &held}, signIn.URL)
@@ -238,7 +240,7 @@ const (
 // completion states go with the surfaces, so a stale button runs no held
 // message after the fact. The ephemeral is replaced through its click's
 // response_url by the continuation.
-func (a *Adapter) settleSessionConnect(ctx context.Context, slackUser, threadID string, outcome sessionConnectOutcome) {
+func (a *Adapter) settleSessionConnect(ctx context.Context, slackChannel, slackUser, threadID string, outcome sessionConnectOutcome) {
 	line, card := sessionConnectConnectedFormat, sessionConnectCardConnected
 	switch outcome {
 	case sessionConnectDelivered:
@@ -246,13 +248,13 @@ func (a *Adapter) settleSessionConnect(ctx context.Context, slackUser, threadID 
 	case sessionConnectDeclined:
 		line, card = sessionConnectDeclinedFormat, connectorDeclinedNotice
 	}
-	a.settleSessionConnectAs(ctx, slackUser, threadID, fmt.Sprintf(line, slackUser), card)
+	a.settleSessionConnectAs(ctx, slackChannel, slackUser, threadID, fmt.Sprintf(line, slackUser), card)
 }
 
 // settleSessionConnectAs is settleSessionConnect with the line and the card
 // rewritten to line and card.
-func (a *Adapter) settleSessionConnectAs(ctx context.Context, slackUser, threadID, line, card string) {
-	s, ok := a.takeSessionConnect(slackUser, threadID)
+func (a *Adapter) settleSessionConnectAs(ctx context.Context, slackChannel, slackUser, threadID, line, card string) {
+	s, ok := a.takeSessionConnect(slackChannel, slackUser, threadID)
 	if !ok {
 		return
 	}

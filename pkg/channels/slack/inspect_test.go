@@ -20,32 +20,32 @@ import (
 
 func TestToolLog_CapsEntriesAndCountsDropped(t *testing.T) {
 	a := &Adapter{}
-	turn := a.beginToolLogTurn("T1")
+	turn := a.beginToolLogTurn("C1", "T1")
 	require.Equal(t, 1, turn)
 	for i := range maxToolLogEntries + 20 {
-		a.appendToolLog("T1", toolLogEntry{turn: turn, name: fmt.Sprintf("tool-%d", i), called: true})
+		a.appendToolLog("C1", "T1", toolLogEntry{turn: turn, name: fmt.Sprintf("tool-%d", i), called: true})
 	}
 
-	entries, dropped := a.toolLogSnapshot("T1")
+	entries, dropped := a.toolLogSnapshot("C1", "T1")
 	require.Len(t, entries, maxToolLogEntries, "the cap bounds retained entries")
 	require.Equal(t, 20, dropped, "evicted entries are counted")
 	require.Equal(t, "tool-20", entries[0].name, "the oldest entries are the ones evicted")
 	require.Equal(t, fmt.Sprintf("tool-%d", maxToolLogEntries+19), entries[len(entries)-1].name)
 
 	// Other threads are unaffected.
-	other, _ := a.toolLogSnapshot("T2")
+	other, _ := a.toolLogSnapshot("C1", "T2")
 	require.Empty(t, other)
 }
 
 func TestToolLog_TurnOrdinalsAdvance(t *testing.T) {
 	a := &Adapter{}
-	t1 := a.beginToolLogTurn("T1")
-	a.appendToolLog("T1", toolLogEntry{turn: t1, name: "first"})
-	t2 := a.beginToolLogTurn("T1")
-	a.appendToolLog("T1", toolLogEntry{turn: t2, name: "second"})
+	t1 := a.beginToolLogTurn("C1", "T1")
+	a.appendToolLog("C1", "T1", toolLogEntry{turn: t1, name: "first"})
+	t2 := a.beginToolLogTurn("C1", "T1")
+	a.appendToolLog("C1", "T1", toolLogEntry{turn: t2, name: "second"})
 	require.Equal(t, 2, t2)
 
-	entries, _ := a.toolLogSnapshot("T1")
+	entries, _ := a.toolLogSnapshot("C1", "T1")
 	require.Len(t, entries, 2)
 	require.Equal(t, 1, entries[0].turn)
 	require.Equal(t, 2, entries[1].turn)
@@ -54,19 +54,19 @@ func TestToolLog_TurnOrdinalsAdvance(t *testing.T) {
 func TestToolLog_TTLEviction(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := &Adapter{}
-		a.appendToolLog("T1", toolLogEntry{turn: a.beginToolLogTurn("T1"), name: "old"})
+		a.appendToolLog("C1", "T1", toolLogEntry{turn: a.beginToolLogTurn("C1", "T1"), name: "old"})
 
 		time.Sleep(threadStateTTL + time.Minute)
 
-		entries, _ := a.toolLogSnapshot("T1")
+		entries, _ := a.toolLogSnapshot("C1", "T1")
 		require.Empty(t, entries, "an idle thread's log expires")
 
 		// Touching another thread sweeps the expired sibling out of the map.
-		a.appendToolLog("T2", toolLogEntry{turn: a.beginToolLogTurn("T2"), name: "fresh"})
+		a.appendToolLog("C1", "T2", toolLogEntry{turn: a.beginToolLogTurn("C1", "T2"), name: "fresh"})
 		a.toolLogMu.Lock()
 		defer a.toolLogMu.Unlock()
-		require.NotContains(t, a.toolLogs, "T1", "insert sweeps expired siblings")
-		require.Contains(t, a.toolLogs, "T2")
+		require.NotContains(t, a.toolLogs, slackThreadKey("C1", "T1"), "insert sweeps expired siblings")
+		require.Contains(t, a.toolLogs, slackThreadKey("C1", "T2"))
 	})
 }
 
@@ -75,16 +75,16 @@ func TestToolLog_TTLEviction(t *testing.T) {
 // result no running call of the turn matches stands on its own.
 func TestToolLog_ResultsCloseTheirCalls(t *testing.T) {
 	a := &Adapter{}
-	turn := a.beginToolLogTurn("T1")
-	a.appendToolLog("T1", toolLogEntry{turn: turn, callID: "c1", name: "get", called: true})
-	a.appendToolLog("T1", toolLogEntry{turn: turn, name: "list", called: true})
-	a.appendToolLog("T1", toolLogEntry{turn: turn, name: "list", called: true})
+	turn := a.beginToolLogTurn("C1", "T1")
+	a.appendToolLog("C1", "T1", toolLogEntry{turn: turn, callID: "c1", name: "get", called: true})
+	a.appendToolLog("C1", "T1", toolLogEntry{turn: turn, name: "list", called: true})
+	a.appendToolLog("C1", "T1", toolLogEntry{turn: turn, name: "list", called: true})
 
-	a.completeToolLog("T1", toolLogEntry{turn: turn, name: "list", state: toolDone, result: "first"})
-	a.completeToolLog("T1", toolLogEntry{turn: turn, callID: "c1", name: "get", state: toolFailed, result: "denied"})
-	a.completeToolLog("T1", toolLogEntry{turn: turn, callID: "c9", name: "orphan", state: toolDone, result: "late"})
+	a.completeToolLog("C1", "T1", toolLogEntry{turn: turn, name: "list", state: toolDone, result: "first"})
+	a.completeToolLog("C1", "T1", toolLogEntry{turn: turn, callID: "c1", name: "get", state: toolFailed, result: "denied"})
+	a.completeToolLog("C1", "T1", toolLogEntry{turn: turn, callID: "c9", name: "orphan", state: toolDone, result: "late"})
 
-	entries, _ := a.toolLogSnapshot("T1")
+	entries, _ := a.toolLogSnapshot("C1", "T1")
 	require.Len(t, entries, 4)
 	require.Equal(t, toolFailed, entries[0].state)
 	require.Equal(t, "denied", entries[0].result)
@@ -95,17 +95,17 @@ func TestToolLog_ResultsCloseTheirCalls(t *testing.T) {
 
 	// Without an id a call_tool result names no inner tool: it closes the
 	// oldest call muster ran.
-	a.appendToolLog("T1", toolLogEntry{turn: turn, name: "x_kubernetes_get", viaMuster: true, called: true})
-	a.completeToolLog("T1", toolLogEntry{turn: turn, name: musterCallToolMetaTool, state: toolDone, result: "pods"})
-	entries, _ = a.toolLogSnapshot("T1")
+	a.appendToolLog("C1", "T1", toolLogEntry{turn: turn, name: "x_kubernetes_get", viaMuster: true, called: true})
+	a.completeToolLog("C1", "T1", toolLogEntry{turn: turn, name: musterCallToolMetaTool, state: toolDone, result: "pods"})
+	entries, _ = a.toolLogSnapshot("C1", "T1")
 	require.Len(t, entries, 5)
 	require.Equal(t, "x_kubernetes_get", entries[4].name)
 	require.Equal(t, "pods", entries[4].result)
 
 	// A result never closes a call of another turn.
-	next := a.beginToolLogTurn("T1")
-	a.completeToolLog("T1", toolLogEntry{turn: next, name: "list", state: toolDone})
-	entries, _ = a.toolLogSnapshot("T1")
+	next := a.beginToolLogTurn("C1", "T1")
+	a.completeToolLog("C1", "T1", toolLogEntry{turn: next, name: "list", state: toolDone})
+	entries, _ = a.toolLogSnapshot("C1", "T1")
 	require.Equal(t, toolRunning, entries[2].state)
 	require.Len(t, entries, 6)
 }
@@ -126,7 +126,7 @@ func TestRenderToolActivity_RecordsCallAndResult(t *testing.T) {
 		Response: map[string]any{"output": "3 pods"},
 	})
 
-	entries, _ := a.toolLogSnapshot("T1")
+	entries, _ := a.toolLogSnapshot("C1", "T1")
 	require.Len(t, entries, 1)
 	e := entries[0]
 	require.Equal(t, "kube_get", e.name)
@@ -149,7 +149,7 @@ func TestRenderToolActivity_ApprovalRequestMarksTheCall(t *testing.T) {
 		Response: map[string]any{"error": "requires confirmation, please approve or reject"},
 	})
 
-	entries, _ := a.toolLogSnapshot("T1")
+	entries, _ := a.toolLogSnapshot("C1", "T1")
 	require.Len(t, entries, 1)
 	require.Equal(t, toolAwaitingApproval, entries[0].state)
 	require.Empty(t, entries[0].result)
@@ -173,7 +173,7 @@ func TestRenderToolActivity_ApprovedCallIsLoggedInTheResumedTurn(t *testing.T) {
 	close(ch)
 	require.NoError(t, w.run(t.Context(), ch))
 
-	entries, _ := a.toolLogSnapshot("T1")
+	entries, _ := a.toolLogSnapshot("C1", "T1")
 	require.Len(t, entries, 1, "the approved call with its result")
 	e := entries[0]
 	require.Equal(t, "x_kubernetes_rollout_restart", e.name)
@@ -310,9 +310,9 @@ func TestInspectionBlocks_ShortLinesAndDetails(t *testing.T) {
 // "Hide" closes it again; the view's hash guards the redraw.
 func TestInspectToggle_OpensAndClosesDetails(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
-	a.appendToolLog("100.000", toolLogEntry{turn: a.beginToolLogTurn("100.000"), name: "kube_get", called: true, args: "{\n  \"kind\": \"pods\"\n}", state: toolDone, result: "3 pods"})
+	a.appendToolLog("C1", "100.000", toolLogEntry{turn: a.beginToolLogTurn("C1", "100.000"), name: "kube_get", called: true, args: "{\n  \"kind\": \"pods\"\n}", state: toolDone, result: "3 pods"})
 
-	a.routeInteraction(t.Context(), togglePayload(`{"t":"100.000"}`, "1"))
+	a.routeInteraction(t.Context(), togglePayload(`{"c":"C1","t":"100.000"}`, "1"))
 	updates := srv.updateBodies()
 	require.Len(t, updates, 1)
 	require.Equal(t, "V1", updates[0]["view_id"])
@@ -322,7 +322,7 @@ func TestInspectToggle_OpensAndClosesDetails(t *testing.T) {
 	require.Contains(t, string(view), "Hide")
 	require.Contains(t, string(view), `\"e\":[1]`, "the modal remembers the open call")
 
-	a.routeInteraction(t.Context(), togglePayload(`{"t":"100.000","e":[1]}`, "1"))
+	a.routeInteraction(t.Context(), togglePayload(`{"c":"C1","t":"100.000","e":[1]}`, "1"))
 	updates = srv.updateBodies()
 	require.Len(t, updates, 2)
 	view, _ = json.Marshal(updates[1]["view"])
@@ -335,15 +335,16 @@ func TestInspectToggle_OpensAndClosesDetails(t *testing.T) {
 // value, redraws nothing.
 func TestInspectToggle_IgnoresForeignClicks(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
-	a.appendToolLog("100.000", toolLogEntry{turn: a.beginToolLogTurn("100.000"), name: "kube_get", called: true})
+	a.appendToolLog("C1", "100.000", toolLogEntry{turn: a.beginToolLogTurn("C1", "100.000"), name: "kube_get", called: true})
 
-	other := togglePayload(`{"t":"100.000"}`, "1")
+	other := togglePayload(`{"c":"C1","t":"100.000"}`, "1")
 	other.View.CallbackID = askAgentCallbackID
 	a.routeInteraction(t.Context(), other)
 	a.routeInteraction(t.Context(), togglePayload(`not json`, "1"))
-	a.routeInteraction(t.Context(), togglePayload(`{"t":""}`, "1"))
-	a.routeInteraction(t.Context(), togglePayload(`{"t":"100.000"}`, "one"))
-	noView := togglePayload(`{"t":"100.000"}`, "1")
+	a.routeInteraction(t.Context(), togglePayload(`{"t":"100.000"}`, "1"))
+	a.routeInteraction(t.Context(), togglePayload(`{"c":"C1","t":""}`, "1"))
+	a.routeInteraction(t.Context(), togglePayload(`{"c":"C1","t":"100.000"}`, "one"))
+	noView := togglePayload(`{"c":"C1","t":"100.000"}`, "1")
 	noView.View.ID = ""
 	a.routeInteraction(t.Context(), noView)
 
@@ -353,7 +354,7 @@ func TestInspectToggle_IgnoresForeignClicks(t *testing.T) {
 // The shortcut opens a modal for the invoker; nothing is posted in the thread.
 func TestRouteInteraction_MessageActionOpensTheModal(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
-	a.appendToolLog("100.000", toolLogEntry{turn: a.beginToolLogTurn("100.000"), name: "kube_get", called: true, args: "{}", state: toolDone, result: "ok"})
+	a.appendToolLog("C1", "100.000", toolLogEntry{turn: a.beginToolLogTurn("C1", "100.000"), name: "kube_get", called: true, args: "{}", state: toolDone, result: "ok"})
 
 	a.routeInteraction(t.Context(), inspectPayload("100.000", ""))
 
@@ -377,7 +378,7 @@ func TestRouteInteraction_MessageActionOpensTheModal(t *testing.T) {
 // by the message's own ts — the same key a turn on that message records under.
 func TestRouteInteraction_MessageActionTopLevelMessage(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
-	a.appendToolLog("200.000", toolLogEntry{turn: a.beginToolLogTurn("200.000"), name: "top_level_tool", called: true})
+	a.appendToolLog("C1", "200.000", toolLogEntry{turn: a.beginToolLogTurn("C1", "200.000"), name: "top_level_tool", called: true})
 
 	a.routeInteraction(t.Context(), inspectPayload("", "200.000"))
 
@@ -413,9 +414,9 @@ func TestRouteInteraction_MessageActionEmptyLog(t *testing.T) {
 func TestPostInspection_FallsBackToEphemeralMessages(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
 	srv.refuseViews = true
-	turn := a.beginToolLogTurn("100.000")
+	turn := a.beginToolLogTurn("C1", "100.000")
 	for i := range maxActivityBlocks + 10 {
-		a.appendToolLog("100.000", toolLogEntry{turn: turn, name: fmt.Sprintf("tool-%d", i), called: true})
+		a.appendToolLog("C1", "100.000", toolLogEntry{turn: turn, name: fmt.Sprintf("tool-%d", i), called: true})
 	}
 
 	a.postInspection(t.Context(), "C1", "100.000", "U9", "trigger-1")
@@ -443,7 +444,7 @@ func TestPostInspection_FallsBackToEphemeralMessages(t *testing.T) {
 // interaction payloads are attacker-shaped input.
 func TestRouteInteraction_MessageActionRejectsMalformed(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
-	a.appendToolLog("100.000", toolLogEntry{turn: a.beginToolLogTurn("100.000"), name: "entry", called: true})
+	a.appendToolLog("C1", "100.000", toolLogEntry{turn: a.beginToolLogTurn("C1", "100.000"), name: "entry", called: true})
 
 	wrongCallback := inspectPayload("100.000", "")
 	wrongCallback.CallbackID = "some_other_shortcut"
@@ -606,7 +607,7 @@ func openClickPayload(threadTS string) interactionPayload {
 // for the person who clicked, the same modal the shortcut opens.
 func TestInspectOpen_ButtonOpensTheThreadsModal(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
-	a.appendToolLog("100.000", toolLogEntry{turn: a.beginToolLogTurn("100.000"), name: "x_prometheus_query", called: true, state: toolFailed, result: "parse error"})
+	a.appendToolLog("C1", "100.000", toolLogEntry{turn: a.beginToolLogTurn("C1", "100.000"), name: "x_prometheus_query", called: true, state: toolFailed, result: "parse error"})
 
 	a.routeInteraction(t.Context(), openClickPayload("100.000"))
 
@@ -624,7 +625,7 @@ func TestInspectOpen_ButtonOpensTheThreadsModal(t *testing.T) {
 // nothing.
 func TestInspectOpen_IgnoresIncompleteClicks(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
-	a.appendToolLog("100.000", toolLogEntry{turn: a.beginToolLogTurn("100.000"), name: "get", called: true})
+	a.appendToolLog("C1", "100.000", toolLogEntry{turn: a.beginToolLogTurn("C1", "100.000"), name: "get", called: true})
 
 	noUser := openClickPayload("100.000")
 	noUser.User.ID = ""

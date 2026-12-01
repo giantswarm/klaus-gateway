@@ -73,11 +73,11 @@ func heldMessageOf(msg channels.InboundMessage, slackChannel string, storedAt ti
 }
 
 // heldSnapshot collects what the adapter holds for threadID now.
-func (a *Adapter) heldSnapshot(threadID string) heldState {
+func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 	var h heldState
 	a.pendingLoginMu.Lock()
 	for user, threads := range a.pendingLogin {
-		for _, r := range threads[threadID] {
+		for _, r := range threads[slackThreadKey(slackChannel, threadID)] {
 			if h.Login == nil {
 				h.Login = make(map[string][]heldMessage)
 			}
@@ -87,7 +87,7 @@ func (a *Adapter) heldSnapshot(threadID string) heldState {
 	a.pendingLoginMu.Unlock()
 
 	a.pendingAccessMu.Lock()
-	for user, queue := range a.pendingAccess[threadID] {
+	for user, queue := range a.pendingAccess[slackThreadKey(slackChannel, threadID)] {
 		for _, r := range queue {
 			if h.Access == nil {
 				h.Access = make(map[string][]heldMessage)
@@ -98,7 +98,7 @@ func (a *Adapter) heldSnapshot(threadID string) heldState {
 	a.pendingAccessMu.Unlock()
 
 	a.threadsMu.Lock()
-	if st := a.threads[threadID]; st != nil {
+	if st := a.threads[slackThreadKey(slackChannel, threadID)]; st != nil {
 		if st.pending != nil {
 			h.Pending = &heldTask{Task: *st.pending, StoredAt: st.pending.storedAt}
 		}
@@ -148,7 +148,7 @@ func (a *Adapter) persistHeld(slackChannel, threadID string) {
 // now; persistHeld runs it in the background.
 func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) error {
 	return a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, _ bool) bool {
-		held, err := a.heldSnapshot(threadID).marshal()
+		held, err := a.heldSnapshot(slackChannel, threadID).marshal()
 		if err != nil {
 			a.Logger.Warn("slack: encode held thread state failed", "thread", threadID, "error", err)
 			return false
@@ -203,13 +203,17 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			continue
 		}
 		threadID := row.Key.ThreadID
+		slackChannel := row.Key.ChannelID
+		belongs := func(message heldMessage) bool {
+			return message.SlackChannel == slackChannel && fresh(message.StoredAt)
+		}
 		threads = append(threads, row.Key)
 
 		a.pendingLoginMu.Lock()
 		for user, held := range h.Login {
 			var queue []*pendingLoginReq
 			for _, m := range held {
-				if fresh(m.StoredAt) {
+				if belongs(m) {
 					queue = append(queue, &pendingLoginReq{msg: m.Msg, slackChannel: m.SlackChannel, storedAt: m.StoredAt})
 				}
 			}
@@ -217,12 +221,12 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 				continue
 			}
 			if a.pendingLogin == nil {
-				a.pendingLogin = make(map[string]map[string][]*pendingLoginReq)
+				a.pendingLogin = make(map[string]map[store.Key][]*pendingLoginReq)
 			}
 			if a.pendingLogin[user] == nil {
-				a.pendingLogin[user] = make(map[string][]*pendingLoginReq)
+				a.pendingLogin[user] = make(map[store.Key][]*pendingLoginReq)
 			}
-			a.pendingLogin[user][threadID] = lastN(append(queue, a.pendingLogin[user][threadID]...), maxParkedPerThread)
+			a.pendingLogin[user][slackThreadKey(slackChannel, threadID)] = lastN(append(queue, a.pendingLogin[user][slackThreadKey(slackChannel, threadID)]...), maxParkedPerThread)
 			linkUsers[user] = true
 		}
 		a.pendingLoginMu.Unlock()
@@ -231,7 +235,7 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 		for user, held := range h.Access {
 			var queue []*pendingAccessReq
 			for _, m := range held {
-				if fresh(m.StoredAt) {
+				if belongs(m) {
 					queue = append(queue, &pendingAccessReq{msg: m.Msg, slackChannel: m.SlackChannel, storedAt: m.StoredAt})
 				}
 			}
@@ -239,18 +243,18 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 				continue
 			}
 			if a.pendingAccess == nil {
-				a.pendingAccess = make(map[string]map[string][]*pendingAccessReq)
+				a.pendingAccess = make(map[store.Key]map[string][]*pendingAccessReq)
 			}
-			if a.pendingAccess[threadID] == nil {
-				a.pendingAccess[threadID] = make(map[string][]*pendingAccessReq)
+			if a.pendingAccess[slackThreadKey(slackChannel, threadID)] == nil {
+				a.pendingAccess[slackThreadKey(slackChannel, threadID)] = make(map[string][]*pendingAccessReq)
 			}
-			a.pendingAccess[threadID][user] = lastN(append(queue, a.pendingAccess[threadID][user]...), maxParkedPerThread)
+			a.pendingAccess[slackThreadKey(slackChannel, threadID)][user] = lastN(append(queue, a.pendingAccess[slackThreadKey(slackChannel, threadID)][user]...), maxParkedPerThread)
 		}
 		a.pendingAccessMu.Unlock()
 
-		if h.Workspace != nil && fresh(h.Workspace.StoredAt) && len(h.Workspace.Messages) > 0 {
+		if h.Workspace != nil && h.Workspace.SlackChannel == slackChannel && fresh(h.Workspace.StoredAt) && len(h.Workspace.Messages) > 0 {
 			p := h.Workspace
-			a.withThread(threadID, func(st *threadState) {
+			a.withThread(row.Key.ChannelID, threadID, func(st *threadState) {
 				if st.workspace == nil {
 					st.workspace = p
 				}
@@ -258,11 +262,11 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 		}
 
 		for user, held := range h.WorkspaceConnect {
-			held = slices.DeleteFunc(slices.Clone(held), func(m heldMessage) bool { return !fresh(m.StoredAt) })
+			held = slices.DeleteFunc(slices.Clone(held), func(m heldMessage) bool { return !belongs(m) })
 			if len(held) == 0 {
 				continue
 			}
-			a.withThread(threadID, func(st *threadState) {
+			a.withThread(row.Key.ChannelID, threadID, func(st *threadState) {
 				if st.workspaceConnect == nil {
 					st.workspaceConnect = make(map[string][]heldMessage)
 				}
@@ -270,10 +274,10 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			})
 		}
 
-		if h.Pending != nil && fresh(h.Pending.StoredAt) {
+		if h.Pending != nil && h.Pending.Task.Channel == slackChannel && fresh(h.Pending.StoredAt) {
 			task := h.Pending.Task
 			task.storedAt = h.Pending.StoredAt
-			a.withThread(threadID, func(st *threadState) {
+			a.withThread(row.Key.ChannelID, threadID, func(st *threadState) {
 				if st.pending == nil {
 					st.pending = &task
 				}

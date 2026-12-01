@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 const (
@@ -142,8 +144,8 @@ func TestSessionStopped_CancelsRunningTurn(t *testing.T) {
 
 	cancelled := make(chan struct{})
 	a.threadsMu.Lock()
-	a.threads = map[string]*threadState{
-		stopEventThreadTS: {slot: &turnSlot{turn: &turn{cancel: func() { close(cancelled) }}}},
+	a.threads = map[store.Key]*threadState{
+		slackThreadKey(stopEventChannel, stopEventThreadTS): {slot: &turnSlot{turn: &turn{cancel: func() { close(cancelled) }}}},
 	}
 	a.threadsMu.Unlock()
 
@@ -195,7 +197,7 @@ func TestSessionStopped_PendingTaskLeavesStatusAlone(t *testing.T) {
 	a, rec := newStopTestAdapter(t)
 
 	a.storePendingTask(stopEventThreadTS, &pendingTask{
-		TaskID: "task-1", AgentRef: "worker", ChannelID: stopEventChannel,
+		TaskID: "task-1", AgentRef: "worker", ChannelID: stopEventChannel, Channel: stopEventChannel,
 	})
 
 	deliverStopEvent(t, a)
@@ -206,7 +208,7 @@ func TestSessionStopped_PendingTaskLeavesStatusAlone(t *testing.T) {
 		return len(posts)+len(ephemerals)+len(statuses) > 0
 	}, 500*time.Millisecond, 25*time.Millisecond,
 		"a thread waiting on a prompt must be left untouched")
-	require.True(t, a.hasPendingTask(stopEventThreadTS), "the prompt is still waiting for an answer")
+	require.True(t, a.hasPendingTask(stopEventChannel, stopEventThreadTS), "the prompt is still waiting for an answer")
 }
 
 // The button carries the per-thread access rule /stop carries: an onlooker the
@@ -221,8 +223,8 @@ func TestSessionStopped_NotPermittedUserIsRefused(t *testing.T) {
 
 	cancelled := make(chan struct{})
 	a.threadsMu.Lock()
-	a.threads = map[string]*threadState{
-		stopEventThreadTS: {slot: &turnSlot{turn: &turn{cancel: func() { close(cancelled) }}}},
+	a.threads = map[store.Key]*threadState{
+		slackThreadKey(stopEventChannel, stopEventThreadTS): {slot: &turnSlot{turn: &turn{cancel: func() { close(cancelled) }}}},
 	}
 	a.threadsMu.Unlock()
 

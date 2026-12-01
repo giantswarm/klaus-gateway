@@ -57,7 +57,7 @@ func (a *Adapter) refuseCollaboratorWorkspace(ctx context.Context, msg channels.
 		if denial.refused {
 			text += fmt.Sprintf(collaboratorWorkspaceOwnTail, a.slashCommand())
 		}
-		if len(a.takeWorkspaceConnectHeld(msg.ThreadID, slackUser)) > 0 {
+		if len(a.takeWorkspaceConnectHeld(slackChannel, msg.ThreadID, slackUser)) > 0 {
 			text += collaboratorWorkspaceHeldDroppedTail
 		}
 		a.postRefusal(ctx, slackChannel, slackUser, msg.ThreadID, text)
@@ -80,14 +80,13 @@ func (a *Adapter) holdForWorkspaceConnect(msg channels.InboundMessage, slackChan
 	var swept []store.Key
 	a.threadsMu.Lock()
 	if a.threads == nil {
-		a.threads = make(map[string]*threadState)
+		a.threads = make(map[store.Key]*threadState)
 	}
 	for thread, st := range a.threads {
 		for user, held := range st.workspaceConnect {
-			slackChannel := held[0].SlackChannel
 			if kept := slices.DeleteFunc(held, expired); len(kept) == 0 {
 				delete(st.workspaceConnect, user)
-				swept = append(swept, store.Key{ChannelID: slackChannel, ThreadID: thread})
+				swept = append(swept, thread)
 			} else {
 				st.workspaceConnect[user] = kept
 			}
@@ -96,10 +95,10 @@ func (a *Adapter) holdForWorkspaceConnect(msg channels.InboundMessage, slackChan
 			delete(a.threads, thread)
 		}
 	}
-	st := a.threads[msg.ThreadID]
+	st := a.threads[slackThreadKey(slackChannel, msg.ThreadID)]
 	if st == nil {
 		st = &threadState{}
-		a.threads[msg.ThreadID] = st
+		a.threads[slackThreadKey(slackChannel, msg.ThreadID)] = st
 	}
 	if st.workspaceConnect == nil {
 		st.workspaceConnect = make(map[string][]heldMessage)
@@ -120,9 +119,9 @@ func (a *Adapter) holdForWorkspaceConnect(msg channels.InboundMessage, slackChan
 
 // takeWorkspaceConnectHeld removes and returns the messages slackUser's
 // thread holds for their connect, in arrival order, without the expired ones.
-func (a *Adapter) takeWorkspaceConnectHeld(threadID, slackUser string) []heldMessage {
+func (a *Adapter) takeWorkspaceConnectHeld(slackChannel, threadID, slackUser string) []heldMessage {
 	var held []heldMessage
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		held = st.workspaceConnect[slackUser]
 		delete(st.workspaceConnect, slackUser)
 	})
@@ -139,7 +138,7 @@ func (a *Adapter) takeWorkspaceConnectHeld(threadID, slackUser string) []heldMes
 // msg over. The replays wait for the thread's slot, which msg's caller frees
 // on return.
 func (a *Adapter) runWorkspaceConnectHeld(msg channels.InboundMessage, slackChannel, slackUser string) bool {
-	held := a.takeWorkspaceConnectHeld(msg.ThreadID, slackUser)
+	held := a.takeWorkspaceConnectHeld(slackChannel, msg.ThreadID, slackUser)
 	if len(held) == 0 {
 		return false
 	}
