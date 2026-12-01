@@ -7,6 +7,11 @@ reaches kagent: it reaches the gateway through agentgateway, which checks its to
 exchanges it for a platform token. The gateway checks the platform token and runs the
 turn with it through the same kagent client as the Slack channel.
 
+For application developers, the public guide
+[Connect your own app to an agent](https://docs.giantswarm.io/tutorials/agent-platform/connect-your-own-app/)
+walks through a token request, a message with request metadata, and what the MCP server
+receives.
+
 It is off by default. It needs `a2a.enabled` and `obo.musterUrl` (a Session is started
 through agent-manager, called through muster). `obo.enabled` is not needed.
 
