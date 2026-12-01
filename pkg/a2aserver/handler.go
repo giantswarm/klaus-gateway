@@ -136,7 +136,11 @@ func (h *Handler) sendContext(ctx context.Context, request *a2a.SendMessageReque
 	if err != nil {
 		return nil, "", err
 	}
-	if request.Message.ContextID != "" || request.Message.TaskID != "" {
+	if request.Message.TaskID != "" {
+		sessionID, err := h.taskContext(ctx, request.Message)
+		return ctx, sessionID, err
+	}
+	if request.Message.ContextID != "" {
 		return ctx, request.Message.ContextID, nil
 	}
 	session, err := h.Agents.StartSession(ctx, ref, request.Message.ID, "", workspaces.Grant{})
@@ -144,6 +148,23 @@ func (h *Handler) sendContext(ctx context.Context, request *a2a.SendMessageReque
 		return nil, "", h.refusal(ctx, "start session", err)
 	}
 	return ctx, session.ID, nil
+}
+
+// taskContext is the Session a message continuing a task belongs to: the
+// task's context, read as the caller. A contextId that names another context
+// is refused rather than sending the message to either.
+func (h *Handler) taskContext(ctx context.Context, message *a2a.Message) (string, error) {
+	task, err := h.Agents.GetTaskWithHistory(ctx, message.TaskID, new(0))
+	if err != nil {
+		return "", h.refusal(ctx, "get task", err)
+	}
+	switch {
+	case task.ContextID == "":
+		return "", fmt.Errorf("%w: the task has no context", a2a.ErrInvalidParams)
+	case message.ContextID != "" && message.ContextID != task.ContextID:
+		return "", fmt.Errorf("%w: contextId does not match the task's context", a2a.ErrInvalidParams)
+	}
+	return task.ContextID, nil
 }
 
 func sendHistoryLength(request *a2a.SendMessageRequest) *int {
