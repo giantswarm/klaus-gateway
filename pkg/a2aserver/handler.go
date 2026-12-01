@@ -276,7 +276,12 @@ func (h *Handler) refusal(ctx context.Context, op string, err error) error {
 	logger.InfoContext(ctx, "a2a server: request refused", "op", op, "agent", pkga2a.AgentRefFromContext(ctx), "error", err)
 	var connect *pkga2a.ConnectRequiredError
 	var refused *pkga2a.TokenRefusedError
+	var lookup *pkga2a.OrganizationLookupError
 	switch {
+	case errors.As(err, &lookup) && lookup.Cause == nil:
+		// agent-manager answered and the agent's namespace is in none of the
+		// caller's organizations; a lookup it did not answer stays internal.
+		return fmt.Errorf("%w: the agent is not available to this caller", a2a.ErrUnauthorized)
 	case errors.As(err, &connect) && connect.SignIn != nil:
 		return actionRequired(connect.SignIn)
 	case errors.As(err, &refused):
