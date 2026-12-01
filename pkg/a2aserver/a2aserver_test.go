@@ -655,6 +655,28 @@ func TestSessionStartTokenRefusalReachesTheCaller(t *testing.T) {
 	require.Empty(t, agents.streamed)
 }
 
+func TestSessionStartOutsideCallersOrganizationsIsUnauthorized(t *testing.T) {
+	agents := &fakeAgents{startErrs: []error{&pkga2a.OrganizationLookupError{Ref: "agents-acme/billing", Reason: "the agent's namespace agents-acme is in none of your organizations"}}}
+	_, card := serve(t, agents)
+	caller := client(t, card, clientToken)
+
+	_, err := caller.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: tenant, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
+	require.ErrorIs(t, err, a2a.ErrUnauthorized)
+	require.NotErrorIs(t, err, a2a.ErrInternalError)
+	require.NotContains(t, err.Error(), "agents-acme")
+	require.Empty(t, agents.streamed)
+}
+
+func TestSessionStartUnansweredOrganizationLookupIsInternal(t *testing.T) {
+	agents := &fakeAgents{startErrs: []error{&pkga2a.OrganizationLookupError{Ref: "agents-acme/billing", Reason: "the organization of the agent's namespace agents-acme could not be looked up at agent-manager", Cause: errors.New("agent-manager: connection refused")}}}
+	_, card := serve(t, agents)
+	caller := client(t, card, clientToken)
+
+	_, err := caller.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: tenant, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
+	require.ErrorIs(t, err, a2a.ErrInternalError)
+	require.NotContains(t, err.Error(), "agent-manager")
+}
+
 func TestSessionStartSignInReachesTheCaller(t *testing.T) {
 	const approval = "https://muster.example/approvals/1"
 	agents := &fakeAgents{startErrs: []error{&pkga2a.ConnectRequiredError{SignIn: &muster.SignIn{Message: "Confirm Start session in agent-manager.", URL: approval}}}}
