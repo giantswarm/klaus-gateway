@@ -499,7 +499,7 @@ func TestWorkspace_RestartBetweenPromptAndClickCompletesTheStart(t *testing.T) {
 
 	gw2, captured := captureDispatch(shared)
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL, withWorkspaces(wm))
-	a2.RecoverTurns()
+	a2.Open()
 	a2.WaitHeldRestored()
 
 	sendWorkspaceClick(t, srv2, "U001", "100.000", "platform")

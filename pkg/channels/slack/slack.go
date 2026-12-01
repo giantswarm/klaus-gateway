@@ -220,8 +220,9 @@ type Adapter struct {
 	bgWG       sync.WaitGroup
 	startUnix  int64 // process start; events older than this are dropped on reconnect
 	evHandler  http.Handler
-	ixHandler  http.Handler // interactions endpoint; nil in socketmode
-	cmdHandler http.Handler // slash commands endpoint; nil in socketmode
+	ixHandler  http.Handler      // interactions endpoint; nil in socketmode
+	cmdHandler http.Handler      // slash commands endpoint; nil in socketmode
+	socketMode *socketModeClient // the Socket Mode connection Open runs; nil in Events API mode
 
 	pendingAccessMu sync.Mutex
 	pendingAccess   map[string]map[string][]*pendingAccessReq // threadID -> userID -> messages parked (in order) while the initiator decides
@@ -438,6 +439,7 @@ const maxParkedPerThread = 5
 const pendingTTL = 24 * time.Hour
 
 // Start wires the Gateway facade and initialises the chosen connection mode.
+// No event is taken before Open.
 func (a *Adapter) Start(ctx context.Context, gw channels.Gateway) error {
 	if gw == nil {
 		return errors.New("slack: nil gateway")
@@ -493,13 +495,13 @@ func (a *Adapter) Start(ctx context.Context, gw channels.Gateway) error {
 		if a.Secrets.AppToken == "" {
 			return errors.New("slack: app_token is required in socketmode")
 		}
-		sm := &socketModeClient{
+		a.socketMode = &socketModeClient{
+			apiBase:  a.apiBase(),
 			appToken: a.Secrets.AppToken,
 			botToken: a.Secrets.BotToken,
 			adapter:  a,
 			logger:   a.Logger,
 		}
-		a.background(func(ctx context.Context) { sm.run(ctx) })
 	default:
 		return fmt.Errorf("slack: unknown mode %q: want %q or %q", a.Mode, ModeEvents, ModeSocketMode)
 	}
@@ -709,15 +711,19 @@ func (a *Adapter) resolveSubjectEmail(ctx context.Context, msg *channels.Inbound
 	}
 }
 
+// apiBase is the Slack Web API base URL: APIBase, or Slack's own.
+func (a *Adapter) apiBase() string {
+	if a.APIBase != "" {
+		return a.APIBase
+	}
+	return slackAPIBase
+}
+
 // apiClient returns a Slack Web API client using the adapter's bot token and the
 // optional test-override base URL. It posts under the app's default identity
 // (Swarmgeist); agentClient posts under the agent's identity.
 func (a *Adapter) apiClient() *slackAPIClient {
-	base := a.APIBase
-	if base == "" {
-		base = slackAPIBase
-	}
-	return &slackAPIClient{botToken: a.Secrets.BotToken, baseURL: base, logger: a.Logger, customizeUnsupported: &a.customizeUnsupported, rateLimits: a.RateLimits, calls: a.Calls, authorizeAll: a.authorizeModalOffered()}
+	return &slackAPIClient{botToken: a.Secrets.BotToken, baseURL: a.apiBase(), logger: a.Logger, customizeUnsupported: &a.customizeUnsupported, rateLimits: a.RateLimits, calls: a.Calls, authorizeAll: a.authorizeModalOffered()}
 }
 
 // AgentCardResolver yields an agent's display identity from its A2A AgentCard.

@@ -74,7 +74,7 @@ func TestCorruptSession_ContinuedTurnResetsAndNotices(t *testing.T) {
 	}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(allText(fake.pathCalls("chat.postMessage")), "The session is reset")

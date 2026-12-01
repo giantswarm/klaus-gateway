@@ -105,16 +105,21 @@ const (
 	recoverRetry                       // failed for a reason that may clear
 )
 
-// RecoverTurns delivers, in the background, the results of the turns a
-// previous process left running at the controller, and restores what it held
-// for its threads (restoreHeld). Call it once the gateway is fully wired
-// (kagent client, account linking, roster): a resubscription and a replay
-// need all of them.
-func (a *Adapter) RecoverTurns() {
+// Open begins the adapter's work, in the background: it restores what the
+// previous process held for its threads (restoreHeld), delivers the results
+// of the turns it left running at the controller and, in Socket Mode,
+// connects to Slack. Call it once, after Start, when every collaborator is
+// set (kagent client, account linking, roster): an event, a resubscription
+// and a replay read them without a lock. In Events API mode the events come
+// in through Mount's handlers, which the caller serves after Open.
+func (a *Adapter) Open() {
 	restored := make(chan struct{})
 	a.heldRestored.Store(&restored)
 	a.background(a.restoreHeld)
 	a.background(a.recoverTurns)
+	if a.socketMode != nil {
+		a.background(a.socketMode.run)
+	}
 }
 
 func (a *Adapter) recoverTurns(ctx context.Context) {

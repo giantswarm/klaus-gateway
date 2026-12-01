@@ -341,10 +341,11 @@ func run(args []string) error {
 		}
 	}
 
-	// Everything a resubscription needs is wired now: the turns the previous
-	// process left running are picked up from here.
+	// Everything an event, a resubscription and a replay need is wired now:
+	// the adapter takes events and picks up the turns the previous process
+	// left running from here.
 	if slackAdapter != nil {
-		slackAdapter.RecoverTurns()
+		slackAdapter.Open()
 	}
 
 	srv := server.New(server.Options{

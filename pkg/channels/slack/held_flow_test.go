@@ -63,7 +63,7 @@ func TestRestart_LoginParkedMessageReplaysAfterSignIn(t *testing.T) {
 	a2, _ := newEventsAdapter(t, gw2, api.URL, channelMode)
 	obo := &fakeOBO{linkedUser: "U123", token: "tok", notYetLinked: true}
 	a2.OBO = obo
-	a2.RecoverTurns()
+	a2.Open()
 	a2.WaitHeldRestored()
 
 	obo.completeLink()
@@ -94,7 +94,7 @@ func TestRestart_SignInDuringRestartReplaysAtStart(t *testing.T) {
 	gw2, captured := captureDispatch(shared)
 	a2, _ := newEventsAdapter(t, gw2, api.URL, channelMode)
 	a2.OBO = &fakeOBO{linkedUser: "U123", token: "tok"}
-	a2.RecoverTurns()
+	a2.Open()
 	require.Eventually(t, func() bool { return len(captured()) == 1 },
 		flowWait, 20*time.Millisecond, "the parked message replays without a second sign-in")
 	require.Equal(t, "what failed on prod?", captured()[0].Text)
@@ -128,7 +128,7 @@ func TestRestart_AccessParkedMessagesReplayOnGrant(t *testing.T) {
 	gw2, captured := captureDispatch(shared)
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL, channelMode)
 	a2.OBO = &multiUserOBO{linked: linked}
-	a2.RecoverTurns()
+	a2.Open()
 	a2.WaitHeldRestored()
 
 	sendAccessInteraction(t, srv2, "U001", accessAllowAction, "100.000", "U999", api.URL+"/response")
@@ -169,7 +169,7 @@ func TestRestart_PausedPromptAnswersAfterRestart(t *testing.T) {
 			mu.Unlock()
 		}}
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL)
-	a2.RecoverTurns()
+	a2.Open()
 	a2.WaitHeldRestored()
 
 	sendInteraction(t, srv2, "hitl_approve", "400.000")
