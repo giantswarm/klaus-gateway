@@ -34,7 +34,16 @@ An agent is addressed as `<organization>/<agent>`, by its endpoint's path or by 
 `tenant`. Only agents of an organization are offered; an unknown or unoffered agent is
 refused with the same error.
 A message without a context id starts a platform Session, and the Session id is the
-context id of every later message.
+context id of every later message. A message with a task id continues that task's
+Session: the gateway reads the task as the caller and uses its context id. A context
+id that differs from the task's is refused with `-32602` (invalid params).
+
+A context id is sent as the caller and never starts a new Session. Whether the caller may
+use it is the agent runtime's decision, made for the caller's identity. Every user of an
+application acting as itself (`client_credentials`) is the same caller, so any context
+id the application sends is accepted for any of its users. The application keeps each
+context id on its server, tied to its own user's session, and never takes it from the
+browser or another client-supplied value.
 
 Non-streaming sends use the controller's native A2A `SendMessage`: it owns background
 task execution and honors `configuration.returnImmediately`. Sends and streaming task
