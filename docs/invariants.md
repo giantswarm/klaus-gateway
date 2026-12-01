@@ -107,6 +107,10 @@ or `helm/`. Add a line when a review finds a new one.
 - **The routing store is the single source of truth for thread state.** Slack history is
   never read to recover an agent, an initiator or a grant (#272). Reading a thread to hand
   its messages to the agent is a different purpose and is documented as such (#288).
+- **Every write of a thread's row is a compare-and-set.** `Store.Update` on Valkey writes only
+  when the row is unchanged since it was read and runs `mutate` again otherwise, so a closure
+  resets what it reports to its caller on every run; otherwise a retry keeps the outcome of an
+  attempt that was not written (#646).
 - **Valkey expires and evicts silently.** The gateway acts before a row's expiry, never on
   it; a row that must outlive its conversation carries its own longer TTL (#307).
 - **The Session request id is `SynthesizeContextID(channel, channelID, "", threadID, agentRef, workspace)`**

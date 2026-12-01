@@ -12,6 +12,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -53,6 +54,11 @@ func ParseKey(s string) (Key, error) {
 		ThreadID:  unescape(parts[2]),
 	}, nil
 }
+
+// ErrConflict is the error of an Update a backend shared by processes gave up
+// on because other writers kept changing the entry between its read and its
+// write.
+var ErrConflict = errors.New("store: entry kept changing under concurrent writers")
 
 // skippedKeysOnce guards the one Info line per process. Readiness lists on
 // every probe for the memory and bolt stores, so the per-call record has to
@@ -452,11 +458,13 @@ type Store interface {
 	Get(ctx context.Context, k Key) (Entry, bool, error)
 	List(ctx context.Context) ([]KeyEntry, error)
 	// Update applies mutate to the entry at k — the zero Entry when none is
-	// live — and writes the result when mutate returns true. Read-modify-write
-	// by different writers on one key (a channel's grant, the facade's task
-	// record, the binding) is serialised inside the process, so no writer loses
-	// another's fields. A second replica is not protected: the stores have no
-	// CAS here (UpdateReview has one).
+	// live — and writes the result when mutate returns true. The
+	// read-modify-write is atomic against every other writer of the entry
+	// (a channel's grant, the facade's task record, the binding), replicas
+	// included: a backend shared by processes writes only when the entry is
+	// unchanged since it was read and re-reads otherwise, so mutate may run
+	// more than once and must derive what it reports from the entry it is
+	// given. A backend that keeps losing that race fails with ErrConflict.
 	Update(ctx context.Context, k Key, mutate func(e *Entry, found bool) bool) error
 	ReviewStore
 	Close() error

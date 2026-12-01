@@ -71,6 +71,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	}
 	muted, already, mutedAt := false, false, ""
 	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+		muted, already, mutedAt = false, false, ""
 		switch {
 		case !found || e.Initiator == "":
 			return false
@@ -228,6 +229,7 @@ func (a *Adapter) endMute(ctx context.Context, slackChannel, threadID, ts string
 	}
 	mutedAt := ""
 	err := a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+		mutedAt = ""
 		if !found || e.MutedAt == "" || !tsAfter(ts, e.MutedAt) {
 			return false
 		}

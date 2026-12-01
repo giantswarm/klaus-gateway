@@ -48,6 +48,7 @@ type recordAccess struct {
 func (p *recordAccess) SetInitiator(ctx context.Context, channelID, threadID, userID string) string {
 	initiator := userID
 	err := p.rec.UpdateThreadRecord(ctx, p.channel, channelID, threadID, func(e *store.Entry, _ bool) bool {
+		initiator = userID
 		if e.Initiator == "" {
 			e.Initiator = userID
 			return true

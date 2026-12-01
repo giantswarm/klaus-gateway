@@ -392,6 +392,70 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 // sampleReview is a posted team review as the Slack adapter records it. The
 // arguments carry a float64, the type JSON decodes a number to, so the record
 // compares equal whether or not a backend serialises it.
+// runSharedConformance exercises Update on two stores over one backend: two
+// gateway processes on one Valkey, or one store passed twice where the
+// backend cannot be shared between processes. Neither writer may lose the
+// other's fields.
+func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, second store.Store)) {
+	t.Helper()
+
+	t.Run("update-keeps-both-writers-fields", func(t *testing.T) {
+		first, second := factory(t)
+		ctx := context.Background()
+		k := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "T1"}
+		require.NoError(t, storetest.Put(ctx, first, k, store.Entry{Initiator: "U0", LastSeen: time.Now(), TTL: time.Hour}))
+		granted := appendGrantsConcurrently(t, k, first, second)
+		got, ok, err := second.Get(ctx, k)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.ElementsMatch(t, granted, got.Granted, "no writer lost another's grant")
+		require.Equal(t, "U0", got.Initiator)
+	})
+
+	t.Run("update-of-an-expired-row-under-contention", func(t *testing.T) {
+		first, second := factory(t)
+		ctx := context.Background()
+		k := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "T2"}
+		require.NoError(t, storetest.Expire(ctx, first, k))
+		granted := appendGrantsConcurrently(t, k, first, second)
+		got, ok, err := first.Get(ctx, k)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.ElementsMatch(t, granted, got.Granted, "the writers that started the row over kept each other's grants")
+	})
+}
+
+// appendGrantsConcurrently has 16 writers on each store append their own
+// grant to k at once, and returns every grant written.
+func appendGrantsConcurrently(t *testing.T, k store.Key, stores ...store.Store) []string {
+	t.Helper()
+	const perStore = 16
+	var wg sync.WaitGroup
+	var granted []string
+	errs := make(chan error, perStore*len(stores))
+	for si, s := range stores {
+		for i := range perStore {
+			user := fmt.Sprintf("S%dU%02d", si, i)
+			granted = append(granted, user)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- s.Update(context.Background(), k, func(e *store.Entry, _ bool) bool {
+					e.Granted = append(e.Granted, user)
+					e.LastSeen, e.TTL = time.Now(), time.Hour
+					return true
+				})
+			}()
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	return granted
+}
+
 func sampleReview(id string, postedAt time.Time) store.Review {
 	return store.Review{
 		ID: id, Channel: "C1", TS: "1700000000.000100",
@@ -407,6 +471,14 @@ func TestMemoryStore_Conformance(t *testing.T) {
 		s := memory.New()
 		t.Cleanup(func() { _ = s.Close() })
 		return s
+	})
+}
+
+func TestMemoryStore_SharedConformance(t *testing.T) {
+	runSharedConformance(t, func(t *testing.T) (store.Store, store.Store) {
+		s := memory.New()
+		t.Cleanup(func() { _ = s.Close() })
+		return s, s
 	})
 }
 
@@ -433,32 +505,78 @@ func TestValkeyStore_Conformance(t *testing.T) {
 	})
 }
 
+func TestBoltStore_SharedConformance(t *testing.T) {
+	runSharedConformance(t, func(t *testing.T) (store.Store, store.Store) {
+		s, err := boltstore.Open(t.TempDir() + "/routes.bolt")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s.Close() })
+		return s, s
+	})
+}
+
+// Two stores on one server are two gateway replicas.
+func TestValkeyStore_SharedConformance(t *testing.T) {
+	runSharedConformance(t, func(t *testing.T) (store.Store, store.Store) {
+		m := miniredis.RunT(t)
+		return newValkeyStore(t, m.Addr()), newValkeyStore(t, m.Addr())
+	})
+}
+
+func newValkeyStore(t *testing.T, url string) *valkeystore.Store {
+	t.Helper()
+	s, err := valkeystore.New(valkeystore.Options{URL: url, Timeout: time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
 // TestValkeyStore_ConformanceReal runs the same contract against a real Valkey
 // named by KLAUS_GATEWAY_TEST_VALKEY_URL (host:port; password in
 // KLAUS_GATEWAY_TEST_VALKEY_PASSWORD), for the cases where miniredis and the
 // server diverge. Every run uses its own key prefix and cleans up after itself.
 func TestValkeyStore_ConformanceReal(t *testing.T) {
+	url := realValkeyURL(t)
+	runConformance(t, func(t *testing.T) store.Store {
+		return realValkeyStore(t, url, realValkeyPrefix(t))
+	})
+	runSharedConformance(t, func(t *testing.T) (store.Store, store.Store) {
+		prefix := realValkeyPrefix(t)
+		return realValkeyStore(t, url, prefix), realValkeyStore(t, url, prefix)
+	})
+}
+
+func realValkeyURL(t *testing.T) string {
+	t.Helper()
 	url := os.Getenv("KLAUS_GATEWAY_TEST_VALKEY_URL")
 	if url == "" {
 		t.Skip("KLAUS_GATEWAY_TEST_VALKEY_URL not set")
 	}
-	runConformance(t, func(t *testing.T) store.Store {
-		s, err := valkeystore.New(valkeystore.Options{
-			URL:       url,
-			Password:  os.Getenv("KLAUS_GATEWAY_TEST_VALKEY_PASSWORD"),
-			KeyPrefix: "klaus-gateway-test:" + t.Name() + ":" + time.Now().Format("150405.000") + ":",
-			Timeout:   2 * time.Second,
-		})
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			ctx := context.Background()
-			entries, err := s.List(ctx)
-			require.NoError(t, err)
-			for _, ke := range entries {
-				require.NoError(t, storetest.Expire(ctx, s, ke.Key))
-			}
-			_ = s.Close()
-		})
-		return s
+	return url
+}
+
+func realValkeyPrefix(t *testing.T) string {
+	return "klaus-gateway-test:" + t.Name() + ":" + time.Now().Format("150405.000") + ":"
+}
+
+// realValkeyStore opens a store under prefix and expires every row under it
+// when the test ends.
+func realValkeyStore(t *testing.T, url, prefix string) *valkeystore.Store {
+	t.Helper()
+	s, err := valkeystore.New(valkeystore.Options{
+		URL:       url,
+		Password:  os.Getenv("KLAUS_GATEWAY_TEST_VALKEY_PASSWORD"),
+		KeyPrefix: prefix,
+		Timeout:   2 * time.Second,
 	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx := context.Background()
+		entries, err := s.List(ctx)
+		require.NoError(t, err)
+		for _, ke := range entries {
+			require.NoError(t, storetest.Expire(ctx, s, ke.Key))
+		}
+		_ = s.Close()
+	})
+	return s
 }

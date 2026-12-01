@@ -221,6 +221,91 @@ func TestReviewUpdateIsACompareAndSet(t *testing.T) {
 	require.Equal(t, "U-other", got.DecidedBy, "the other replica's claim stands")
 }
 
+// An update that finds the row changed under it — another replica's grant
+// landed between the read and the write — is not written over the change: the
+// row is re-read and mutate runs again on what is there now.
+func TestUpdateIsACompareAndSet(t *testing.T) {
+	m := miniredis.RunT(t)
+	s := newStore(t, m.Addr())
+	ctx := context.Background()
+	k := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "T1"}
+	require.NoError(t, storetest.Put(ctx, s, k, store.Entry{Granted: []string{"U-first"}, LastSeen: time.Now(), TTL: time.Hour}))
+	other := newStore(t, m.Addr())
+
+	calls := 0
+	err := s.Update(ctx, k, func(e *store.Entry, found bool) bool {
+		calls++
+		require.True(t, found)
+		if calls == 1 {
+			require.NoError(t, other.Update(ctx, k, func(e *store.Entry, _ bool) bool {
+				e.Granted = append(e.Granted, "U-other")
+				return true
+			}))
+		}
+		e.Granted = append(e.Granted, "U-mine")
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, calls, "the first write was refused and mutate ran again on the current row")
+	got, ok, err := s.Get(ctx, k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []string{"U-first", "U-other", "U-mine"}, got.Granted)
+}
+
+// A row another replica creates between this update's read, which found no
+// row, and its write is not overwritten by a row built from nothing.
+func TestUpdateOfAnAbsentRowIsACompareAndSet(t *testing.T) {
+	m := miniredis.RunT(t)
+	s := newStore(t, m.Addr())
+	ctx := context.Background()
+	k := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "T1"}
+	other := newStore(t, m.Addr())
+
+	var seen []bool
+	err := s.Update(ctx, k, func(e *store.Entry, found bool) bool {
+		seen = append(seen, found)
+		if len(seen) == 1 {
+			require.NoError(t, storetest.Put(ctx, other, k, store.Entry{Initiator: "U-other", LastSeen: time.Now(), TTL: time.Hour}))
+		}
+		if e.Initiator == "" {
+			e.Initiator = "U-mine"
+		}
+		e.LastSeen, e.TTL = time.Now(), time.Hour
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, []bool{false, true}, seen)
+	got, ok, err := s.Get(ctx, k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "U-other", got.Initiator, "the first writer's initiator stands")
+}
+
+// An update whose row changes under every attempt gives up with
+// store.ErrConflict and writes nothing of its own.
+func TestUpdateGivesUpWithErrConflict(t *testing.T) {
+	m := miniredis.RunT(t)
+	s := newStore(t, m.Addr())
+	ctx := context.Background()
+	k := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "T1"}
+	other := newStore(t, m.Addr())
+
+	calls := 0
+	err := s.Update(ctx, k, func(e *store.Entry, _ bool) bool {
+		calls++
+		require.NoError(t, storetest.Put(ctx, other, k, store.Entry{AgentRef: fmt.Sprintf("other-%d", calls), LastSeen: time.Now(), TTL: time.Hour}))
+		e.AgentRef = "mine"
+		return true
+	})
+	require.ErrorIs(t, err, store.ErrConflict)
+	require.Equal(t, 32, calls)
+	got, ok, err := s.Get(ctx, k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "other-32", got.AgentRef)
+}
+
 // Two stores on one server — two gateway replicas — race for one review:
 // exactly one claim lands.
 func TestReviewClaimAcrossReplicas(t *testing.T) {
