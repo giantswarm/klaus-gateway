@@ -457,7 +457,7 @@ func (f *Facade) sendViaA2A(ctx context.Context, msg InboundMessage) (<-chan Out
 	// The task id is learned from the first event, also on a HITL resume: the
 	// paused task's record was dropped with the prompt, so the resumed segment
 	// is recorded afresh.
-	return f.streamTask(ctx, threadKey(msg.Channel, msg.ChannelID, msg.ThreadID), sessionID, "", msg.Resume, f.Agent.Stream(ctx, sessionID, message))
+	return f.streamTask(ctx, threadKey(msg.Channel, msg.ChannelID, msg.ThreadID), sessionID, "", msg.Resume, msg.UpdateTaskRecord, f.Agent.Stream(ctx, sessionID, message))
 }
 
 // ResumesTurns reports whether a turn this gateway leaves running at its
@@ -547,7 +547,7 @@ func (f *Facade) ResumeTurn(ctx context.Context, msg InboundMessage, taskID stri
 		return nil, err
 	}
 	id := a2apkg.TaskID(taskID)
-	out, err := f.streamTask(ctx, key, entry.AgentInstanceID, id, nil, f.Agent.Subscribe(ctx, id))
+	out, err := f.streamTask(ctx, key, entry.AgentInstanceID, id, nil, nil, f.Agent.Subscribe(ctx, id))
 	if err != nil {
 		if errors.Is(err, a2apkg.ErrTaskNotFound) || pkga2a.IsNotFound(err) {
 			f.forgetTask(ctx, key)
@@ -578,7 +578,7 @@ func (f *Facade) ResumeTurn(ctx context.Context, msg InboundMessage, taskID stri
 // for the next process to resubscribe to, a plain cancellation (stop) cancels
 // the task at the controller. A context cancelled after the terminal delta is
 // the turn being torn down and touches the task not at all.
-func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string, known a2apkg.TaskID, resume map[string]string, events iter.Seq2[a2apkg.Event, error]) (<-chan OutboundDelta, error) {
+func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string, known a2apkg.TaskID, resume map[string]string, updateTaskRecord func(*store.Entry) error, events iter.Seq2[a2apkg.Event, error]) (<-chan OutboundDelta, error) {
 	next, stop := iter.Pull2(events)
 	first, err, ok := next()
 	if err != nil {
@@ -634,9 +634,17 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 				taskID = info.TaskInfo().TaskID
 			}
 			if !recorded && taskID != "" {
+				if !f.rememberTask(ctx, key, taskID, resume, updateTaskRecord) {
+					switch event := event.(type) {
+					case *a2apkg.Task:
+						terminal = terminalOrInterrupted(event.Status.State)
+					case *a2apkg.TaskStatusUpdateEvent:
+						terminal = terminalOrInterrupted(event.Status.State)
+					}
+					break
+				}
 				recorded = true
 				timer.SetTaskID(string(taskID))
-				f.rememberTask(ctx, key, taskID, resume)
 			}
 			if slog.Default().Enabled(ctx, slog.LevelDebug) {
 				slog.DebugContext(ctx, "channels: a2a event", "record", RecordA2AEvent,
@@ -885,11 +893,37 @@ func (f *Facade) emitFinal(ctx context.Context, out chan<- OutboundDelta, mapper
 // channel's resume data, so a restart can resubscribe to it. Nothing of the
 // new task has been delivered yet, so a stale record of a previous turn's
 // delivery is dropped with it.
-func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.TaskID, resume map[string]string) {
-	f.updateBinding(ctx, key, func(e *store.Entry) bool {
-		e.TaskID, e.Resume, e.Delivered = string(taskID), resume, store.Delivered{}
-		return true
-	})
+func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.TaskID, resume map[string]string, updateTaskRecord func(*store.Entry) error) bool {
+	var retry backoff
+	for {
+		var mutationErr error
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bindingWriteTimeout)
+		err := f.Routes.Update(wctx, key, func(entry *store.Entry, found bool) bool {
+			mutationErr = nil
+			if !found {
+				mutationErr = errors.New("channels: task thread record missing")
+				return false
+			}
+			if updateTaskRecord != nil {
+				if mutationErr = updateTaskRecord(entry); mutationErr != nil {
+					return false
+				}
+			}
+			entry.TaskID, entry.Resume, entry.Delivered = string(taskID), resume, store.Delivered{}
+			return true
+		})
+		cancel()
+		if err == nil {
+			err = mutationErr
+		}
+		if err == nil {
+			return true
+		}
+		slog.Warn("channels: record accepted task failed", "thread", key.ThreadID, "task", taskID, "error", err)
+		if ctx.Err() != nil || !retry.wait(ctx) {
+			return false
+		}
+	}
 }
 
 // forgetTask clears the thread's in-flight task record, and with it what the

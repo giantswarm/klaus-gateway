@@ -50,11 +50,11 @@ func (h *eventsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Slack redelivers an event up to 3 times when the ack is slow or fails.
-	// Handling is asynchronous (ack-first), so a duplicate delivery would start
-	// a duplicate turn; handleInbound dedups on event_id for both transports. A
-	// retry without an event_id cannot be deduped there, so it is dropped here:
-	// it cannot be distinguished from an already-handled delivery.
+	// Slack redelivers an event up to 3 times when the ack is slow or fails, so
+	// a duplicate delivery would start a duplicate turn; handleInbound dedups
+	// on event_id for both transports. A retry without an event_id cannot be
+	// deduped there, so it is dropped here: it cannot be distinguished from an
+	// already-handled delivery.
 	if r.Header.Get("X-Slack-Retry-Num") != "" && env.EventID == "" {
 		h.logger.Info("slack: dropping redelivered event without event_id",
 			"retry_num", r.Header.Get("X-Slack-Retry-Num"),
@@ -64,13 +64,23 @@ func (h *eventsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Acknowledge immediately; Slack requires a 200 within 3 seconds.
-	w.WriteHeader(http.StatusOK)
-
+	// Slack requires a 200 within 3 seconds, and sends nothing again after
+	// one: a message for a conversation is in its thread's inbox before the
+	// 200, and everything else about the event runs after it.
+	var next func(context.Context)
 	if env.Type == "event_callback" && env.Event != nil {
 		ev := *env.Event
 		ev.receivedAt = time.Now()
-		h.adapter.background(func(ctx context.Context) { h.adapter.handleInbound(ctx, ev, env.EventID) })
+		next, err = h.adapter.handleInbound(r.Context(), ev, env.EventID)
+		if err != nil {
+			h.logger.Warn("slack: event admission failed", "event_id", env.EventID, "error", err)
+			http.Error(w, "event could not be stored", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	if next != nil {
+		h.adapter.background(next)
 	}
 }
 
@@ -116,33 +126,3 @@ type eventEnvelope struct {
 // Slack redelivers within roughly an hour at most; entries past the TTL are
 // swept opportunistically on insert.
 const seenEventTTL = time.Hour
-
-// seenEvent records eventID as delivered and reports whether it had already
-// been recorded, so duplicate Events API deliveries are processed exactly once.
-func (a *Adapter) seenEvent(eventID string) bool {
-	now := time.Now()
-	a.seenEventsMu.Lock()
-	defer a.seenEventsMu.Unlock()
-	if expiry, ok := a.seenEvents[eventID]; ok && now.Before(expiry) {
-		return true
-	}
-	if a.seenEvents == nil {
-		a.seenEvents = make(map[string]time.Time)
-	}
-	for id, expiry := range a.seenEvents {
-		if now.After(expiry) {
-			delete(a.seenEvents, id)
-		}
-	}
-	a.seenEvents[eventID] = now.Add(seenEventTTL)
-	return false
-}
-
-// seenMessage dedups a message across its event-type twins: a mention inside a
-// channel thread is delivered as both app_mention and message.channels with
-// distinct event_ids, so event_id dedup alone would run the same message
-// twice. Keyed by (channel, ts), which both twins share; the prefix keeps the
-// keys out of the event_id namespace.
-func (a *Adapter) seenMessage(channel, ts string) bool {
-	return a.seenEvent("msg\x00" + channel + "\x00" + ts)
-}
