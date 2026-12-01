@@ -11,7 +11,7 @@ or `helm/`. Add a line when a review finds a new one.
   slots, prompts, parked messages and retained output use the routing key
   `(channel, channelID, threadID)`, matching the durable row. Equal timestamps in different
   channels must remain independent. Inspection modals carry their source channel; a modal
-  without that metadata must be reopened.
+  without that metadata must be reopened (#653).
 - **Nothing a person waits on lives only in memory.** A message parked for a sign-in or an
   approval and a paused prompt are written to the thread's row (`Entry.Held`) on every
   change and read back at start; the sign-in's PKCE verifier is derived from its signed
