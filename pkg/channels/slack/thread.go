@@ -134,6 +134,7 @@ func (a *Adapter) releaseThread(slackChannel, threadID string) {
 	for _, waiter := range waiters {
 		a.background(func(_ context.Context) { waiter() })
 	}
+	a.wakeInbox(slackThreadKey(slackChannel, threadID))
 }
 
 // stopThread cancels the thread's in-flight turn, reporting whether there was

@@ -77,6 +77,11 @@ type Gateway interface {
 
 // InboundMessage is the normalised shape each adapter hands to the gateway.
 type InboundMessage struct {
+	// UpdateTaskRecord applies the channel's queued input transition in the
+	// transaction that records the task. It may run again on a store conflict.
+	// It must only mutate the entry and perform no I/O.
+	UpdateTaskRecord func(*store.Entry) error `json:"-"`
+
 	Channel   string
 	ChannelID string
 	ThreadID  string

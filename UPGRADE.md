@@ -9,6 +9,14 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next - drain Slack inboxes before downgrading
+
+Conversation messages waiting for a turn are stored in the routing row's `held.inbox`.
+Before downgrading to a version without inbox support, stop new Slack input and let every
+queue drain. An older gateway can discard this field when it rewrites held state, losing
+acknowledged input. Keep the Slack deployment at one replica with `Recreate`; overlapping
+gateways are unsupported.
+
 ## 4.20.1 - the Slack adapter runs as one instance
 
 - With `slack.enabled` the chart refuses `replicaCount` above 1 and always uses the `Recreate`

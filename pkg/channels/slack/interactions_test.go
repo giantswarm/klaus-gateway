@@ -25,6 +25,7 @@ import (
 
 	"github.com/giantswarm/klaus-gateway/pkg/auth/musterlink"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 // signRequest adds the Slack signature headers to a request using signingSecret.
@@ -87,7 +88,7 @@ func (g *fakeGateway) ResetSession(_ context.Context, msg channels.InboundMessag
 	return g.onResetSession(msg)
 }
 
-func (g *fakeGateway) SendCompletion(_ context.Context, msg channels.InboundMessage) (<-chan channels.OutboundDelta, error) {
+func (g *fakeGateway) SendCompletion(ctx context.Context, msg channels.InboundMessage) (<-chan channels.OutboundDelta, error) {
 	g.mu.Lock()
 	g.sent = append(g.sent, msg)
 	g.sends++
@@ -98,6 +99,20 @@ func (g *fakeGateway) SendCompletion(_ context.Context, msg channels.InboundMess
 	}
 	if g.sendErr != nil {
 		return nil, g.sendErr
+	}
+	if msg.UpdateTaskRecord != nil {
+		var mutationErr error
+		err := g.UpdateThreadRecord(ctx, msg.Channel, msg.ChannelID, msg.ThreadID, func(entry *store.Entry, _ bool) bool {
+			mutationErr = msg.UpdateTaskRecord(entry)
+			entry.TaskID, entry.Resume = "test-task", msg.Resume
+			return mutationErr == nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if mutationErr != nil {
+			return nil, mutationErr
+		}
 	}
 	ch := make(chan channels.OutboundDelta, len(g.deltas)+1)
 	for _, d := range g.deltas {
@@ -1210,7 +1225,8 @@ func TestThreadGate_Active(t *testing.T) {
 	a := &Adapter{}
 	a.gw = newMemoryRecorder()
 	active := func(threadID string) bool {
-		got, _, _, _ := a.threadGate(t.Context(), "C001", threadID)
+		got, _, _, _, err := a.threadGate(t.Context(), "C001", threadID)
+		require.NoError(t, err)
 		return got
 	}
 
@@ -1226,6 +1242,7 @@ func TestThreadGate_Active(t *testing.T) {
 	// Pending task on a different thread.
 	a.storePendingTask("T002", &pendingTask{TaskID: "x", Channel: "C001"})
 	require.True(t, active("T002"))
+	require.False(t, a.hasPendingTask("C002", "T002"))
 	require.False(t, active("T003"))
 }
 

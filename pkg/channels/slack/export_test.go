@@ -21,15 +21,21 @@ func newMemoryRecorder() *channels.Facade {
 	return &channels.Facade{Routes: memory.New(), ThreadTTL: channels.DefaultThreadTTL}
 }
 
-// ThreadIdle reports whether all turn slots with threadID are free. A turn that
-// arrives while another holds the slot is refused as busy and never
-// dispatched, so a test that sends a follow-up into a thread it has already
-// driven waits for this before sending.
+// ThreadIdle reports whether all turn slots and inbox drainers with threadID
+// are idle, including messages parked behind a prompt.
 func (a *Adapter) ThreadIdle(threadID string) bool {
 	a.threadsMu.Lock()
-	defer a.threadsMu.Unlock()
 	for key, state := range a.threads {
 		if key.ThreadID == threadID && state.slot != nil {
+			a.threadsMu.Unlock()
+			return false
+		}
+	}
+	a.threadsMu.Unlock()
+	a.inboxMu.Lock()
+	defer a.inboxMu.Unlock()
+	for key, state := range a.inboxes {
+		if key.ThreadID == threadID && state.draining {
 			return false
 		}
 	}
