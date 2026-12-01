@@ -273,7 +273,7 @@ func restartWithPrompt(t *testing.T, prompt channels.OutboundDelta) (*fakeSlackA
 
 	gw2, dispatched := captureDispatch(shared)
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL, channelMode)
-	a2.RecoverTurns()
+	a2.Open()
 	a2.WaitHeldRestored()
 	return fake, gw2, dispatched, a2, srv2
 }

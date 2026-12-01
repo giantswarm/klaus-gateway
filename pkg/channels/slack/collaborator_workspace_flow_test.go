@@ -216,7 +216,7 @@ func TestCollaboratorWorkspace_HeldMessageSurvivesARestart(t *testing.T) {
 	require.NoError(t, f.a.Stop(context.Background()))
 
 	a2, srv2 := newEventsAdapter(t, f.facade, f.fakeURL, withWorkspaces(f.wm), withInfoLog(f.log))
-	a2.RecoverTurns()
+	a2.Open()
 	a2.WaitHeldRestored()
 	f.wm.connect("tok2")
 	sendEvent(t, srv2, mention("U002", "<@UBOT> connected now", "102.000", "100.000"))

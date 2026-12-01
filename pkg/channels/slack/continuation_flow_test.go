@@ -112,7 +112,7 @@ func TestRestart_ContinuedTurnPostsOnlyWhatFollows(t *testing.T) {
 		deltas:  map[string][]channels.OutboundDelta{"task-9": {toolStep("team"), {Content: opening + tail}, {Done: true}}},
 	}}
 	a2, _ := newEventsAdapter(t, gw2, api.URL)
-	a2.RecoverTurns()
+	a2.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(textOf(fake.callsSince(restart)), tail)
@@ -149,7 +149,7 @@ func TestRecoverTurns_NothingLeftToPostSaysSo(t *testing.T) {
 	}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(allBlockText(fake.pathCalls("chat.postMessage")), "The reply above is complete")
