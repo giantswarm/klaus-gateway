@@ -51,7 +51,7 @@ check-upgrade-notes: ## Fails on a stable tag whose UPGRADE.md still has a Next 
 		/^## /{ flush(); if ($$0 ~ /^## Next/) { head=$$0; at=NR; filled = ($$0 !~ /^## Next[[:space:]]*$$/) } next } \
 		head != "" && NF { filled=1 } \
 		END { flush(); exit bad }' UPGRADE.md \
-		|| { echo "$@: UPGRADE.md still has Next sections with content; rename them to $(VERSION)" >&2; exit 1; }; \
+		|| { echo "$@: UPGRADE.md still has Next sections with content; rename them to $(patsubst v%,%,$(VERSION))" >&2; exit 1; }; \
 	fi
 
 test: check-upgrade-notes
