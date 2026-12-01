@@ -161,7 +161,7 @@ func TestCollaborators_ShareRefusalIsNotAFailure(t *testing.T) {
 	require.Eventually(t, func() bool { return refusalNotes() == 2 },
 		flowWait, 50*time.Millisecond, "a later turn is told the reason too")
 	require.Eventually(t, func() bool {
-		return logLine(logs, "level=INFO", "collaborator turn refused") != ""
+		return logLine(logs, "level=INFO", "turn refused", "refusal=share") != ""
 	}, flowWait, 50*time.Millisecond)
 
 	require.Empty(t, logLine(logs, "level=ERROR"))

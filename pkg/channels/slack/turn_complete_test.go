@@ -158,7 +158,8 @@ func TestDispatch_EmitsTurnCompleteRecord(t *testing.T) {
 // record, with the send_failed outcome and the error; so does one whose
 // stream fails, with failed; a turn paused on a prompt ends with
 // input_required; a collaborator's turn the Session could not be opened to
-// ends with share_refused. A failed turn's record and metric carry its
+// ends with share_refused, and a Session start refused with a reason with
+// start_refused. A failed turn's record and metric carry its
 // failure class, any other turn's none.
 func TestDispatch_TurnCompleteOutcomes(t *testing.T) {
 	const toolSet = `failed to extract tools from the tool set "mcp_tool_set": failed to list MCP tools: failed to init MCP session: calling "initialize": read: connection reset by peer`
@@ -176,6 +177,8 @@ func TestDispatch_TurnCompleteOutcomes(t *testing.T) {
 		{"share refused", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.ShareRefusedError{SessionID: "session-1", Reason: "cannot be shared"}}, channels.OutcomeShareRefused, true, channels.FailureNone},
 		{"share unavailable", &fakeGateway{Facade: newMemoryRecorder(), sendErr: channels.ErrShareUnavailable}, channels.OutcomeShareRefused, true, channels.FailureNone},
 		{"answered elsewhere", &fakeGateway{Facade: newMemoryRecorder(), sendErr: fmt.Errorf("%w: task task-1 is TASK_STATE_WORKING", channels.ErrNoPendingPrompt)}, channels.OutcomePromptAnswered, true, channels.FailureNone},
+		{"start refused", &fakeGateway{Facade: newMemoryRecorder(), sendErr: fmt.Errorf("channels: start: %w", &pkga2a.AgentNotFoundError{Ref: "agents-acme/billing", Reason: "organization acme not found"})}, channels.OutcomeStartRefused, true, channels.FailureNone},
+		{"organization lookup unanswered", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.OrganizationLookupError{Ref: "agents-acme/billing", Reason: "could not be looked up", Cause: errors.New("dial tcp: connect: connection refused")}}, channels.OutcomeSendFailed, true, channels.FailurePlatform},
 		{"agent not the sender's", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.AgentNotPermittedError{Ref: "org-acme/billing", Tenant: "organization acme"}}, channels.OutcomeSendFailed, true, channels.FailurePolicy},
 		{"prompt", &fakeGateway{Facade: newMemoryRecorder(), deltas: []channels.OutboundDelta{{Kind: channels.DeltaPrompt, Content: "approve?", TaskID: "task-1"}}}, channels.OutcomeInputRequired, false, channels.FailureNone},
 	}

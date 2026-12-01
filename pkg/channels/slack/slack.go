@@ -2051,11 +2051,10 @@ func (a *Adapter) handleInbound(ctx context.Context, inner slackInnerEvent, even
 			if _, perr := a.apiClient().postNote(ctx, inner.Channel, busyNotice, msg.ThreadID); perr != nil {
 				a.Logger.Warn("slack: post busy notice failed", "thread", msg.ThreadID, "error", perr)
 			}
-		case isShareRefusal(err):
-			a.Logger.Info("slack: collaborator turn refused", "channel", inner.Channel, "thread", msg.ThreadID, "error", err)
+		case channels.ClassifyRefusal(err) != channels.TurnNotRefused:
+			a.Logger.Info("slack: turn refused", "channel", inner.Channel, "thread", msg.ThreadID, "refusal", channels.ClassifyRefusal(err), "error", err)
 		case !errors.Is(err, context.Canceled):
-			// An agent the sender may not use is a refusal, not a failure.
-			a.Logger.Log(ctx, failureLogLevel(err), "slack: dispatch error", "channel", inner.Channel, "failure_class", channels.ClassifyFailure(err), "error", err)
+			a.Logger.Error("slack: dispatch error", "channel", inner.Channel, "failure_class", channels.ClassifyFailure(err), "error", err)
 		}
 	}
 }

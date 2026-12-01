@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
@@ -773,14 +772,6 @@ func shareNote(err error) (string, bool) {
 	return "", false
 }
 
-// isShareRefusal reports whether err is a collaborator's turn the thread's
-// Session could not be opened to, which the thread is told about and which
-// is not a failure of the platform.
-func isShareRefusal(err error) bool {
-	_, ok := shareNote(err)
-	return ok
-}
-
 // agentNotPermittedNotice refuses a turn or a selection on an agent the
 // person may not use; %s are the agent's name and its tenant.
 const agentNotPermittedNotice = "You cannot use *%s* (%s): it is not one of the agents you have access to. Nothing was sent to it. Ask an admin of %s for access, or mention the bot with `agents` to list the agents you can use."
@@ -807,10 +798,10 @@ func notPermittedNote(err error) (string, bool) {
 	return fmt.Sprintf(agentNotPermittedNotice, escapeMrkdwn(name), escapeMrkdwn(tenant), escapeMrkdwn(admin)), true
 }
 
-// failureLogLevel is the level a turn's err is logged at: Info for a share
-// refusal or an agent the sender may not use, Error for anything else.
+// failureLogLevel is the level a turn's err is logged at: Info for a turn
+// the platform refused (channels.ClassifyRefusal), Error for anything else.
 func failureLogLevel(err error) slog.Level {
-	if isShareRefusal(err) || errors.Is(err, pkga2a.ErrAgentNotPermitted) {
+	if channels.ClassifyRefusal(err) != channels.TurnNotRefused {
 		return slog.LevelInfo
 	}
 	return slog.LevelError
@@ -825,22 +816,8 @@ const startRefusedNoteFormat = "The conversation did not start: %s. Nothing was 
 // startRefusedNote is the note of a Session start refused with a reason, when
 // err is one.
 func startRefusedNote(err error) (string, bool) {
-	var reason string
-	var unavailable *pkga2a.AgentUnavailableError
-	var notFound *pkga2a.AgentNotFoundError
-	var lookup *pkga2a.OrganizationLookupError
-	switch {
-	case errors.As(err, &unavailable):
-		reason = unavailable.Reason
-	case errors.As(err, &notFound):
-		reason = notFound.Reason
-	case errors.As(err, &lookup):
-		reason = lookup.Reason
-	default:
-		return "", false
-	}
-	reason = strings.TrimSuffix(strings.Join(strings.Fields(reason), " "), ".")
-	if reason == "" {
+	reason, ok := channels.StartRefusalReason(err)
+	if !ok {
 		return "", false
 	}
 	return fmt.Sprintf(startRefusedNoteFormat, escapeMrkdwn(reason)), true
