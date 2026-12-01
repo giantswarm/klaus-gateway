@@ -1385,7 +1385,7 @@ func captureToolLog(t *testing.T, deltas ...channels.OutboundDelta) []string {
 	close(ch)
 	require.NoError(t, w.run(t.Context(), ch))
 
-	entries, _ := a.toolLogSnapshot("T1")
+	entries, _ := a.toolLogSnapshot("C1", "T1")
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, callSectionText(e))
@@ -1976,12 +1976,12 @@ func TestSessionTitle_SentOnTheOpeningTurn(t *testing.T) {
 // normalises to no title parks nothing, so Slack names that session itself.
 func TestSessionTitle_StoreAndTake(t *testing.T) {
 	a := &Adapter{}
-	a.storeSessionTitle("1.0", "")
-	require.Empty(t, a.takeSessionTitle("1.0"))
+	a.storeSessionTitle("", "1.0", "")
+	require.Empty(t, a.takeSessionTitle("", "1.0"))
 
-	a.storeSessionTitle("1.0", "why is the node down")
-	require.Equal(t, "why is the node down", a.takeSessionTitle("1.0"))
-	require.Empty(t, a.takeSessionTitle("1.0"), "a later turn in the thread takes nothing")
+	a.storeSessionTitle("", "1.0", "why is the node down")
+	require.Equal(t, "why is the node down", a.takeSessionTitle("", "1.0"))
+	require.Empty(t, a.takeSessionTitle("", "1.0"), "a later turn in the thread takes nothing")
 }
 
 // A title Slack will not take must not cost the turn its working indicator:

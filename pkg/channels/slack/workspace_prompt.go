@@ -90,7 +90,7 @@ func (a *Adapter) holdForWorkspace(ctx context.Context, msg channels.InboundMess
 		// A mention of the initiator retries the workspace that waited on a
 		// provider they connect, as their sign-in retries a held message. It
 		// runs beside this message's slot, which the start waits for.
-		if p := a.openWorkspacePrompt(msg.ThreadID); p != nil && slackUser == p.Initiator {
+		if p := a.openWorkspacePrompt(msg.ChannelID, msg.ThreadID); p != nil && slackUser == p.Initiator {
 			if retry := a.workspaceRetry(msg.ThreadID, p); retry != "" {
 				a.Logger.Info("slack: workspace retried on a mention", "thread", msg.ThreadID, "user", slackUser, "workspace", retry)
 				a.background(func(ctx context.Context) { a.chooseWorkspace(ctx, msg.ThreadID, p, retry) })
@@ -149,7 +149,7 @@ func (a *Adapter) holdForWorkspace(ctx context.Context, msg channels.InboundMess
 		_, _ = a.takeWorkspacePrompt(msg.ThreadID, p)
 		return false
 	}
-	a.withThread(msg.ThreadID, func(st *threadState) {
+	a.withThread(msg.ChannelID, msg.ThreadID, func(st *threadState) {
 		if st.workspace == p {
 			p.PromptTS = ts
 		}
@@ -210,7 +210,7 @@ func (a *Adapter) chooseDefaultWorkspace(msg channels.InboundMessage, slackChann
 // false when none is open; an expired one is dropped on the way. Past
 // maxParkedPerThread the oldest held messages but the first go (dropped).
 func (a *Adapter) holdBehindWorkspacePrompt(msg channels.InboundMessage, slackChannel string, now time.Time) (held, dropped bool) {
-	a.withThread(msg.ThreadID, func(st *threadState) {
+	a.withThread(msg.ChannelID, msg.ThreadID, func(st *threadState) {
 		p := st.workspace
 		if p == nil {
 			return
@@ -233,20 +233,21 @@ func (a *Adapter) holdBehindWorkspacePrompt(msg channels.InboundMessage, slackCh
 // threads that expired, so abandoned ones do not stay for the process's
 // lifetime.
 func (a *Adapter) storeWorkspacePrompt(threadID string, p *workspacePrompt) {
+	slackChannel := p.SlackChannel
 	var swept []store.Key
 	a.threadsMu.Lock()
 	if a.threads == nil {
-		a.threads = make(map[string]*threadState)
+		a.threads = make(map[store.Key]*threadState)
 	}
-	st := a.threads[threadID]
+	st := a.threads[slackThreadKey(slackChannel, threadID)]
 	if st == nil {
 		st = &threadState{}
-		a.threads[threadID] = st
+		a.threads[slackThreadKey(slackChannel, threadID)] = st
 	}
 	st.workspace = p
 	for thread, other := range a.threads {
 		if other.workspace != nil && other.workspace.expired(p.StoredAt) {
-			swept = append(swept, store.Key{ChannelID: other.workspace.SlackChannel, ThreadID: thread})
+			swept = append(swept, thread)
 			other.workspace = nil
 			if other.empty() {
 				delete(a.threads, thread)
@@ -261,9 +262,9 @@ func (a *Adapter) storeWorkspacePrompt(threadID string, p *workspacePrompt) {
 
 // openWorkspacePrompt is the thread's open prompt, nil when none is open or
 // it expired.
-func (a *Adapter) openWorkspacePrompt(threadID string) *workspacePrompt {
+func (a *Adapter) openWorkspacePrompt(slackChannel, threadID string) *workspacePrompt {
 	var p *workspacePrompt
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		if st.workspace != nil && !st.workspace.expired(time.Now()) {
 			p = st.workspace
 		}
@@ -274,7 +275,7 @@ func (a *Adapter) openWorkspacePrompt(threadID string) *workspacePrompt {
 // takeWorkspacePrompt closes p on threadID and returns the messages it still
 // holds; ok is false when p was not open.
 func (a *Adapter) takeWorkspacePrompt(threadID string, p *workspacePrompt) (held []heldMessage, ok bool) {
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(p.SlackChannel, threadID, func(st *threadState) {
 		if st.workspace == p {
 			st.workspace, held, ok = nil, p.Messages, true
 		}
@@ -290,7 +291,7 @@ func (a *Adapter) takeWorkspacePrompt(threadID string, p *workspacePrompt) (held
 // click is choosing already: of two clicks racing on one prompt, one claims
 // it.
 func (a *Adapter) claimWorkspacePrompt(threadID string, p *workspacePrompt) (first heldMessage, ok bool) {
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(p.SlackChannel, threadID, func(st *threadState) {
 		if st.workspace != p || p.choosing || len(p.Messages) == 0 {
 			return
 		}
@@ -307,7 +308,7 @@ func (a *Adapter) claimWorkspacePrompt(threadID string, p *workspacePrompt) (fir
 // start the Session, so the initiator can pick again; retry is the workspace
 // their next mention tries again, "" for none.
 func (a *Adapter) unclaimWorkspacePrompt(threadID string, p *workspacePrompt, first heldMessage, retry string) {
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(p.SlackChannel, threadID, func(st *threadState) {
 		p.choosing = false
 		p.Retry = retry
 		p.Messages = append([]heldMessage{first}, p.Messages...)
@@ -319,7 +320,7 @@ func (a *Adapter) unclaimWorkspacePrompt(threadID string, p *workspacePrompt, fi
 // its initiator, "" when there is none or a choice is under way.
 func (a *Adapter) workspaceRetry(threadID string, p *workspacePrompt) string {
 	retry := ""
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(p.SlackChannel, threadID, func(st *threadState) {
 		if st.workspace == p && !p.choosing {
 			retry = p.Retry
 		}
@@ -446,7 +447,7 @@ func syncAge(at, now time.Time) string {
 func (a *Adapter) handleWorkspaceChoice(ctx context.Context, payload interactionPayload, threadID, workspace string) {
 	slackChannel, clicker := payload.Channel.ID, payload.User.ID
 	client := a.apiClient()
-	p := a.openWorkspacePrompt(threadID)
+	p := a.openWorkspacePrompt(slackChannel, threadID)
 	if p == nil {
 		a.Logger.Info("slack: workspace choice for no open prompt", "thread", threadID, "user", clicker)
 		if err := client.postEphemeralText(ctx, slackChannel, clicker, threadID, workspacePromptExpiredNotice); err != nil {

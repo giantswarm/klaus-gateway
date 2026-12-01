@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/auth/musterlink"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 // The help reply is a header, one group per activity — how a conversation
@@ -236,7 +237,7 @@ func TestHandleCommand_Stop_CancelsInFlightTurn(t *testing.T) {
 	cancel := func() { close(cancelled) }
 
 	a.threadsMu.Lock()
-	a.threads = map[string]*threadState{"T001": {slot: &turnSlot{turn: &turn{cancel: cancel}}}}
+	a.threads = map[store.Key]*threadState{slackThreadKey("C001", "T001"): {slot: &turnSlot{turn: &turn{cancel: cancel}}}}
 	a.threadsMu.Unlock()
 
 	// U001 is the first to interact, so becomes the initiator and is permitted.
@@ -265,30 +266,30 @@ func TestHandleCommand_Stop_NoTurnIsNoop(t *testing.T) {
 // slot when the turn never registers, so it cannot leak into a later turn.
 func TestStopThread_StartWindow(t *testing.T) {
 	a := &Adapter{Logger: slog.New(slog.DiscardHandler)}
-	require.False(t, a.stopThread("T1"), "an idle thread has nothing to stop")
+	require.False(t, a.stopThread("", "T1"), "an idle thread has nothing to stop")
 
-	require.True(t, a.acquireThread("T1"))
-	require.True(t, a.stopThread("T1"), "a turn in its start window is stoppable")
-	turnCtx, done := a.registerTurn(t.Context(), "T1")
+	require.True(t, a.acquireThread("", "T1"))
+	require.True(t, a.stopThread("", "T1"), "a turn in its start window is stoppable")
+	turnCtx, done := a.registerTurn(t.Context(), "", "T1")
 	require.ErrorIs(t, turnCtx.Err(), context.Canceled, "the recorded stop cancels the turn at registration")
 	done()
-	a.releaseThread("T1")
+	a.releaseThread("", "T1")
 
-	require.True(t, a.acquireThread("T1"))
-	require.True(t, a.stopThread("T1"))
-	a.releaseThread("T1") // the turn aborted before registering
-	require.True(t, a.acquireThread("T1"))
-	turnCtx2, done2 := a.registerTurn(t.Context(), "T1")
+	require.True(t, a.acquireThread("", "T1"))
+	require.True(t, a.stopThread("", "T1"))
+	a.releaseThread("", "T1") // the turn aborted before registering
+	require.True(t, a.acquireThread("", "T1"))
+	turnCtx2, done2 := a.registerTurn(t.Context(), "", "T1")
 	require.NoError(t, turnCtx2.Err(), "a stop that died with its slot must not cancel a later turn")
 	done2()
-	a.releaseThread("T1")
+	a.releaseThread("", "T1")
 
-	require.False(t, a.stopThread("T2"), "a stop cannot be recorded against an idle thread")
-	require.True(t, a.acquireThread("T2"))
-	turnCtx3, done3 := a.registerTurn(t.Context(), "T2")
+	require.False(t, a.stopThread("", "T2"), "a stop cannot be recorded against an idle thread")
+	require.True(t, a.acquireThread("", "T2"))
+	turnCtx3, done3 := a.registerTurn(t.Context(), "", "T2")
 	require.NoError(t, turnCtx3.Err(), "an idle-thread stop attempt leaves nothing behind")
 	done3()
-	a.releaseThread("T2")
+	a.releaseThread("", "T2")
 }
 
 // TestHandleCommand_OnlookerRefused verifies #124: once a thread has an
@@ -449,23 +450,23 @@ func TestHandleCommand_LogoutStoreDownReportsFailure(t *testing.T) {
 // instead of staying armed after the "Stopped." reply.
 func TestHandleCommand_Stop_PausedThreadFallsThroughToDispatch(t *testing.T) {
 	a, srv := newTestAdapter(t)
-	a.storePendingTask("T001", &pendingTask{TaskID: "task-1", AgentRef: "worker", ChannelID: "C001"})
+	a.storePendingTask("T001", &pendingTask{TaskID: "task-1", AgentRef: "worker", ChannelID: "C001", Channel: "C001"})
 
 	cmd := &command{Name: "stop"}
 	consumed := a.handleCommand(t.Context(), cmd, "U001", "C001", "T001")
 	require.False(t, consumed, "/stop on a paused thread must be dispatched as a deny")
-	require.NotNil(t, a.takePendingTask("T001"), "the pending task is resolved by dispatch, not the command handler")
+	require.NotNil(t, a.takePendingTask("C001", "T001"), "the pending task is resolved by dispatch, not the command handler")
 	require.Equal(t, int32(0), srv.posts.Load())
 }
 
 // While a turn is in flight, /stop cancels it even when a pending task exists.
 func TestHandleCommand_Stop_RunningTurnStillCancels(t *testing.T) {
 	a, srv := newTestAdapter(t)
-	a.storePendingTask("T001", &pendingTask{TaskID: "task-1", AgentRef: "worker", ChannelID: "C001"})
+	a.storePendingTask("T001", &pendingTask{TaskID: "task-1", AgentRef: "worker", ChannelID: "C001", Channel: "C001"})
 
 	cancelled := make(chan struct{})
 	a.threadsMu.Lock()
-	a.threads["T001"].slot = &turnSlot{turn: &turn{cancel: func() { close(cancelled) }}}
+	a.threads[slackThreadKey("C001", "T001")].slot = &turnSlot{turn: &turn{cancel: func() { close(cancelled) }}}
 	a.threadsMu.Unlock()
 
 	cmd := &command{Name: "stop"}

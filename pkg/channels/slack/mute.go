@@ -65,7 +65,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// A thread already muted is answered as such, a question open or not: it
 	// can be busy all the same, since the turn that resumes a rejected task
 	// runs in it and may ask again.
-	if task := a.peekPendingTask(threadID); st.Entry.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
+	if task := a.peekPendingTask(slackChannel, threadID); st.Entry.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
 		ephemeral(muteQuestionOpenNotice)
 		return true
 	}
@@ -101,8 +101,8 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// muted beside it (the question still takes its answer, or a mention),
 	// and a click that takes the approval before dispatch does leaves "mute"
 	// to reach the agent as text, which keeps the mute.
-	stopped := a.stopThread(threadID)
-	task := a.peekPendingTask(threadID)
+	stopped := a.stopThread(slackChannel, threadID)
+	task := a.peekPendingTask(slackChannel, threadID)
 	rejects := !stopped && task != nil && task.Prompt != nil && !task.Prompt.IsAskUser()
 	a.Logger.Info("slack: thread muted", "record", "thread_muted", "channel_id", slackChannel, "thread", threadID,
 		"user", slackUser, "already", already, "stopped_turn", stopped, "rejects_approval", rejects)
@@ -125,7 +125,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 // older than the mute (droppedByMute) share the key, so a sender with several
 // messages hears it once.
 func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID, mutedAt, sender string) {
-	key := sender + "\x00" + threadID + "\x00" + mutedAt
+	key := sender + "\x00" + slackThreadKey(slackChannel, threadID).String() + "\x00" + mutedAt
 	if !markOnce(&a.mutedDropNoticedMu, &a.mutedDropNoticed, key, pendingTTL) {
 		return
 	}
@@ -156,10 +156,10 @@ func (a *Adapter) dropParked(ctx context.Context, slackChannel, threadID string)
 
 	a.pendingLoginMu.Lock()
 	for user, threads := range a.pendingLogin {
-		if len(threads[threadID]) == 0 {
+		if len(threads[slackThreadKey(slackChannel, threadID)]) == 0 {
 			continue
 		}
-		delete(threads, threadID)
+		delete(threads, slackThreadKey(slackChannel, threadID))
 		if len(threads) == 0 {
 			delete(a.pendingLogin, user)
 		}
@@ -168,12 +168,12 @@ func (a *Adapter) dropParked(ctx context.Context, slackChannel, threadID string)
 	a.pendingLoginMu.Unlock()
 
 	a.pendingAccessMu.Lock()
-	for user, queue := range a.pendingAccess[threadID] {
+	for user, queue := range a.pendingAccess[slackThreadKey(slackChannel, threadID)] {
 		if len(queue) > 0 {
 			senders[user] = true
 		}
 	}
-	delete(a.pendingAccess, threadID)
+	delete(a.pendingAccess, slackThreadKey(slackChannel, threadID))
 	a.pendingAccessMu.Unlock()
 
 	if len(senders) == 0 {

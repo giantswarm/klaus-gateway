@@ -495,9 +495,9 @@ func TestTypedAnswerRewritesTheQuestion(t *testing.T) {
 	a := &Adapter{APIBase: srv.URL, Secrets: Secrets{BotToken: "t"}, Logger: slog.New(slog.DiscardHandler)}
 
 	prompt := askUserPrompt(false, "gazelle", "graveler")
-	a.storePendingTask("T1", &pendingTask{TaskID: "task-1", Prompt: prompt})
+	a.storePendingTask("T1", &pendingTask{TaskID: "task-1", Prompt: prompt, Channel: "C1"})
 	require.NoError(t, a.postHitlPrompt(t.Context(), a.apiClient(), "C1", "T1", "U1", &channels.OutboundDelta{TaskID: "task-1", Prompt: prompt}))
-	task := a.takePendingTask("T1")
+	task := a.takePendingTask("C1", "T1")
 	require.Equal(t, "555.000", task.PromptTS, "the posted question is recorded on its task")
 
 	a.markPromptDecided(t.Context(), "C1", task, decisionFromText(prompt, "graveler"), "U1")
@@ -551,9 +551,9 @@ func TestTypedDecisionRewritesTheApprovalCard(t *testing.T) {
 			mu.Lock()
 			updates = nil
 			mu.Unlock()
-			a.storePendingTask("T1", &pendingTask{TaskID: "task-2", Prompt: tc.prompt, PromptText: "Delete the pod?"})
+			a.storePendingTask("T1", &pendingTask{TaskID: "task-2", Prompt: tc.prompt, PromptText: "Delete the pod?", Channel: "C1"})
 			require.NoError(t, a.postHitlPrompt(t.Context(), a.apiClient(), "C1", "T1", "U1", &channels.OutboundDelta{TaskID: "task-2", Prompt: tc.prompt, Content: "Delete the pod?"}))
-			task := a.takePendingTask("T1")
+			task := a.takePendingTask("C1", "T1")
 			require.Equal(t, "556.000", task.PromptTS, "the posted card is recorded on its task")
 
 			a.markPromptDecided(t.Context(), "C1", task, decisionFromText(tc.prompt, tc.reply), "U1")

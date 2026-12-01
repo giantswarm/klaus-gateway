@@ -155,11 +155,11 @@ func (a *Adapter) recoverTurn(ctx context.Context, turn channels.InFlightTurn) {
 	for again := recoverBackoff(); ; {
 		token, outcome := a.recoveryToken(ctx, turn.Msg.Resume[resumeKeyUser], "")
 		if outcome == recoverDone {
-			if !a.acquireThread(turn.Msg.ThreadID) {
+			if !a.acquireThread(turn.Msg.ChannelID, turn.Msg.ThreadID) {
 				return // another turn holds the thread; the reply path delivers
 			}
 			outcome = a.deliverInFlight(ctx, turn, token)
-			a.releaseThread(turn.Msg.ThreadID)
+			a.releaseThread(turn.Msg.ChannelID, turn.Msg.ThreadID)
 		}
 		switch {
 		case outcome == recoverDone || ctx.Err() != nil:
@@ -267,7 +267,7 @@ func (a *Adapter) deliverInFlight(ctx context.Context, turn channels.InFlightTur
 		a.applySessionOwner(ctx, &msg, threadID, slackUser)
 	}
 
-	turnCtx, done := a.registerTurn(ctx, threadID)
+	turnCtx, done := a.registerTurn(ctx, slackChannel, threadID)
 	defer done()
 
 	client := a.agentClient(pkga2a.WithForwardedToken(ctx, token), msg.AgentRef)
@@ -296,7 +296,7 @@ func (a *Adapter) deliverInFlight(ctx context.Context, turn channels.InFlightTur
 	// streamResponse leaves a corrupt-history failure to the caller's recovery,
 	// as runTurn's deferred one does for a turn this process started.
 	if isCorruptSessionErr(err) {
-		a.takePendingTask(threadID)
+		a.takePendingTask(slackChannel, threadID)
 		a.recoverCorruptSession(ctx, msg, slackChannel)
 	}
 	return recoverDone

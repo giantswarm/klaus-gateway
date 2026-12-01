@@ -273,10 +273,10 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 		// rewritten by its ts once the link completes; a channel prompt is an
 		// ephemeral, and the click's response_url is the only handle that can
 		// replace it, so it is filed under the prompt's anchor.
-		a.recordSignInClick(payload.User.ID, action.Value, payload.ResponseURL)
+		a.recordSignInClick(payload.Channel.ID, payload.User.ID, action.Value, payload.ResponseURL)
 		return
 	case signInDecline:
-		a.handleSignInDecline(ctx, payload.User.ID, action.Value, payload.ResponseURL)
+		a.handleSignInDecline(ctx, payload.Channel.ID, payload.User.ID, action.Value, payload.ResponseURL)
 		return
 	case authorizeAllOpen:
 		a.openAuthorizeModal(ctx, payload.User.ID, payload.TriggerID)
@@ -433,7 +433,7 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 		return
 	}
 
-	parked := a.takePendingAccess(threadID, newcomerID)
+	parked := a.takePendingAccess(slackChannel, threadID, newcomerID)
 
 	if !allow {
 		if err := respondURL(ctx, responseURL, threadID, "Declined."); err != nil {
@@ -527,7 +527,7 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	// the clicker's token is minted AFTER the slot: the peek/take pair below
 	// must run under it, and a click has no message to park, so nothing is
 	// gained by mirroring dispatch's mint-before-slot ordering here.
-	if !a.acquireThread(threadID) {
+	if !a.acquireThread(slackChannel, threadID) {
 		if _, err := client.postNote(ctx, slackChannel, busyNotice, threadID); err != nil {
 			a.Logger.Warn("slack: post busy notice failed", "thread", threadID, "error", err)
 		}
@@ -537,7 +537,7 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	release := func() {
 		if !released {
 			released = true
-			a.releaseThread(threadID)
+			a.releaseThread(slackChannel, threadID)
 		}
 	}
 	defer release()
@@ -546,7 +546,7 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	// run before the task is taken, so an incomplete form or a failed mint leaves
 	// the pending task (and its buttons) intact. The thread lock is held, so the
 	// task cannot be consumed between this peek and takePendingTask below.
-	pending := a.peekPendingTask(threadID)
+	pending := a.peekPendingTask(slackChannel, threadID)
 	if pending == nil {
 		// Nothing pending: already answered, the TTL dropped it, or a restart
 		// lost it. Tidy up the buttons, and hand the session back as idle —
@@ -601,7 +601,7 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 
 	// takePendingTask clears the entry atomically — if the user also typed a
 	// reply the first one wins and the other starts a fresh task.
-	task := a.takePendingTask(threadID)
+	task := a.takePendingTask(slackChannel, threadID)
 	if task == nil {
 		// A concurrent reply consumed it between the peek and here.
 		_ = retirePrompt(ctx, client, slackChannel, messageTS, act, promptAnsweredNotice)

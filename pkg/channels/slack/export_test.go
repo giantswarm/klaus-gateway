@@ -21,14 +21,19 @@ func newMemoryRecorder() *channels.Facade {
 	return &channels.Facade{Routes: memory.New(), ThreadTTL: channels.DefaultThreadTTL}
 }
 
-// ThreadIdle reports whether threadID's single turn slot is free. A turn that
+// ThreadIdle reports whether all turn slots with threadID are free. A turn that
 // arrives while another holds the slot is refused as busy and never
 // dispatched, so a test that sends a follow-up into a thread it has already
 // driven waits for this before sending.
 func (a *Adapter) ThreadIdle(threadID string) bool {
-	idle := false
-	a.withThread(threadID, func(st *threadState) { idle = st.slot == nil })
-	return idle
+	a.threadsMu.Lock()
+	defer a.threadsMu.Unlock()
+	for key, state := range a.threads {
+		if key.ThreadID == threadID && state.slot != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // FlowWait re-exports the flow tests' wait budget for the external test

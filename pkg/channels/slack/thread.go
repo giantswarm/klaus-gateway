@@ -5,7 +5,21 @@ import (
 	"time"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
+
+func slackThreadKey(channelID, threadID string) store.Key {
+	return store.Key{Channel: ChannelName, ChannelID: channelID, ThreadID: threadID}
+}
+
+type userThread struct {
+	User   string
+	Thread store.Key
+}
+
+func userThreadKey(channelID, threadID, user string) userThread {
+	return userThread{User: user, Thread: slackThreadKey(channelID, threadID)}
+}
 
 // threadState is everything the adapter tracks for one Slack thread's turn
 // lifecycle, guarded as a unit by threadsMu.
@@ -76,30 +90,30 @@ type pendingTask struct {
 // touch it. fn must not call other thread methods: threadsMu is not
 // reentrant. storePendingTask open-codes this lock to also sweep expired
 // entries map-wide.
-func (a *Adapter) withThread(threadID string, fn func(st *threadState)) {
+func (a *Adapter) withThread(slackChannel, threadID string, fn func(st *threadState)) {
 	a.threadsMu.Lock()
 	defer a.threadsMu.Unlock()
-	st, tracked := a.threads[threadID]
+	st, tracked := a.threads[slackThreadKey(slackChannel, threadID)]
 	if !tracked {
 		st = &threadState{}
 	}
 	fn(st)
 	switch {
 	case tracked && st.empty():
-		delete(a.threads, threadID)
+		delete(a.threads, slackThreadKey(slackChannel, threadID))
 	case !tracked && !st.empty():
 		if a.threads == nil {
-			a.threads = make(map[string]*threadState)
+			a.threads = make(map[store.Key]*threadState)
 		}
-		a.threads[threadID] = st
+		a.threads[slackThreadKey(slackChannel, threadID)] = st
 	}
 }
 
 // acquireThread reserves the single in-flight turn slot for threadID, returning
 // false when a turn is already running (the caller rejects the new turn).
-func (a *Adapter) acquireThread(threadID string) bool {
+func (a *Adapter) acquireThread(slackChannel, threadID string) bool {
 	acquired := false
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		if st.slot == nil {
 			st.slot = &turnSlot{}
 			acquired = true
@@ -110,9 +124,9 @@ func (a *Adapter) acquireThread(threadID string) bool {
 
 // releaseThread frees the thread's turn slot and runs any deferred replays,
 // each on its own goroutine, outside the lock.
-func (a *Adapter) releaseThread(threadID string) {
+func (a *Adapter) releaseThread(slackChannel, threadID string) {
 	var waiters []func()
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		st.slot = nil
 		waiters = st.idleWaiters
 		st.idleWaiters = nil
@@ -131,9 +145,9 @@ func (a *Adapter) releaseThread(threadID string) {
 // during it finds no turn: it is dispatched like any message and races the
 // first for the slot, so it becomes a turn for the agent, or it finds the
 // thread busy and stops the turn.
-func (a *Adapter) stopThread(threadID string) bool {
+func (a *Adapter) stopThread(slackChannel, threadID string) bool {
 	stopped := false
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		switch {
 		case st.slot == nil:
 		case st.slot.turn != nil:
@@ -151,9 +165,9 @@ func (a *Adapter) stopThread(threadID string) bool {
 // it is free now, otherwise on its own goroutine when the holding turn releases
 // it. fn must re-acquire the slot itself (typically via dispatch) and handle
 // losing that race to a concurrently arriving turn.
-func (a *Adapter) whenThreadIdle(threadID string, fn func()) {
+func (a *Adapter) whenThreadIdle(slackChannel, threadID string, fn func()) {
 	idle := false
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		if st.slot == nil {
 			idle = true
 			return
@@ -176,10 +190,10 @@ const maxTurnDuration = 30 * time.Minute
 // turn and releases only this turn's registration. A stop that arrived during
 // the turn's start window (before this registration) is honoured by cancelling
 // the turn immediately. The caller must hold the thread's slot.
-func (a *Adapter) registerTurn(ctx context.Context, threadID string) (context.Context, func()) {
+func (a *Adapter) registerTurn(ctx context.Context, slackChannel, threadID string) (context.Context, func()) {
 	turnCtx, cancel := context.WithTimeout(ctx, maxTurnDuration)
 	t := &turn{cancel: cancel}
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		st.slot.turn = t
 		if st.slot.stopPending {
 			st.slot.stopPending = false
@@ -188,7 +202,7 @@ func (a *Adapter) registerTurn(ctx context.Context, threadID string) (context.Co
 	})
 	return turnCtx, func() {
 		cancel()
-		a.withThread(threadID, func(st *threadState) {
+		a.withThread(slackChannel, threadID, func(st *threadState) {
 			if st.slot != nil && st.slot.turn == t {
 				st.slot.turn = nil
 			}
@@ -206,22 +220,23 @@ type sweptPrompt struct{ channel, thread string }
 // Any existing pending task for that thread is replaced. Abandoned entries are
 // swept opportunistically so the map does not grow for the process lifetime.
 func (a *Adapter) storePendingTask(threadID string, task *pendingTask) {
+	slackChannel := task.Channel
 	var swept []sweptPrompt
 	a.threadsMu.Lock()
-	st := a.threads[threadID]
+	st := a.threads[slackThreadKey(slackChannel, threadID)]
 	if st == nil {
 		st = &threadState{}
 		if a.threads == nil {
-			a.threads = make(map[string]*threadState)
+			a.threads = make(map[store.Key]*threadState)
 		}
-		a.threads[threadID] = st
+		a.threads[slackThreadKey(slackChannel, threadID)] = st
 	}
 	task.storedAt = time.Now()
 	st.pending = task
 	for thread, other := range a.threads {
 		if other.pending != nil && time.Since(other.pending.storedAt) > pendingTTL {
 			if other.pending.Channel != "" {
-				swept = append(swept, sweptPrompt{channel: other.pending.Channel, thread: thread})
+				swept = append(swept, sweptPrompt{channel: other.pending.Channel, thread: thread.ThreadID})
 			}
 			other.pending = nil
 			if other.empty() {
@@ -244,22 +259,24 @@ func (a *Adapter) storePendingTask(threadID string, task *pendingTask) {
 // notePromptTS records the message the pending task's prompt was posted in.
 // The task is stored before the prompt posts, so this finds it; a task that
 // was taken or replaced meanwhile (another task id) is left alone.
-func (a *Adapter) notePromptTS(threadID, taskID, ts string) {
-	slackChannel := ""
-	a.withThread(threadID, func(st *threadState) {
+func (a *Adapter) notePromptTS(slackChannel, threadID, taskID, ts string) {
+	updated := false
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		if st.pending != nil && st.pending.TaskID == taskID {
 			st.pending.PromptTS = ts
-			slackChannel = st.pending.Channel
+			updated = true
 		}
 	})
-	a.persistHeld(slackChannel, threadID)
+	if updated {
+		a.persistHeld(slackChannel, threadID)
+	}
 }
 
 // takePendingTask atomically retrieves and removes a pending task for a thread.
 // Returns nil when no task is pending.
-func (a *Adapter) takePendingTask(threadID string) *pendingTask {
+func (a *Adapter) takePendingTask(slackChannel, threadID string) *pendingTask {
 	var task *pendingTask
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		task = st.pending
 		st.pending = nil
 	})
@@ -270,9 +287,9 @@ func (a *Adapter) takePendingTask(threadID string) *pendingTask {
 }
 
 // hasPendingTask reports whether a thread has a pending input-required task.
-func (a *Adapter) hasPendingTask(threadID string) bool {
+func (a *Adapter) hasPendingTask(slackChannel, threadID string) bool {
 	ok := false
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		ok = st.pending != nil
 	})
 	return ok
@@ -281,9 +298,9 @@ func (a *Adapter) hasPendingTask(threadID string) bool {
 // peekPendingTask returns a thread's pending task without removing it, or nil
 // when none is pending. A caller that relies on the task still being pending on
 // a later takePendingTask must hold the thread slot across both.
-func (a *Adapter) peekPendingTask(threadID string) *pendingTask {
+func (a *Adapter) peekPendingTask(slackChannel, threadID string) *pendingTask {
 	var task *pendingTask
-	a.withThread(threadID, func(st *threadState) {
+	a.withThread(slackChannel, threadID, func(st *threadState) {
 		task = st.pending
 	})
 	return task
