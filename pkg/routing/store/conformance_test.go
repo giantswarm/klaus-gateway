@@ -389,9 +389,6 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 	})
 }
 
-// sampleReview is a posted team review as the Slack adapter records it. The
-// arguments carry a float64, the type JSON decodes a number to, so the record
-// compares equal whether or not a backend serialises it.
 // runSharedConformance exercises Update on two stores over one backend: two
 // gateway processes on one Valkey, or one store passed twice where the
 // backend cannot be shared between processes. Neither writer may lose the
@@ -399,9 +396,66 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, second store.Store)) {
 	t.Helper()
 
+	t.Run("update-retries-on-a-concurrent-write", func(t *testing.T) {
+		first, second := factory(t)
+		if first == second {
+			t.Skip("requires independent clients of a shared backend")
+		}
+		ctx := t.Context()
+		key := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "retry"}
+		require.NoError(t, storetest.Put(ctx, first, key, store.Entry{Granted: []string{"initial"}}))
+		calls := 0
+		require.NoError(t, first.Update(ctx, key, func(entry *store.Entry, found bool) bool {
+			calls++
+			require.True(t, found)
+			if calls == 1 {
+				require.NoError(t, second.Update(ctx, key, func(other *store.Entry, _ bool) bool {
+					other.Granted = append(other.Granted, "second")
+					return true
+				}))
+			}
+			entry.Granted = append(entry.Granted, "first")
+			return true
+		}))
+		entry, found, err := second.Get(ctx, key)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, []string{"initial", "second", "first"}, entry.Granted)
+		require.Equal(t, 2, calls)
+	})
+
+	t.Run("stale-expiry-preserves-a-newer-row", func(t *testing.T) {
+		first, second := factory(t)
+		if first == second {
+			t.Skip("requires independent clients of a shared backend")
+		}
+		ctx := t.Context()
+		key := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "expiry"}
+		require.NoError(t, storetest.Put(ctx, first, key, store.Entry{Initiator: "initial"}))
+		calls := 0
+		require.NoError(t, first.Update(ctx, key, func(entry *store.Entry, found bool) bool {
+			calls++
+			require.True(t, found)
+			if calls > 1 {
+				return false
+			}
+			require.NoError(t, second.Update(ctx, key, func(other *store.Entry, _ bool) bool {
+				other.Initiator = "fresh"
+				return true
+			}))
+			entry.LastSeen, entry.TTL = time.Unix(1, 0), time.Nanosecond
+			return true
+		}))
+		entry, found, err := second.Get(ctx, key)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, "fresh", entry.Initiator)
+		require.Equal(t, 2, calls)
+	})
+
 	t.Run("update-keeps-both-writers-fields", func(t *testing.T) {
 		first, second := factory(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		k := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "T1"}
 		require.NoError(t, storetest.Put(ctx, first, k, store.Entry{Initiator: "U0", LastSeen: time.Now(), TTL: time.Hour}))
 		granted := appendGrantsConcurrently(t, k, first, second)
@@ -414,7 +468,7 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 
 	t.Run("update-of-an-expired-row-under-contention", func(t *testing.T) {
 		first, second := factory(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		k := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "T2"}
 		require.NoError(t, storetest.Expire(ctx, first, k))
 		granted := appendGrantsConcurrently(t, k, first, second)
@@ -429,6 +483,7 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 // grant to k at once, and returns every grant written.
 func appendGrantsConcurrently(t *testing.T, k store.Key, stores ...store.Store) []string {
 	t.Helper()
+	ctx := t.Context()
 	const perStore = 16
 	var wg sync.WaitGroup
 	var granted []string
@@ -440,7 +495,7 @@ func appendGrantsConcurrently(t *testing.T, k store.Key, stores ...store.Store) 
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs <- s.Update(context.Background(), k, func(e *store.Entry, _ bool) bool {
+				errs <- s.Update(ctx, k, func(e *store.Entry, _ bool) bool {
 					e.Granted = append(e.Granted, user)
 					e.LastSeen, e.TTL = time.Now(), time.Hour
 					return true
@@ -456,6 +511,7 @@ func appendGrantsConcurrently(t *testing.T, k store.Key, stores ...store.Store) 
 	return granted
 }
 
+// sampleReview uses JSON-compatible arguments so serialized backends round-trip it.
 func sampleReview(id string, postedAt time.Time) store.Review {
 	return store.Review{
 		ID: id, Channel: "C1", TS: "1700000000.000100",
@@ -570,7 +626,7 @@ func realValkeyStore(t *testing.T, url, prefix string) *valkeystore.Store {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		ctx := context.Background()
+		ctx := context.WithoutCancel(t.Context())
 		entries, err := s.List(ctx)
 		require.NoError(t, err)
 		for _, ke := range entries {

@@ -6,8 +6,8 @@
 // muster's token store, so the routing table shares it and survives a gateway
 // restart without a volume or API-server access.
 //
-// Every operation is bounded by Options.Timeout (dial and command alike), so a
-// Valkey outage fails the turn within seconds instead of hanging the thread.
+// Dialing and each command are bounded by Options.Timeout. A compare-and-set
+// update shares one deadline across all its attempts.
 // The connection is opened on first use and re-established by the client on
 // its own once the server is back; a store that could not connect is retried
 // on the next call, never left broken.
@@ -46,13 +46,9 @@ const (
 
 	// routeSuffix is the last segment of the default routing prefix; the
 	// review prefix is derived by swapping it (see Store.reviewPrefix).
-	routeSuffix  = "route:"
-	reviewSuffix = "review:"
-	// updateAttempts bounds how often Update and UpdateReview re-read a
-	// record another writer changed under them before giving up. An attempt
-	// fails only when another writer's write succeeded in between, so up to
-	// updateAttempts writers contending for one key never give up.
-	updateAttempts = 32
+	routeSuffix       = "route:"
+	reviewSuffix      = "review:"
+	maxUpdateAttempts = 32
 )
 
 // compareAndSetScript writes ARGV[2] at KEYS[1] only while the key still
@@ -83,7 +79,8 @@ type Options struct {
 	TLS *tls.Config
 	// KeyPrefix namespaces the routing keys; DefaultKeyPrefix when empty.
 	KeyPrefix string
-	// Timeout bounds the dial and every command; DefaultTimeout when zero.
+	// Timeout bounds dialing, each command and each compare-and-set update;
+	// DefaultTimeout when zero.
 	Timeout time.Duration
 }
 
@@ -214,10 +211,12 @@ func (s *Store) Update(ctx context.Context, k store.Key, mutate func(e *store.En
 // which returns the next value with its expiry, or nil to delete the key,
 // and whether to write at all. The write happens only while the key still
 // holds what was read (compareAndSetScript); otherwise the key is read again
-// and mutate runs again, up to updateAttempts times, then it fails with
+// and mutate runs again, up to maxUpdateAttempts times, then it fails with
 // store.ErrConflict.
 func (s *Store) compareAndSet(ctx context.Context, c valkeygo.Client, key string, mutate func(raw []byte) (next []byte, px time.Duration, write bool, err error)) error {
-	for range updateAttempts {
+	ctx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
+	defer cancel()
+	for range maxUpdateAttempts {
 		raw, err := s.readRaw(ctx, c, key)
 		if err != nil {
 			return fmt.Errorf("valkey: get: %w", err)
@@ -236,7 +235,7 @@ func (s *Store) compareAndSet(ctx context.Context, c valkeygo.Client, key string
 			return nil
 		}
 	}
-	return fmt.Errorf("valkey: %s kept changing under %d update attempts: %w", key, updateAttempts, store.ErrConflict)
+	return fmt.Errorf("valkey: %s kept changing under %d update attempts: %w", key, maxUpdateAttempts, store.ErrConflict)
 }
 
 // keyLock is the stripe serialising updates of k.

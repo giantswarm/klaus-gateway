@@ -1,7 +1,6 @@
 package slack
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,13 +11,10 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store/storetest"
 )
 
-// newConcurrentWriterAdapter is newTestAdapter over a routing store whose
-// armed Update loses its first attempt to another writer, with a
-// conversation open in C1/T1 that U1 started.
-func newConcurrentWriterAdapter(t *testing.T) (*Adapter, *storetest.ConcurrentWriter) {
+func newConflictOnceAdapter(t *testing.T) (*Adapter, *storetest.ConflictOnceStore) {
 	t.Helper()
 	a, _ := newTestAdapter(t)
-	routes := storetest.NewConcurrentWriter(memory.New())
+	routes := storetest.NewConflictOnceStore(memory.New())
 	a.gw = &channels.Facade{Routes: routes, ThreadTTL: channels.DefaultThreadTTL}
 	require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "C1", "T1", func(e *store.Entry, _ bool) bool {
 		e.Initiator, e.AgentRef = "U1", "test-agent"
@@ -30,14 +26,14 @@ func newConcurrentWriterAdapter(t *testing.T) (*Adapter, *storetest.ConcurrentWr
 // A mute whose write loses to another process that ended the conversation
 // mutes nothing, and says so, instead of confirming a mute it did not write.
 func TestMuteThread_LosingToAnEndedConversationMutesNothing(t *testing.T) {
-	a, routes := newConcurrentWriterAdapter(t)
+	a, routes := newConflictOnceAdapter(t)
 	routes.Arm(func(e *store.Entry, _ bool) bool {
 		e.Initiator = ""
 		return true
 	})
 
 	var notes, ephemerals []string
-	a.muteThread(context.Background(), "600.002", "U1", "C1", "T1",
+	a.muteThread(t.Context(), "600.002", "U1", "C1", "T1",
 		func(s string) { notes = append(notes, s) },
 		func(s string) { ephemerals = append(ephemerals, s) })
 
@@ -51,7 +47,7 @@ func TestMuteThread_LosingToAnEndedConversationMutesNothing(t *testing.T) {
 // An unmute that loses its write to another process's unmute ends no mute of
 // its own: it posts no note and gives the turn no muted period to catch up on.
 func TestEndMute_LosingToAnotherUnmuteEndsNothing(t *testing.T) {
-	a, routes := newConcurrentWriterAdapter(t)
+	a, routes := newConflictOnceAdapter(t)
 	require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "C1", "T1", func(e *store.Entry, _ bool) bool {
 		e.MutedAt = "600.001"
 		return true
@@ -61,5 +57,5 @@ func TestEndMute_LosingToAnotherUnmuteEndsNothing(t *testing.T) {
 		return true
 	})
 
-	require.Empty(t, a.endMute(context.Background(), "C1", "T1", "600.002"))
+	require.Empty(t, a.endMute(t.Context(), "C1", "T1", "600.002"))
 }

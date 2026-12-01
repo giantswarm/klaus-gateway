@@ -55,9 +55,7 @@ func ParseKey(s string) (Key, error) {
 	}, nil
 }
 
-// ErrConflict is the error of an Update a backend shared by processes gave up
-// on because other writers kept changing the entry between its read and its
-// write.
+// ErrConflict reports that an update exhausted its compare-and-set attempts.
 var ErrConflict = errors.New("store: entry kept changing under concurrent writers")
 
 // skippedKeysOnce guards the one Info line per process. Readiness lists on

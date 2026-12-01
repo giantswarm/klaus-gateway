@@ -25,29 +25,29 @@ func Expire(ctx context.Context, s store.Store, k store.Key) error {
 	return Put(ctx, s, k, store.Entry{LastSeen: time.Unix(1, 0), TTL: time.Nanosecond})
 }
 
-// ConcurrentWriter is a store whose next Update, once armed, loses its first
+// ConflictOnceStore is a store whose next Update, once armed, loses its first
 // attempt to another writer, as an Update on a store shared by processes does
 // when its compare-and-set fails: mutate runs on the entry as read and its
 // result is dropped, the other writer's write is applied, and mutate runs
 // again on what the other writer left.
-type ConcurrentWriter struct {
+type ConflictOnceStore struct {
 	store.Store
 	next atomic.Pointer[func(e *store.Entry, found bool) bool]
 }
 
-// NewConcurrentWriter wraps s; it behaves as s until armed.
-func NewConcurrentWriter(s store.Store) *ConcurrentWriter {
-	return &ConcurrentWriter{Store: s}
+// NewConflictOnceStore wraps s; it behaves as s until armed.
+func NewConflictOnceStore(s store.Store) *ConflictOnceStore {
+	return &ConflictOnceStore{Store: s}
 }
 
 // Arm makes write the other writer's write in the next Update.
-func (c *ConcurrentWriter) Arm(write func(e *store.Entry, found bool) bool) {
+func (c *ConflictOnceStore) Arm(write func(e *store.Entry, found bool) bool) {
 	c.next.Store(&write)
 }
 
 // Update runs mutate twice around the armed write, once; otherwise it is the
 // wrapped store's Update.
-func (c *ConcurrentWriter) Update(ctx context.Context, k store.Key, mutate func(e *store.Entry, found bool) bool) error {
+func (c *ConflictOnceStore) Update(ctx context.Context, k store.Key, mutate func(e *store.Entry, found bool) bool) error {
 	write := c.next.Swap(nil)
 	if write == nil {
 		return c.Store.Update(ctx, k, mutate)

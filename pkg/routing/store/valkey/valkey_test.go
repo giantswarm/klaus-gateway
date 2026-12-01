@@ -227,7 +227,7 @@ func TestReviewUpdateIsACompareAndSet(t *testing.T) {
 func TestUpdateIsACompareAndSet(t *testing.T) {
 	m := miniredis.RunT(t)
 	s := newStore(t, m.Addr())
-	ctx := context.Background()
+	ctx := t.Context()
 	k := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "T1"}
 	require.NoError(t, storetest.Put(ctx, s, k, store.Entry{Granted: []string{"U-first"}, LastSeen: time.Now(), TTL: time.Hour}))
 	other := newStore(t, m.Addr())
@@ -258,7 +258,7 @@ func TestUpdateIsACompareAndSet(t *testing.T) {
 func TestUpdateOfAnAbsentRowIsACompareAndSet(t *testing.T) {
 	m := miniredis.RunT(t)
 	s := newStore(t, m.Addr())
-	ctx := context.Background()
+	ctx := t.Context()
 	k := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "T1"}
 	other := newStore(t, m.Addr())
 
@@ -287,7 +287,7 @@ func TestUpdateOfAnAbsentRowIsACompareAndSet(t *testing.T) {
 func TestUpdateGivesUpWithErrConflict(t *testing.T) {
 	m := miniredis.RunT(t)
 	s := newStore(t, m.Addr())
-	ctx := context.Background()
+	ctx := t.Context()
 	k := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "T1"}
 	other := newStore(t, m.Addr())
 

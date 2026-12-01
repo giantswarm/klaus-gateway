@@ -107,7 +107,8 @@ or `helm/`. Add a line when a review finds a new one.
 - **The routing store is the single source of truth for thread state.** Slack history is
   never read to recover an agent, an initiator or a grant (#272). Reading a thread to hand
   its messages to the agent is a different purpose and is documented as such (#288).
-- **Every write of a thread's row is a compare-and-set.** `Store.Update` on Valkey writes only
+- **Every update of a thread's row is atomic.** Memory uses a mutex and Bolt a write
+  transaction. `Store.Update` on Valkey uses compare-and-set and writes only
   when the row is unchanged since it was read and runs `mutate` again otherwise, so a closure
   resets what it reports to its caller on every run; otherwise a retry keeps the outcome of an
   attempt that was not written (#652).
