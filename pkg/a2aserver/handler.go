@@ -291,8 +291,8 @@ func (h *Handler) refusal(ctx context.Context, op string, err error) error {
 		return err
 	case errors.Is(err, pkga2a.ErrNoIdentity):
 		return a2a.ErrUnauthenticated
-	case errors.Is(err, pkga2a.ErrAgentNotPermitted), errors.Is(err, pkga2a.ErrAgentUnavailable):
-		return fmt.Errorf("%w: the agent is not available to this caller", a2a.ErrUnauthorized)
+	case errors.Is(err, pkga2a.ErrAgentNotPermitted), errors.Is(err, pkga2a.ErrAgentUnavailable), errors.Is(err, pkga2a.ErrAgentUnknown):
+		return errAgentNotOffered
 	case pkga2a.IsNotFound(err), errors.Is(err, a2a.ErrTaskNotFound):
 		return a2a.ErrTaskNotFound
 	case errors.Is(err, pkga2a.ErrSessionBusy):

@@ -263,7 +263,10 @@ ServiceMonitor). Beside the public mux's `klaus_gateway_requests_total` /
   muster server waits for the person's consent, the Connect prompt went out and the message
   is held), `share_refused` (a collaborator's turn the thread's Session could not be opened
   to: kagent refused to share it, or the share needs the initiator's sign-in; the thread was
-  told why) and `prompt_answered` (an answer to a prompt the task no longer waits on, because
+  told why), `start_refused` (the Session start was refused with a reason: the Agent cannot
+  run, it or its organization is not there, or it is in none of the person's organizations; the
+  thread was told why; an organization lookup agent-manager did not answer stays `send_failed`)
+  and `prompt_answered` (an answer to a prompt the task no longer waits on, because
   it was answered elsewhere first; nothing was sent). A `failed` or `send_failed` turn carries what broke as
   `failure_class`: `tools` (the agent's MCP tool set), `platform` (the connection to the
   controller or the runtime), `model` (the model or its provider), `policy` (a gateway policy

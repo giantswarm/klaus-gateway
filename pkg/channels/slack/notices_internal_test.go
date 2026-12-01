@@ -89,6 +89,16 @@ func TestFailureNote_StartRefusedInTheToolsWords(t *testing.T) {
 		"the lookup's own sentence, not the note of its cause's class")
 }
 
+// A refused start is the person's state and is logged at Info; a lookup
+// agent-manager did not answer is the platform's failure.
+func TestFailureLogLevel_StartRefusal(t *testing.T) {
+	require.Equal(t, slog.LevelInfo, failureLogLevel(&pkga2a.AgentUnavailableError{Ref: "billing", Reason: "not ready"}))
+	require.Equal(t, slog.LevelInfo, failureLogLevel(fmt.Errorf("start: %w", &pkga2a.AgentNotFoundError{Ref: "billing", Reason: "not found"})))
+	require.Equal(t, slog.LevelInfo, failureLogLevel(&pkga2a.OrganizationLookupError{Ref: "agents-acme/billing", Reason: "not one of yours"}))
+	require.Equal(t, slog.LevelError, failureLogLevel(&pkga2a.OrganizationLookupError{Ref: "agents-acme/billing", Reason: "could not be looked up", Cause: errors.New("connection refused")}))
+	require.Equal(t, slog.LevelError, failureLogLevel(errors.New("rpc error: code = Unavailable")))
+}
+
 // An agent the sender may not use is refused by name and tenant, wrapped or
 // not, and is logged as the person's state rather than a platform error.
 func TestFailureNote_AgentNotPermitted(t *testing.T) {
