@@ -109,11 +109,16 @@ func TestAgentInfoRef(t *testing.T) {
 }
 
 // The roster rows: a header and a summary naming the default, the default
-// first then A–Z, one sentence of each description, a Select button carrying
-// the ref, and past rosterRowsMax the rest named in the footer.
+// first then A–Z, each with its tenant (an organization's public agent marked
+// Public), one sentence of each description, a Select button carrying the
+// ref, and past rosterRowsMax the rest named in the footer.
 func TestRosterBlocks(t *testing.T) {
 	a := &Adapter{DefaultAgent: "zeta"}
-	agents := []pkga2a.AgentInfo{{Name: "beta", Description: "Checks things. Also other things."}, {Name: "zeta", DisplayName: "Zeta"}, {Name: "alpha"}}
+	agents := []pkga2a.AgentInfo{
+		{Name: "beta", Description: "Checks things. Also other things."},
+		{Name: "zeta", DisplayName: "Zeta"},
+		{Name: "alpha", Namespace: "public-agents-acme", Tenant: "acme", Public: true},
+	}
 	for i := range 8 {
 		agents = append(agents, pkga2a.AgentInfo{Name: fmt.Sprintf("x%d", i)})
 	}
@@ -136,7 +141,7 @@ func TestRosterBlocks(t *testing.T) {
 	}
 	require.Len(t, rows, rosterRowsMax)
 	require.Equal(t, "*Zeta* · platform · default", text(rows[0]))
-	require.Equal(t, "*alpha* · platform", text(rows[1]))
+	require.Equal(t, "*alpha* · acme · Public", text(rows[1]))
 	require.Equal(t, "*beta* · platform\nChecks things.", text(rows[2]), "one sentence of the description")
 	button := rows[0].(map[string]any)[bkAccessory].(map[string]any)
 	require.Equal(t, agentSelectAction, button[bkActionID])

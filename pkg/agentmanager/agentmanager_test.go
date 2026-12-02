@@ -26,8 +26,24 @@ const (
 )
 
 // options name kagent the installation's platform namespace, as the gateway
-// does with its own.
-var options = agentmanager.Options{PlatformNamespaces: []string{"kagent"}}
+// does with its own, and the gateway's directory of organization namespaces.
+var options = agentmanager.Options{PlatformNamespaces: []string{"kagent"}, Directory: directory{}}
+
+// directory is the gateway's directory of organization namespaces: acme's
+// own namespace agents-acme, and beta's public namespace public-agents-beta.
+type directory struct{}
+
+func (directory) Organization(namespace string) (string, string, bool) {
+	switch namespace {
+	case "agents-acme":
+		return "acme", "", true
+	case "public-agents-beta":
+		return "beta", "", true
+	}
+	return "", "", false
+}
+
+func (directory) Public(namespace string) bool { return namespace == "public-agents-beta" }
 
 func starterAnswering(t *testing.T, answer mustertest.Answer) (*agentmanager.Starter, *mustertest.Server) {
 	t.Helper()
@@ -55,8 +71,12 @@ func start(starter *agentmanager.Starter, namespace, name, sessionName string, g
 }
 
 // An organization's Agent starts by the organization's name, which the
-// person's list_organizations gives for the Agent's namespace; an Agent of the
-// installation's platform namespace starts by namespace and asks for none.
+// person's list_organizations gives for the Agent's namespace, even though the
+// directory knows the namespace too; an Agent of an organization's public
+// namespace starts by the organization the directory names and public, and
+// asks for none, so a person of none of its organizations starts it; an Agent
+// of the installation's platform namespace starts by namespace and asks for
+// none.
 func TestStartSession_NamesAnOrganizationsAgentByTheOrganization(t *testing.T) {
 	for name, tc := range map[string]struct {
 		namespace string
@@ -67,6 +87,11 @@ func TestStartSession_NamesAnOrganizationsAgentByTheOrganization(t *testing.T) {
 			namespace: "agents-acme",
 			want:      map[string]any{"organization": "acme", "name": "billing", "requestId": "req-1", "noWorkspace": true},
 			calls:     2,
+		},
+		"another organization's public agent": {
+			namespace: "public-agents-beta",
+			want:      map[string]any{"organization": "beta", "public": true, "name": "billing", "requestId": "req-1", "noWorkspace": true},
+			calls:     1,
 		},
 		"the installation's platform namespace": {
 			namespace: "kagent",
@@ -165,14 +190,41 @@ func (m *unreachableMuster) CallTool(_ context.Context, _, tool string, _ map[st
 }
 
 // startedAsAgentManagerAnswers is start_session's answer: a ready Session,
-// naming the organization it was started in when it was started by one.
+// naming the organization it was started in when it was started by one, and
+// public when in the organization's public namespace.
 func startedAsAgentManagerAnswers(args map[string]any) mustertest.Answer {
 	answer := map[string]any{"session": map[string]any{"id": sessionID, "state": "RUNTIME_STATE_READY"}}
 	if org, ok := args["organization"]; ok {
 		answer["organization"] = org
 	}
+	if public, ok := args["public"]; ok {
+		answer["public"] = public
+	}
 	text, _ := json.Marshal(answer)
 	return mustertest.Answer{Text: string(text)}
+}
+
+// An agent-manager older than v4.2.0-rc.2 does not take public: it drops the
+// argument and starts the Agent of that name in the organization's own
+// namespace, answering without public, or, checking its arguments, refuses
+// it. Either way the person is told which release a public agent needs, and
+// no Session is handed on for the turn.
+func TestStartSession_APublicAgentNeedsAnAgentManagerThatTakesPublic(t *testing.T) {
+	const reason = "starting a public agent needs agent-manager v4.2.0-rc.2 or later, and this installation runs an older one"
+	for name, answer := range map[string]mustertest.Answer{
+		"the argument dropped": {Text: `{"organization":"beta","session":{"id":"` + sessionID + `","state":"RUNTIME_STATE_READY"}}`},
+		"the argument refused": {IsError: true, Text: "invalid_request: start_session does not take public: argument names are exact and case-sensitive (describe the tool for its arguments)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			starter, srv := starterAnswering(t, answer)
+			_, err := start(starter, "public-agents-beta", "billing", "a name", workspaces.Grant{})
+			var unavailable *pkga2a.AgentUnavailableError
+			require.ErrorAs(t, err, &unavailable)
+			require.Equal(t, reason, unavailable.Reason)
+			require.NotErrorIs(t, err, pkga2a.ErrInvalidSessionName, "not a refused name: going again unnamed would not help")
+			require.Len(t, srv.Calls(), 1)
+		})
+	}
 }
 
 // A start by organization that an agent-manager without organization

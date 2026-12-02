@@ -156,15 +156,18 @@ func TestAskAgentModal_Preselect(t *testing.T) {
 }
 
 // An Agent Platform organization's agent shows its organization's name in
-// brackets, the same text in the picker and in the roster's text list.
+// brackets, the same text in the picker and in the roster's text list; an
+// agent of the organization's public namespace adds Public, so it never reads
+// like the organization's own agent of the same name.
 func TestAgentTenant_OrganizationsNameInBrackets(t *testing.T) {
 	agents := []pkga2a.AgentInfo{
 		{Name: "cluster-manager", Namespace: "agents-bumblebee-x7k2p", DisplayName: "Cluster Manager", Tenant: "bumblebee"},
 		{Name: "cluster-manager", Namespace: "agents-bumblebee-b3c4d", DisplayName: "Cluster Manager", Tenant: "bumblebee, giantswarm"},
+		{Name: "cluster-manager", Namespace: "public-agents-bumblebee", DisplayName: "Cluster Manager", Tenant: "bumblebee", Public: true},
 	}
 	view, err := pickerAdapter("").askAgentModal(agents, askAgentRequest{Channel: "C1", User: "U1"}, nil)
 	require.NoError(t, err)
 	labels, _, _ := modalOptions(t, view)
-	require.Equal(t, []string{"Cluster Manager (bumblebee)", "Cluster Manager (bumblebee, giantswarm)"}, labels)
-	require.Equal(t, "*Available agents*:\n• *Cluster Manager* (bumblebee)\n• *Cluster Manager* (bumblebee, giantswarm)", rosterText(agents))
+	require.Equal(t, []string{"Cluster Manager (bumblebee)", "Cluster Manager (bumblebee, giantswarm)", "Cluster Manager (bumblebee · Public)"}, labels)
+	require.Equal(t, "*Available agents*:\n• *Cluster Manager* (bumblebee)\n• *Cluster Manager* (bumblebee, giantswarm)\n• *Cluster Manager* (bumblebee · Public)", rosterText(agents))
 }

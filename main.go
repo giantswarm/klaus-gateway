@@ -296,14 +296,19 @@ func run(args []string) error {
 		// refused instead of running as the gateway's machine identity.
 		// A Session is started through agent-manager's start_session, as the
 		// person: the checks every surface shares run there. Without OBO there
-		// is no person to start it as, and no turn would run either.
+		// is no person to start it as, and no turn would run either. The
+		// directory that names the roster's organizations also names the
+		// organization of a public namespace for its start.
+		organizations := organizationNames(ctx, kube, logger)
 		var starter pkga2a.SessionStarter
 		if musterClient != nil {
-			starter = agentmanager.New(musterClient, cfg.A2A.AgentManagerToolsPrefix, agentmanager.Options{PlatformNamespaces: []string{cfg.A2A.Namespace}})
+			starter = agentmanager.New(musterClient, cfg.A2A.AgentManagerToolsPrefix, agentmanager.Options{
+				PlatformNamespaces: []string{cfg.A2A.Namespace},
+				Directory:          organizations,
+			})
 		} else {
 			logger.Warn("kagent client without obo: no Session can be started (agent-manager's start_session runs as the linked person)")
 		}
-		organizations := organizationNames(ctx, kube, logger)
 		kagentClient, err := pkga2a.Dial(pkga2a.Config{
 			Target:                  cfg.A2A.URL,
 			Starter:                 starter,
@@ -621,8 +626,10 @@ func refusalWatcher(cfg config.RefusalsConfig, kube *kubeClients, notifier chann
 }
 
 // organizationNames watches the organization namespaces, so the roster names
-// their Agents by the organization. Without a Kubernetes client it returns
-// nil, and those Agents keep their namespace's label.
+// their Agents by the organization and marks a public namespace's Agents, and
+// their start names the organization. Without a Kubernetes client it returns
+// nil: those Agents keep their namespace's label, and a public namespace's
+// Agent does not start.
 func organizationNames(ctx context.Context, kube *kubeClients, logger *slog.Logger) pkga2a.OrganizationNames {
 	kclient, err := kube.Clientset()
 	if err != nil {

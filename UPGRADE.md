@@ -9,6 +9,14 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next - public agents start with agent-manager v4.2.0-rc.2 or later
+
+The roster lists the agents of every organization's public namespace
+(`agent-platform.giantswarm.io/space: public`) for every person, and their start sends
+`organization` and `public: true` to agent-manager's `start_session`. Run agent-manager
+v4.2.0-rc.2 or later beside this release: an older one ignores `public`, and a public agent
+then does not start. Nothing else needs it.
+
 ## Next - drain Slack inboxes before downgrading
 
 Conversation messages waiting for a turn are stored in the routing row's `held.inbox`.

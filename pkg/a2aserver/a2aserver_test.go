@@ -79,6 +79,10 @@ func propagatedExtensions(ctx context.Context) []string {
 func (f *fakeAgents) ListAgents(ctx context.Context) ([]pkga2a.AgentInfo, error) {
 	f.record(ctx)
 	return []pkga2a.AgentInfo{
+		// acme's public agents are not offered; the one of the same name is
+		// listed first, and the address names the organization's own one.
+		{Namespace: "public-agents-acme", Name: "export-agent", Public: true},
+		{Namespace: "public-agents-acme", Name: "helper", Public: true},
 		{Namespace: "agents-acme-x7k2q", Name: "export-agent", DisplayName: "Export agent"},
 		{Namespace: "agents-acme-x7k2q", Name: "broken", Unavailable: "no model"},
 		{Namespace: "kagent", Name: "default-agent"},
@@ -188,19 +192,23 @@ func (f *fakeAgents) record(ctx context.Context) {
 	f.refs = append(f.refs, pkga2a.AgentRefFromContext(ctx))
 }
 
-// organizations knows the organization acme, and two organizations named
-// shared under different parents.
+// organizations knows the organization acme and its public namespace, and two
+// organizations named shared under different parents.
 type organizations struct{}
 
 func (organizations) Organization(namespace string) (string, string, bool) {
 	switch namespace {
 	case "agents-acme-x7k2q":
 		return "acme", "agentlab-organizations", true
+	case "public-agents-acme":
+		return "acme", "", true
 	case "agents-shared-a1b2c":
 		return "shared", "org-a", true
 	}
 	return "", "", false
 }
+
+func (organizations) Public(namespace string) bool { return namespace == "public-agents-acme" }
 
 func (organizations) Shared(name string) bool { return name == "shared" }
 
@@ -508,11 +516,14 @@ func TestTenantMustNameTheAgent(t *testing.T) {
 	require.ErrorIs(t, err, a2a.ErrInvalidParams)
 }
 
+// An organization's public agent is not offered (acme/helper), and the
+// address of the organization's own agent never names the public agent of
+// its name.
 func TestOnlyOrganizationAgentsAreAddressable(t *testing.T) {
 	agents := &fakeAgents{}
 	_, card := serve(t, agents)
 	c := client(t, card, clientToken)
-	for _, refused := range []string{"kagent/default-agent", "shared/twin", "acme/broken", "acme/unknown", "agents-acme-x7k2q/export-agent"} {
+	for _, refused := range []string{"kagent/default-agent", "shared/twin", "acme/broken", "acme/unknown", "agents-acme-x7k2q/export-agent", "acme/helper", "public-agents-acme/helper"} {
 		_, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: refused, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
 		require.ErrorIs(t, err, a2a.ErrUnauthorized, refused)
 	}

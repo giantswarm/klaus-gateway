@@ -38,8 +38,8 @@ type Handler struct {
 	Card *a2a.AgentCard
 	// Organizations names the organization of an agent's namespace. An
 	// A2A client addresses an agent as <organization>/<agent>; agents
-	// outside an organization, or of an organization whose name is not
-	// unique, are not offered.
+	// outside an organization, of an organization whose name is not
+	// unique, or of an organization's public namespace are not offered.
 	Organizations pkga2a.OrganizationNames
 	Logger        *slog.Logger
 
@@ -53,9 +53,10 @@ var errAgentNotOffered = fmt.Errorf("%w: the agent is not available to this call
 
 // tenant is the tenant an A2A client addresses agent by,
 // <organization>/<agent>; ok is false for an agent not offered to
-// A2A clients.
+// A2A clients. An agent of an organization's public namespace is not offered:
+// it would have the address of the organization's own agent of its name.
 func (h *Handler) tenant(agent pkga2a.AgentInfo) (string, bool) {
-	if h.Organizations == nil || agent.Unavailable != "" {
+	if h.Organizations == nil || agent.Unavailable != "" || agent.Public {
 		return "", false
 	}
 	org, _, ok := h.Organizations.Organization(agent.Namespace)
