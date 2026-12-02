@@ -55,14 +55,15 @@ var errAgentNotOffered = fmt.Errorf("%w: the agent is not available to this call
 // <organization>/<agent>; ok is false for an agent not offered to
 // A2A clients. An agent of an organization's public namespace is not offered:
 // it would have the address of the organization's own agent of its name. The
-// directory is asked here too, in the same reading as the organization: a
-// roster listed before its first list completed carries no Public mark.
+// directory is asked here too, after it named the organization: a roster
+// listed before its first list completed carries no Public mark, and a
+// directory that has named an organization has completed its first list.
 func (h *Handler) tenant(agent pkga2a.AgentInfo) (string, bool) {
-	if h.Organizations == nil || agent.Unavailable != "" || agent.Public || h.Organizations.Public(agent.Namespace) {
+	if h.Organizations == nil || agent.Unavailable != "" || agent.Public {
 		return "", false
 	}
 	org, _, ok := h.Organizations.Organization(agent.Namespace)
-	if !ok || h.Organizations.Shared(org) {
+	if !ok || h.Organizations.Public(agent.Namespace) || h.Organizations.Shared(org) {
 		return "", false
 	}
 	return org + "/" + agent.Name, true
