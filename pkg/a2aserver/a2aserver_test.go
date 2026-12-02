@@ -83,6 +83,8 @@ func (f *fakeAgents) ListAgents(ctx context.Context) ([]pkga2a.AgentInfo, error)
 		// listed first, and the address names the organization's own one.
 		{Namespace: "public-agents-acme", Name: "export-agent", Public: true},
 		{Namespace: "public-agents-acme", Name: "helper", Public: true},
+		// listed before the directory's first list completed: no Public mark.
+		{Namespace: "public-agents-acme", Name: "unmarked"},
 		{Namespace: "agents-acme-x7k2q", Name: "export-agent", DisplayName: "Export agent"},
 		{Namespace: "agents-acme-x7k2q", Name: "broken", Unavailable: "no model"},
 		{Namespace: "kagent", Name: "default-agent"},
@@ -516,14 +518,14 @@ func TestTenantMustNameTheAgent(t *testing.T) {
 	require.ErrorIs(t, err, a2a.ErrInvalidParams)
 }
 
-// An organization's public agent is not offered (acme/helper), and the
-// address of the organization's own agent never names the public agent of
-// its name.
+// An organization's public agent is not offered (acme/helper), also when the
+// roster carries no Public mark for it (acme/unmarked), and the address of the
+// organization's own agent never names the public agent of its name.
 func TestOnlyOrganizationAgentsAreAddressable(t *testing.T) {
 	agents := &fakeAgents{}
 	_, card := serve(t, agents)
 	c := client(t, card, clientToken)
-	for _, refused := range []string{"kagent/default-agent", "shared/twin", "acme/broken", "acme/unknown", "agents-acme-x7k2q/export-agent", "acme/helper", "public-agents-acme/helper"} {
+	for _, refused := range []string{"kagent/default-agent", "shared/twin", "acme/broken", "acme/unknown", "agents-acme-x7k2q/export-agent", "acme/helper", "public-agents-acme/helper", "acme/unmarked"} {
 		_, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: refused, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
 		require.ErrorIs(t, err, a2a.ErrUnauthorized, refused)
 	}

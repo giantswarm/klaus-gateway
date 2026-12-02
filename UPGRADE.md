@@ -15,7 +15,10 @@ The roster lists the agents of every organization's public namespace
 (`agent-platform.giantswarm.io/space: public`) for every person, and their start sends
 `organization` and `public: true` to agent-manager's `start_session`. Run agent-manager
 v4.2.0-rc.2 or later beside this release: an older one ignores `public`, and a public agent
-then does not start. Nothing else needs it.
+then does not start. When the organization also has its own agent of that name, an older
+agent-manager starts a Session of that agent for a member who tries; the gateway sends nothing
+to it, and the Session stays until the controller ends it. That Slack thread keeps the request
+id of the start, so after the upgrade the person starts the public agent in a new thread.
 
 ## Next - drain Slack inboxes before downgrading
 

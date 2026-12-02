@@ -196,10 +196,13 @@ thread to exactly one session:
    than v4.2.0-rc.2 does not take `public`: it drops it and starts the Agent of that name in the
    organization's own namespace, answering without `public: true`, or it refuses the person
    who is no member as not found. An answer without `public: true`, or a refusal of the
-   argument itself (`invalid_request` naming `public`), fails the start with "The conversation
-   did not start: starting a public agent needs agent-manager v4.2.0-rc.2 or later, and this
-   installation runs an older one. Nothing was sent to the agent.", and nothing is sent to a
-   Session it started. Its not-found refusal is shown in agent-manager's own words, as above.
+   argument itself (`invalid_request: start_session does not take public…`), fails the start
+   with "The conversation did not start: starting a public agent needs agent-manager
+   v4.2.0-rc.2 or later, and this installation runs an older one. Nothing was sent to the
+   agent.", and nothing is sent to a Session it started. Such a Session stays until the
+   controller ends it, and it holds the thread's request id: after the upgrade, the same thread
+   cannot start the public agent, and the person starts it in a new thread. Its not-found
+   refusal is shown in agent-manager's own words, as above.
 
    The start also carries `sessionName`, the conversation's display name: the message that opened the
    thread, rendered on one line and cut at the controller's 200-character limit on a word

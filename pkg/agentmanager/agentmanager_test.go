@@ -225,6 +225,14 @@ func TestStartSession_APublicAgentNeedsAnAgentManagerThatTakesPublic(t *testing.
 			require.Len(t, srv.Calls(), 1)
 		})
 	}
+
+	// v4.2.0-rc.2's own refusal of a public Agent names its namespace,
+	// public-agents-beta: it is the controller's reason, not an older
+	// agent-manager, and keeps the start's unnamed retry.
+	starter, _ := starterAnswering(t, mustertest.Answer{IsError: true, Text: "invalid_request: kagent: a session of agent public-agents-beta/billing: tool image egress destinations conflict with the Agent's"})
+	_, err := start(starter, "public-agents-beta", "billing", "a name", workspaces.Grant{})
+	require.ErrorIs(t, err, pkga2a.ErrInvalidSessionName)
+	require.NotErrorIs(t, err, pkga2a.ErrAgentUnavailable)
 }
 
 // A start by organization that an agent-manager without organization

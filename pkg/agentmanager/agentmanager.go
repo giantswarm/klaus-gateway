@@ -259,10 +259,20 @@ func publicUnsupported(ref string) error {
 
 // refusesPublic reports whether start_session's error answer refuses the
 // public argument itself: an agent-manager that checks its arguments and does
-// not declare public.
+// not declare public answers "invalid_request: start_session does not take
+// <arguments>: ...". Any other refusal, the controller's of a public Agent
+// whose namespace names "public" included, is not one.
 func refusesPublic(text string) bool {
 	code, reason, _ := strings.Cut(text, ": ")
-	return code == "invalid_request" && strings.Contains(reason, "public")
+	if code != "invalid_request" {
+		return false
+	}
+	_, refused, ok := strings.Cut(reason, " does not take ")
+	if !ok {
+		return false
+	}
+	refused, _, _ = strings.Cut(refused, ":")
+	return slices.Contains(strings.Split(refused, ", "), "public")
 }
 
 // organizationOf is the name of the organization whose Agent Platform
