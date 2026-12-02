@@ -11,6 +11,13 @@
 // agent-manager 4.0.0 and later take: the Starter's Target learns the
 // organization from agent-manager's list_organizations, as the person, once
 // for each start.
+//
+// An agent of an organization's public namespace is started by the
+// organization's name and public: true, which agent-manager v4.2.0-rc.2 and
+// later take. list_organizations names no public namespace, and the person
+// need not be a member: the Target takes the organization from the gateway's
+// directory of organization namespaces (Directory) and asks agent-manager
+// nothing.
 package agentmanager
 
 import (
@@ -33,6 +40,19 @@ const (
 	toolListOrganizations = "list_organizations"
 )
 
+// publicRelease is the first agent-manager release whose start_session takes
+// public. An older one drops the argument and starts the agent of that name
+// in the organization's own namespace.
+const publicRelease = "v4.2.0-rc.2"
+
+// Directory names an organization's namespaces from their labels: the
+// organization a namespace is of, and whether it is the organization's
+// public namespace. *orgnamespaces.Directory satisfies it.
+type Directory interface {
+	Organization(namespace string) (name, parent string, ok bool)
+	Public(namespace string) bool
+}
+
 // ToolCaller calls a muster tool as the person whose bearer token it is
 // given. *muster.Client satisfies it.
 type ToolCaller interface {
@@ -52,6 +72,7 @@ type Starter struct {
 	tool              string
 	listOrganizations string
 	platform          []string
+	directory         Directory
 }
 
 var _ pkga2a.SessionStarter = (*Starter)(nil)
@@ -62,6 +83,10 @@ type Options struct {
 	// Agent there is no organization's, so its Session starts by namespace
 	// without asking agent-manager for the person's organizations.
 	PlatformNamespaces []string
+	// Directory names the organization of a public namespace. Nil, or a
+	// namespace it does not know as public, starts the Agent as an
+	// organization's own (list_organizations).
+	Directory Directory
 }
 
 // New returns a Starter that calls prefix + start_session through tools.
@@ -71,14 +96,19 @@ func New(tools ToolCaller, prefix string, opts Options) *Starter {
 		tool:              prefix + toolStartSession,
 		listOrganizations: prefix + toolListOrganizations,
 		platform:          slices.Clone(opts.PlatformNamespaces),
+		directory:         opts.Directory,
 	}
 }
 
 // Target is how a start names the Agent namespace/name, asked as the person
-// bearer belongs to: the Agent of a platform namespace by its namespace, any
-// other Agent by the name of its organization (organizationOf). Its refusals
-// are those of organizationOf.
+// bearer belongs to: the Agent of a platform namespace by its namespace, the
+// Agent of an organization's public namespace by the organization the
+// Directory names and public, any other Agent by the name of its organization
+// (organizationOf). Its refusals are those of organizationOf.
 func (s *Starter) Target(ctx context.Context, bearer, namespace, name string) (pkga2a.SessionTarget, error) {
+	if organization, ok := s.publicOrganization(namespace); ok {
+		return pkga2a.SessionTarget{Namespace: namespace, Name: name, Organization: organization, Public: true}, nil
+	}
 	organization, err := s.organizationOf(ctx, bearer, namespace, name)
 	if err != nil {
 		return pkga2a.SessionTarget{}, err
@@ -100,14 +130,20 @@ func (s *Starter) Target(ctx context.Context, bearer, namespace, name string) (p
 // pkga2a.ConnectRequiredError.
 //
 // A target with an organization names the Agent by the organization's name
-// and its own (start_session's organization and name); any other by namespace
-// and name.
+// and its own (start_session's organization and name), and adds public: true
+// for the organization's public namespace; any other by namespace and name.
+// An agent-manager older than publicRelease, which refuses public or answers
+// a public start without public: true, is a pkga2a.AgentUnavailableError
+// that names the release, and nothing is sent to a Session it started.
 func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a.SessionTarget, requestID, sessionName string, grant workspaces.Grant) (pkga2a.Session, error) {
 	ref := target.Namespace + "/" + target.Name
 	organization := target.Organization
 	args := map[string]any{"name": target.Name, "requestId": requestID}
 	if organization != "" {
 		args["organization"] = organization
+		if target.Public {
+			args["public"] = true
+		}
 	} else {
 		args["namespace"] = target.Namespace
 	}
@@ -146,13 +182,19 @@ func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a
 		return pkga2a.Session{}, fmt.Errorf("agentmanager: start a Session of %s: muster did not run %s: %s", ref, s.tool, res.Text)
 	}
 	if res.IsError {
+		if target.Public && refusesPublic(res.Text) {
+			return pkga2a.Session{}, publicUnsupported(ref)
+		}
 		return pkga2a.Session{}, refusal(ref, res.Text)
 	}
 	var out struct {
 		// Organization is the organization agent-manager started the
 		// Session in, when it started it by one.
 		Organization string `json:"organization"`
-		Session      *struct {
+		// Public is true when agent-manager started the Session in the
+		// organization's public namespace.
+		Public  bool `json:"public"`
+		Session *struct {
 			ID        string `json:"id"`
 			State     string `json:"state"`
 			ContextID string `json:"contextId"`
@@ -167,6 +209,13 @@ func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a
 	}
 	if out.Session == nil || out.Session.ID == "" {
 		return pkga2a.Session{}, fmt.Errorf("agentmanager: start a Session of %s: %s answered no session id", ref, s.tool)
+	}
+	// An agent-manager older than publicRelease drops public and starts the
+	// Agent of that name in the organization's own namespace: an answer
+	// without public is not the public Agent's Session, and the turn must not
+	// go to it.
+	if target.Public && !out.Public {
+		return pkga2a.Session{}, publicUnsupported(ref)
 	}
 	// An agent-manager that does not take organization (another replica
 	// mid-rollout, a rollback since the lookup) drops it and starts the Agent
@@ -188,6 +237,42 @@ func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a
 		}
 	}
 	return session, nil
+}
+
+// publicOrganization is the organization whose public namespace namespace
+// is, as the Directory names it from the namespace's labels; ok is false for
+// any other namespace, a platform namespace included, and without a
+// Directory.
+func (s *Starter) publicOrganization(namespace string) (string, bool) {
+	if s.directory == nil || slices.Contains(s.platform, namespace) || !s.directory.Public(namespace) {
+		return "", false
+	}
+	organization, _, ok := s.directory.Organization(namespace)
+	return organization, ok
+}
+
+// publicUnsupported refuses the start of the public Agent ref names on an
+// agent-manager older than publicRelease, naming the release.
+func publicUnsupported(ref string) error {
+	return &pkga2a.AgentUnavailableError{Ref: ref, Reason: "starting a public agent needs agent-manager " + publicRelease + " or later, and this installation runs an older one"}
+}
+
+// refusesPublic reports whether start_session's error answer refuses the
+// public argument itself: an agent-manager that checks its arguments and does
+// not declare public answers "invalid_request: start_session does not take
+// <arguments>: ...". Any other refusal, the controller's of a public Agent
+// whose namespace names "public" included, is not one.
+func refusesPublic(text string) bool {
+	code, reason, _ := strings.Cut(text, ": ")
+	if code != "invalid_request" {
+		return false
+	}
+	_, refused, ok := strings.Cut(reason, " does not take ")
+	if !ok {
+		return false
+	}
+	refused, _, _ = strings.Cut(refused, ":")
+	return slices.Contains(strings.Split(refused, ", "), "public")
 }
 
 // organizationOf is the name of the organization whose Agent Platform

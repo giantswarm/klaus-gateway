@@ -146,13 +146,15 @@ const PlatformTenant = "platform"
 const organizationPrefix = "org-"
 
 // AgentUnavailableError says why an Agent that exists cannot start a
-// conversation: its Ready condition is not True. It matches
+// conversation: its Ready condition is not True, or the platform cannot start
+// it (an agent-manager too old for a public Agent). It matches
 // ErrAgentUnavailable in errors.Is, so a channel can render the reason instead
 // of parsing the message.
 type AgentUnavailableError struct {
 	// Ref is the agent ref as selected.
 	Ref string
-	// Reason is the sentence the roster readiness check or the controller gave.
+	// Reason is the sentence the roster readiness check, the controller or
+	// the SessionStarter gave.
 	Reason string
 }
 
@@ -253,13 +255,19 @@ type Config struct {
 	Logger        *slog.Logger
 }
 
-// OrganizationNames names an organization namespace (agents-<name>-<random>)
-// by its AgentPlatformOrganization. *orgnamespaces.Directory satisfies it.
+// OrganizationNames names an organization namespace, and an organization's
+// public namespace, by its organization. *orgnamespaces.Directory satisfies
+// it.
 type OrganizationNames interface {
 	// Organization is the name of the organization whose namespace namespace
-	// is, and the parent namespace the organization lives in (empty when not
-	// known); ok is false when it is not one, or is not known yet.
+	// is, its public namespace included, and the parent namespace the
+	// organization lives in (empty when not known); ok is false when it is not
+	// one, or is not known yet.
 	Organization(namespace string) (name, parent string, ok bool)
+	// Public is true when namespace is the public namespace of the
+	// organization Organization names, where the organization shares agents
+	// with every person on the installation.
+	Public(namespace string) bool
 	// Shared is true when more than one organization the source knows is
 	// named name.
 	Shared(name string) bool
@@ -287,11 +295,13 @@ type SessionStarter interface {
 // namespace Namespace is, when that is set, else by Namespace (a platform
 // namespace of the installation). It is not
 // Config.Target, the controller's address, and Organization is the Agent
-// Platform organization the Agent's namespace is of.
+// Platform organization the Agent's namespace is of. Public is true when
+// Namespace is that organization's public namespace.
 type SessionTarget struct {
 	Namespace    string
 	Name         string
 	Organization string
+	Public       bool
 }
 
 // Client speaks to one kagent controller. It is safe for concurrent use.
@@ -417,7 +427,8 @@ func (c *Client) Namespace() string { return c.namespace }
 // Tenant is the tenant an Agent of namespace belongs to: PlatformTenant for
 // the served namespace, "organization <name>" for a Giant Swarm
 // Organization's org-<name> namespace, the organization's name alone for an
-// Agent Platform organization namespace Organizations knows, and "namespace
+// Agent Platform organization namespace Organizations knows (its public
+// namespace too: AgentInfo.Public tells the two apart), and "namespace
 // <namespace>" otherwise. An Agent Platform organization's name is unique
 // only in its parent namespace: when two organizations Organizations knows
 // share the name, the parent follows it without its org- prefix

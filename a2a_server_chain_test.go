@@ -26,6 +26,7 @@ func (b unreadBody) Read([]byte) (int, error) {
 type noOrganizations struct{}
 
 func (noOrganizations) Organization(string) (string, string, bool) { return "", "", false }
+func (noOrganizations) Public(string) bool                         { return false }
 func (noOrganizations) Shared(string) bool                         { return false }
 
 // noAgents is never called: every request in these tests is refused first.

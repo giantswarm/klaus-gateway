@@ -635,18 +635,21 @@ func TestClient_StartSession_MapsTheControllersRefusal(t *testing.T) {
 }
 
 // organizationNames is a fixed OrganizationNames: organization namespace to
-// the organization's name and its parent namespace.
-type organizationNames map[string][2]string
+// the organization's name, its parent namespace and, for the organization's
+// public namespace, "public".
+type organizationNames map[string][3]string
 
 func (o organizationNames) Organization(namespace string) (string, string, bool) {
 	org, ok := o[namespace]
 	return org[0], org[1], ok
 }
 
+func (o organizationNames) Public(namespace string) bool { return o[namespace][2] == "public" }
+
 func (o organizationNames) Shared(name string) bool {
 	parents := map[string]bool{}
 	for _, org := range o {
-		if org[0] == name {
+		if org[0] == name && org[2] != "public" {
 			parents[org[1]] = true
 		}
 	}
@@ -742,6 +745,36 @@ func TestClient_ListAgents_NamesAnOrganizationNamespaceByItsOrganization(t *test
 			require.Equal(t, tc.want, refsOf(agents))
 		})
 	}
+}
+
+// An Agent of an organization's public namespace is named by its
+// organization, as the organization's own Agent is, and is marked Public; the
+// organization's own Agent of the same name is not.
+func TestClient_ListAgents_MarksAPublicNamespacesAgentPublic(t *testing.T) {
+	f := organizationsFake(t)
+	f.agents = append(f.agents, inNamespace(agent(t, "billing", nil, "acme-template", "kagent", readyCondition(true, "Ready", "")), "public-agents-acme"))
+	f.permitted["Bearer alice"] = append(f.permitted["Bearer alice"], "public-agents-acme")
+	organizations := maps.Clone(knownOrganizations)
+	organizations["public-agents-acme"] = [3]string{"acme", "", "public"}
+	client := f.serve(t, pkga2a.Config{Organizations: organizations})
+
+	agents, err := client.ListAgents(asUser(t.Context(), "alice"))
+	require.NoError(t, err)
+	type row struct {
+		ref, tenant string
+		public      bool
+	}
+	var billing []row
+	for _, a := range agents {
+		if a.Name == "billing" {
+			billing = append(billing, row{a.Ref(), a.Tenant, a.Public})
+		}
+	}
+	require.Equal(t, []row{
+		{"org-acme/billing", "organization acme", false},
+		{"agents-acme-q9w8e/billing", "acme", false},
+		{"public-agents-acme/billing", "acme", true},
+	}, billing)
 }
 
 // The refusal of an organization's Agent names it as the roster does, and

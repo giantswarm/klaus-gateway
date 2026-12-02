@@ -1,8 +1,8 @@
 // Package orgnamespaces names Agent Platform organization namespaces by their
-// organization. agent-platform-operator creates each AgentPlatformOrganization's
-// namespace (agents-<name>-<random>) and labels it with the organization's
-// name and its parent namespace; the directory reads those labels, never the
-// namespace's name.
+// organization. agent-platform-operator creates each organization's
+// namespace and its public namespace, and labels both with the organization's
+// name; the public one also carries SpaceLabel. The directory reads those
+// labels, never the namespace's name.
 package orgnamespaces
 
 import (
@@ -17,12 +17,18 @@ import (
 )
 
 const (
-	// OrganizationLabel is on an organization namespace: the name of its
-	// AgentPlatformOrganization.
+	// OrganizationLabel is on an organization namespace and on its public
+	// namespace: the name of the organization.
 	OrganizationLabel = "agent-platform.giantswarm.io/organization"
 	// ParentLabel is on an organization namespace: the parent namespace its
 	// AgentPlatformOrganization lives in.
 	ParentLabel = "agent-platform.giantswarm.io/parent"
+	// SpaceLabel, set to SpacePublic, is on an organization's public
+	// namespace, where the organization shares agents with every person on
+	// the installation. Only agent-platform-operator sets it.
+	SpaceLabel = "agent-platform.giantswarm.io/space"
+	// SpacePublic is the value of SpaceLabel on a public namespace.
+	SpacePublic = "public"
 )
 
 // Directory watches the namespaces labelled OrganizationLabel with the
@@ -55,9 +61,10 @@ func (d *Directory) WaitForSync(ctx context.Context) bool {
 }
 
 // Organization is the name of the organization whose namespace namespace is,
-// and its parent namespace (ParentLabel; empty when the label is missing).
-// ok is false for a namespace without a non-empty OrganizationLabel, and for
-// every namespace until the first list has completed.
+// its public namespace included, and its parent namespace (ParentLabel; empty
+// when the label is missing). ok is false for a namespace without a non-empty
+// OrganizationLabel, and for every namespace until the first list has
+// completed.
 func (d *Directory) Organization(namespace string) (name, parent string, ok bool) {
 	if !d.synced() {
 		return "", "", false
@@ -73,9 +80,26 @@ func (d *Directory) Organization(namespace string) (name, parent string, ok bool
 	return name, ns.Labels[ParentLabel], true
 }
 
+// Public is true when namespace is the public namespace of the organization
+// Organization names: it carries SpaceLabel set to SpacePublic. It is false
+// for every other namespace, and for every namespace until the first list has
+// completed.
+func (d *Directory) Public(namespace string) bool {
+	if !d.synced() {
+		return false
+	}
+	ns, err := d.lister.Get(namespace)
+	if err != nil {
+		return false
+	}
+	return ns.Labels[OrganizationLabel] != "" && ns.Labels[SpaceLabel] == SpacePublic
+}
+
 // Shared is true when more than one organization the directory knows is
 // named name: organization namespaces labelled name with more than one parent.
-// It is false for every name until the first list has completed.
+// A public namespace is its organization's second namespace, not a second
+// organization, so it is not counted. It is false for every name until the
+// first list has completed.
 func (d *Directory) Shared(name string) bool {
 	if name == "" || !d.synced() {
 		return false
@@ -86,6 +110,9 @@ func (d *Directory) Shared(name string) bool {
 	}
 	parents := map[string]bool{}
 	for _, ns := range namespaces {
+		if ns.Labels[SpaceLabel] == SpacePublic {
+			continue
+		}
 		parents[ns.Labels[ParentLabel]] = true
 	}
 	return len(parents) > 1

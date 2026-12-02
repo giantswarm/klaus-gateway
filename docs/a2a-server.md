@@ -37,7 +37,9 @@ section 3.6.2) and is refused with `-32009` (version not supported).
 
 An agent is addressed as `<organization>/<agent>`, by its endpoint's path or by the A2A
 `tenant`. Only agents of an organization are offered; an unknown or unoffered agent is
-refused with the same error.
+refused with the same error. An agent of an organization's public namespace
+([kagent-a2a.md](kagent-a2a.md), "An organization's public Agent") is not offered: it would
+have the address of the organization's own agent of its name.
 A message without a context id starts a platform Session, and the Session id is the
 context id of every later message. A message with a task id continues that task's
 Session: the gateway reads the task as the caller and uses its context id. A context

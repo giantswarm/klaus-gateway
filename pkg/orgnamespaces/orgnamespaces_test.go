@@ -55,13 +55,40 @@ func TestDirectory_OrganizationBeforeStart(t *testing.T) {
 	require.False(t, ok)
 }
 
+// A public namespace is an organization namespace labelled space: public; it
+// is named by its organization like the organization's own namespace.
+func TestDirectory_Public(t *testing.T) {
+	client := fake.NewClientset(
+		namespace("public-agents-payments", map[string]string{orgnamespaces.OrganizationLabel: "payments", orgnamespaces.SpaceLabel: orgnamespaces.SpacePublic}),
+		namespace("agents-payments", map[string]string{orgnamespaces.OrganizationLabel: "payments"}),
+		namespace("agents-other-space", map[string]string{orgnamespaces.OrganizationLabel: "payments", orgnamespaces.SpaceLabel: "private"}),
+		namespace("public-agents-orphan", map[string]string{orgnamespaces.SpaceLabel: orgnamespaces.SpacePublic}),
+	)
+	dir := orgnamespaces.New(client)
+	require.False(t, dir.Public("public-agents-payments"), "nothing is known before the first list")
+
+	dir.Start(t.Context())
+	require.True(t, dir.WaitForSync(t.Context()))
+	require.True(t, dir.Public("public-agents-payments"))
+	name, _, ok := dir.Organization("public-agents-payments")
+	require.True(t, ok)
+	require.Equal(t, "payments", name)
+
+	for _, ns := range []string{"agents-payments", "agents-other-space", "public-agents-orphan", "missing"} {
+		require.False(t, dir.Public(ns), ns)
+	}
+}
+
 // Two organizations share a name when organization namespaces of that name
 // have different parents; one organization, or a name not known, does not.
+// An organization's public namespace, which carries no parent, is not a
+// second organization.
 func TestDirectory_Shared(t *testing.T) {
 	client := fake.NewClientset(
 		namespace("agents-payments-x7k2p", map[string]string{orgnamespaces.OrganizationLabel: "payments", orgnamespaces.ParentLabel: "org-acme"}),
 		namespace("agents-payments-b3c4d", map[string]string{orgnamespaces.OrganizationLabel: "payments", orgnamespaces.ParentLabel: "org-beta"}),
 		namespace("agents-billing-d4e5f", map[string]string{orgnamespaces.OrganizationLabel: "billing", orgnamespaces.ParentLabel: "org-acme"}),
+		namespace("public-agents-billing", map[string]string{orgnamespaces.OrganizationLabel: "billing", orgnamespaces.SpaceLabel: orgnamespaces.SpacePublic}),
 	)
 	dir := orgnamespaces.New(client)
 	require.False(t, dir.Shared("payments"), "nothing is known before the first list")

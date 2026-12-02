@@ -534,7 +534,11 @@ the default agent (`a2a.defaultAgent`); the picker is reached through one of the
   there are and which one the picker preselects, then one row per agent, the default first
   and the rest A–Z: the display name, its tenant, the first sentence of its description, and a
   **Select** button. The roster is the person's own: it is listed as them, across the platform
-  tenant and their organizations, each time. At most 8 rows; the rest are named in the footer. Select opens the same picker as the
+  tenant, their organizations and every organization's public agents, each time, with no
+  agent-manager call. A public agent's tenant is its organization followed by `· Public`
+  (`acme · Public`), in the rows, the text list and the picker alike; any person may start it,
+  member of that organization or not ([kagent-a2a.md](kagent-a2a.md), "An organization's public
+  Agent"). At most 8 rows; the rest are named in the footer. Select opens the same picker as the
   shortcut below, for the thread the
   roster was posted in, with that agent preselected (the default, when that agent has left the
   roster since); a thread that belongs to someone else is refused privately. In a thread that

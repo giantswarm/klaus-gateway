@@ -51,7 +51,9 @@ and it decides nothing about which Agents anyone sees or may use.
 An agent is an `Agent` (`api.kagent.dev/v1alpha3`) in any namespace the caller may list:
 `a2a.namespace` (default `kagent`) is the platform tenant, an Organization's `org-<name>`
 parent namespace is that organization's tenant, and an Agent Platform organization's
-organization namespace (`agents-<name>-<random>`) is that organization's tenant. It is the runnable pairing of an AgentTemplate (referenced by `templateRef`, or embedded as `template`)
+organization namespace (`agents-<name>-<random>`) is that organization's tenant, and so is its
+public namespace (`public-agents-<name>`), where the organization shares agents with every
+person on the installation. It is the runnable pairing of an AgentTemplate (referenced by `templateRef`, or embedded as `template`)
 and a Harness (`harnessRef`, or embedded). The roster a channel offers is derived from
 `ListAgents`, with `ListAgentTemplates` for what an Agent takes from the template it
 references:
@@ -60,7 +62,10 @@ references:
   which the roster, the picker and the refusal of an agent show beside each agent: `platform`
   for `a2a.namespace`, `organization <name>` for `org-<name>`, the organization's name alone
   for an organization namespace (`Cluster Manager (bumblebee)`), and `namespace <namespace>`
-  for any other. The refusal sends the person to an admin of `the organization <name>` for an
+  for any other. An agent of an organization's public namespace shows the organization's name
+  followed by `· Public` in the roster and the picker (`Cluster Manager (bumblebee · Public)`),
+  so it never reads like the organization's own agent of the same name; the roster lists it
+  for every person the controller lists it to, with no agent-manager call. The refusal sends the person to an admin of `the organization <name>` for an
   organization namespace, with `(<parent>)` after it when the text shows the parent.
   `a2a.defaultAgent` is a bare name in the platform
   tenant's namespace (or `namespace/name`). An Agent of the platform tenant is referred to in
@@ -68,7 +73,9 @@ references:
   any other namespace is always `namespace/name`;
 - the organization of an organization namespace from its labels, which agent-platform-operator
   writes: `<name>` is `agent-platform.giantswarm.io/organization`, `<parent>` is
-  `agent-platform.giantswarm.io/parent`. An organization's name is unique only in its parent
+  `agent-platform.giantswarm.io/parent`, and a public namespace also carries
+  `agent-platform.giantswarm.io/space: public`. A public namespace is its organization's
+  second namespace, not a second organization of the same name. An organization's name is unique only in its parent
   namespace: when two organizations the gateway knows have the same name, the parent follows
   the name without its `org-` prefix (`Cluster Manager (bumblebee, giantswarm)`), and so it
   does for an organization named `platform`, which would otherwise read like the platform
@@ -155,7 +162,7 @@ thread to exactly one session:
    **An organization's Agent.** agent-manager's `start_session` (4.0.0 and later) takes an
    organization's Agent by the organization's name (`organization`) and refuses its namespace
    given as `namespace`; `namespace` is for the installation's platform namespaces only. For an
-   Agent outside `a2a.namespace` the gateway asks agent-manager's `list_organizations`, as the
+   Agent outside `a2a.namespace`, except one of a public namespace (below), the gateway asks agent-manager's `list_organizations`, as the
    person, which organization's namespace the Agent is in, and the entry whose `namespace` is
    the Agent's names the organization. A lookup that does not answer (no organizations on the
    installation, the tool not behind muster, an answer that is no listing), or whose answer
@@ -174,6 +181,28 @@ thread to exactly one session:
    sent to that Session. agent-manager's refusal of the organization (not found, its Agent
    Platform not enabled, or not ready yet) and of an Agent it cannot run is shown to the person
    in agent-manager's own words.
+
+   **An organization's public Agent.** An Agent of an organization's public namespace
+   (`agent-platform.giantswarm.io/space: public`; Slack offers it, the A2A server does not) is
+   started by the organization's name and
+   `public: true` (`organization`, `public`, `name`), which agent-manager v4.2.0-rc.2 and later
+   take. `list_organizations` names no public namespace and lists only the person's own
+   organizations, so the gateway does not ask it: the organization is the one the gateway's
+   directory of organization namespaces reads from the namespace's labels (the same directory
+   that names the roster's tenants), and a person who is no member of the organization starts
+   the Agent as every other person does. A first turn costs no muster call besides the start.
+   Without the directory (no Kubernetes client, or before its first list) the public namespace
+   is not known as one, and the start fails as the lookup above does. An agent-manager older
+   than v4.2.0-rc.2 does not take `public`: it drops it and starts the Agent of that name in the
+   organization's own namespace, answering without `public: true`, or it refuses the person
+   who is no member as not found. An answer without `public: true`, or a refusal of the
+   argument itself (`invalid_request: start_session does not take public…`), fails the start
+   with "The conversation did not start: starting a public agent needs agent-manager
+   v4.2.0-rc.2 or later, and this installation runs an older one. Nothing was sent to the
+   agent.", and nothing is sent to a Session it started. Such a Session stays until the
+   controller ends it, and it holds the thread's request id: after the upgrade, the same thread
+   cannot start the public agent, and the person starts it in a new thread. Its not-found
+   refusal is shown in agent-manager's own words, as above.
 
    The start also carries `sessionName`, the conversation's display name: the message that opened the
    thread, rendered on one line and cut at the controller's 200-character limit on a word

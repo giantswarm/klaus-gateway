@@ -228,12 +228,23 @@ func agentDisplayName(ag pkga2a.AgentInfo) string {
 	return ag.Name
 }
 
-// agentTenant is the label of ag's tenant: the platform, or its organization.
+// agentPublicMarker follows the organization of an agent of an organization's
+// public namespace on every surface that shows the tenant, so it never reads
+// like the organization's own agent of the same name.
+const agentPublicMarker = " · Public"
+
+// agentTenant is the label of ag's tenant, as the roster, its text list and
+// the picker show it: the platform, or its organization, followed by
+// agentPublicMarker for an agent of the organization's public namespace.
 func agentTenant(ag pkga2a.AgentInfo) string {
-	if ag.Tenant != "" {
-		return ag.Tenant
+	tenant := ag.Tenant
+	if tenant == "" {
+		tenant = pkga2a.PlatformTenant
 	}
-	return pkga2a.PlatformTenant
+	if ag.Public {
+		tenant += agentPublicMarker
+	}
+	return tenant
 }
 
 // agentNameFor is the agent's human-facing name on every Slack surface that
