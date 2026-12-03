@@ -104,9 +104,10 @@ func (f *Facade) clock() time.Time {
 // errored; exists is then meaningless and the caller should stay silent. A
 // binding whose session the controller no longer has is cleared — the thread
 // keeps its agent, its initiator and its grants — so the next turn creates a
-// fresh session. A collaborator's turn that holds neither the session
-// creator's token nor a usable share cannot see the session, so its check is
-// indeterminate rather than a miss. The lookup is bounded by a short timeout:
+// fresh session, under a new request id (clearBinding). A collaborator's turn
+// that holds neither the session creator's token nor a usable share cannot see
+// the session, so its check is indeterminate rather than a miss. The lookup is
+// bounded by a short timeout:
 // it sits before the turn, so a slow controller must not stall the first
 // reply.
 func (f *Facade) SessionResumable(ctx context.Context, msg InboundMessage) (exists, checked bool) {
@@ -133,7 +134,7 @@ func (f *Facade) SessionResumable(ctx context.Context, msg InboundMessage) (exis
 		if !pkga2a.IsNotFound(err) {
 			return false, false
 		}
-		_ = f.Routes.Update(ctx, key, clearBinding)
+		_ = f.Routes.Update(ctx, key, clearBinding(key))
 		return false, true
 	}
 	return true, true
@@ -145,8 +146,9 @@ const sessionCheckTimeout = 3 * time.Second
 
 // ResetSession deletes the Session bound to msg's thread and clears the
 // binding — the thread keeps its agent, its initiator and its grants — so the
-// next turn starts a fresh session. Used when the conversation's history has
-// become unusable (the model API rejects it on every turn). Returns false when
+// next turn starts a fresh session, under a new request id (clearBinding).
+// Used when the conversation's history has become unusable (the model API
+// rejects it on every turn). Returns false when
 // no kagent client is configured or the thread has no binding, and
 // ErrShareUnavailable on a collaborator's turn that holds neither the
 // session creator's token nor a usable share.
@@ -174,7 +176,7 @@ func (f *Facade) ResetSession(ctx context.Context, msg InboundMessage) (bool, er
 	if err := f.Agent.DeleteSession(ctx, entry.AgentInstanceID); err != nil {
 		return false, err
 	}
-	if err := f.Routes.Update(ctx, key, clearBinding); err != nil {
+	if err := f.Routes.Update(ctx, key, clearBinding(key)); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -297,15 +299,30 @@ func noteStreamLost(ctx context.Context, key store.Key, taskID a2apkg.TaskID, er
 		"task_id", string(taskID), "failure_class", ClassifyFailure(err), "error", err)
 }
 
-// clearBinding drops a thread's Session binding and anything that only
-// makes sense with it, keeping the rest of the thread's row. The share goes
-// with the session: it is gone at the controller once the session is.
-func clearBinding(e *store.Entry, found bool) bool {
-	if !found {
-		return false
+// clearBinding is the update of key's thread that drops its binding to a
+// Session the controller no longer has (deleted by a reset, or from another
+// surface), and anything that only makes sense with it, keeping the rest of
+// the thread's row. The share goes with the session: it is gone at the
+// controller once the session is. The request id the Session was started
+// under goes too: the controller keeps a deleted Session's request id and
+// refuses a start under it ("request_id belongs to a deleted Session"), so the
+// row records it as spent (spendGeneration) and the thread's next start of
+// that agent and workspace takes the next generation. The base and its
+// generation are the row's own, read before the binding is cleared: an update
+// that runs again on the row as stored (Valkey's compare-and-set) spends it
+// once, and a row without a binding (a second reset) spends nothing.
+func clearBinding(key store.Key) func(e *store.Entry, found bool) bool {
+	return func(e *store.Entry, found bool) bool {
+		if !found {
+			return false
+		}
+		if e.AgentInstanceID != "" {
+			base := SynthesizeContextID(key.Channel, key.ChannelID, "", key.ThreadID, e.AgentRef, e.Workspace)
+			spendGeneration(e, base, e.RequestGenerations[base])
+		}
+		e.AgentInstanceID, e.TaskID, e.Resume, e.Share, e.ShareRefusal, e.InstanceCreator, e.Workspace, e.WorkspaceReaders = "", "", nil, nil, nil, "", nil, nil
+		return true
 	}
-	e.AgentInstanceID, e.TaskID, e.Resume, e.Share, e.ShareRefusal, e.InstanceCreator, e.Workspace, e.WorkspaceReaders = "", "", nil, nil, nil, "", nil, nil
-	return true
 }
 
 // sessionFor returns the Session id msg's thread is bound to, creating
@@ -326,7 +343,9 @@ func clearBinding(e *store.Entry, found bool) bool {
 // answered with a Session of another Agent (pkga2a.ErrRequestSpent: one older
 // than v4.2.0-rc.2 drops public) spent its key: the row records it, and the
 // thread's next start of that agent and workspace takes a new one, which
-// starts the agent once agent-manager takes the start. ctx carries the identity the
+// starts the agent once agent-manager takes the start. A Session deleted from
+// under the binding spent its key the same way (clearBinding), so the next
+// start gets a fresh Session. ctx carries the identity the
 // session is started under: on a collaborator turn, its creator's. A share of
 // a session the thread leaves, on a rebind or when the conversation ended,
 // is revoked when ctx is that session's creator's.
@@ -378,9 +397,9 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 	// then asks for a session the controller does not have and starts its
 	// conversation over, empty.
 	base := SynthesizeContextID(msg.Channel, msg.ChannelID, "", msg.ThreadID, msg.AgentRef, workspace)
-	// A start an older agent-manager spent (ErrRequestSpent) moved the
-	// thread's starts under base to a later generation; every other start keys
-	// by base itself.
+	// A start an older agent-manager spent (ErrRequestSpent), and a Session
+	// deleted from under the binding (clearBinding), moved the thread's starts
+	// under base to a later generation; every other start keys by base itself.
 	generation := generations[base]
 	requestID := generationRequestID(base, generation)
 	// A Session keyed to a workspace starts in it or not at all: without the
@@ -456,16 +475,10 @@ func (f *Facade) spendRequest(ctx context.Context, key store.Key, base string, g
 		// A closed row is emptied first, its request generations kept: the
 		// conversation starts over.
 		_ = f.reopen(e, found, now)
-		if e.RequestGenerations[base] > generation {
+		if !spendGeneration(e, base, generation) {
 			return false
 		}
-		// A copy: the memory store hands out its stored map with the row.
-		generations := maps.Clone(e.RequestGenerations)
-		if generations == nil {
-			generations = map[string]int{}
-		}
-		generations[base] = generation + 1
-		e.RequestGenerations, e.LastSeen = generations, now
+		e.LastSeen = now
 		if e.CreatedAt.IsZero() {
 			e.CreatedAt = now
 		}
@@ -478,6 +491,24 @@ func (f *Facade) spendRequest(ctx context.Context, key store.Key, base string, g
 		slog.Warn("channels: record the spent request id of a refused Session start failed",
 			"channel", key.Channel, "thread", key.ThreadID, "generation", generation, "error", err)
 	}
+}
+
+// spendGeneration records on e that the start of generation under base spent
+// its request id, so the thread's next start under base takes the generation
+// after it. A later generation already recorded stays. It reports whether e
+// changed.
+func spendGeneration(e *store.Entry, base string, generation int) bool {
+	if e.RequestGenerations[base] > generation {
+		return false
+	}
+	// A copy: the memory store hands out its stored map with the row.
+	generations := maps.Clone(e.RequestGenerations)
+	if generations == nil {
+		generations = map[string]int{}
+	}
+	generations[base] = generation + 1
+	e.RequestGenerations = generations
+	return true
 }
 
 // cancelTimeout bounds the server-side cancel of a task whose channel turn

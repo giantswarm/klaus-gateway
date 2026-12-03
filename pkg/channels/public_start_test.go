@@ -23,10 +23,27 @@ import (
 
 // managedAgent is the kagent client at the facade's seam with its Session
 // starts made through the gateway's agent-manager Starter, as pkga2a.Client
-// makes them: the target as the person, then the start by that target.
+// makes them: the target as the person, then the start by that target. Its
+// Session reads and deletes reach the controller behind manager, as
+// pkga2a.Client's reach kagent.
 type managedAgent struct {
 	*fakeAgent
 	starter *agentmanager.Starter
+	manager *upgradingManager
+}
+
+// newManagedAgent is a managedAgent whose starts reach manager's
+// start_session through a fake muster. Every turn completes at once.
+func newManagedAgent(t *testing.T, manager *upgradingManager) managedAgent {
+	srv := mustertest.New(nil)
+	srv.CallTools = map[string]func(mustertest.Call) mustertest.Answer{"x_agent-manager_start_session": manager.startSession}
+	t.Cleanup(srv.Close)
+	return managedAgent{
+		fakeAgent: newFakeAgent(a2apkg.NewStatusUpdateEvent(taskInfo, a2apkg.TaskStateCompleted, nil)),
+		starter: agentmanager.New(muster.NewClient(srv.URL), "x_agent-manager_",
+			agentmanager.Options{PlatformNamespaces: []string{"kagent"}, Directory: acmeDirectory{}}),
+		manager: manager,
+	}
 }
 
 func (a managedAgent) StartSession(ctx context.Context, agentRef, requestID, name string, grant workspaces.Grant) (pkga2a.Session, error) {
@@ -37,6 +54,18 @@ func (a managedAgent) StartSession(ctx context.Context, agentRef, requestID, nam
 		return pkga2a.Session{}, err
 	}
 	return a.starter.StartSession(ctx, bearer, target, requestID, name, grant)
+}
+
+func (a managedAgent) GetSession(_ context.Context, id string) (pkga2a.Session, error) {
+	if !a.manager.live(id) {
+		return pkga2a.Session{}, fmt.Errorf("%w: %s", pkga2a.ErrSessionNotFound, id)
+	}
+	return pkga2a.Session{ID: id, State: "RUNTIME_STATE_READY"}, nil
+}
+
+func (a managedAgent) DeleteSession(_ context.Context, id string) error {
+	a.manager.deleteSession(id)
+	return nil
 }
 
 // acmeDirectory is the gateway's directory of organization namespaces:
@@ -60,15 +89,44 @@ type startedSession struct{ id, agent string }
 // upgradingManager is agent-manager's start_session in front of a controller
 // that keeps a start's request id, per caller, for the Session the start
 // created: the same request id gets that Session back for the same Agent and
-// is refused for any other, as kagent's create is. Until upgrade it is an
-// agent-manager older than v4.2.0-rc.2: it drops public and starts the
+// is refused for any other, as kagent's create is. A Session deleted on
+// request keeps its request id too, and a start under it is refused: only
+// kagent's idle sweep or the Agent's deletion releases it. Until upgrade it
+// is an agent-manager older than v4.2.0-rc.2: it drops public and starts the
 // organization's own Agent of that name.
 type upgradingManager struct {
 	mu       sync.Mutex
 	upgraded bool
 	receipts map[string]startedSession
+	// deleted are the ids of the Sessions deleted on request.
+	deleted map[string]bool
 	// requests are the request ids of every start, in order.
 	requests []string
+}
+
+// deleteSession deletes the Session id on request, keeping its receipt.
+func (m *upgradingManager) deleteSession(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.deleted == nil {
+		m.deleted = map[string]bool{}
+	}
+	m.deleted[id] = true
+}
+
+// live reports whether the controller has the Session id.
+func (m *upgradingManager) live(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.deleted[id] {
+		return false
+	}
+	for _, started := range m.receipts {
+		if started.id == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *upgradingManager) upgrade() {
@@ -113,6 +171,12 @@ func (m *upgradingManager) startSession(call mustertest.Call) mustertest.Answer 
 	receipt := call.Bearer + "|" + requestID
 	started, ok := m.receipts[receipt]
 	switch {
+	case ok && m.deleted[started.id]:
+		// agent-manager's answer to kagent's FailedPrecondition "request_id
+		// belongs to a deleted Session" (internal/agents/sessions.go).
+		return mustertest.Answer{IsError: true, Text: fmt.Sprintf("conflict: requestId %q belongs to a session that no longer exists: "+
+			"the start that used it was refused and its session deleted again, or the session was deleted since; "+
+			"a start with that requestId cannot create another, so start again with a new requestId (or none)", requestID)}
 	case ok && started.agent != agent:
 		return mustertest.Answer{IsError: true, Text: "conflict: kagent: a session of agent " + agent + ": request_id was already used for a different Session"}
 	case !ok:
@@ -146,14 +210,7 @@ func TestSessionFor_APublicAgentStartsInTheThreadAnOlderAgentManagerRefused(t *t
 	for name, open := range durableStores {
 		t.Run(name, func(t *testing.T) {
 			manager := &upgradingManager{receipts: map[string]startedSession{}}
-			srv := mustertest.New(nil)
-			srv.CallTools = map[string]func(mustertest.Call) mustertest.Answer{"x_agent-manager_start_session": manager.startSession}
-			t.Cleanup(srv.Close)
-			agent := managedAgent{
-				fakeAgent: newFakeAgent(a2apkg.NewStatusUpdateEvent(taskInfo, a2apkg.TaskStateCompleted, nil)),
-				starter: agentmanager.New(muster.NewClient(srv.URL), "x_agent-manager_",
-					agentmanager.Options{PlatformNamespaces: []string{"kagent"}, Directory: acmeDirectory{}}),
-			}
+			agent := newManagedAgent(t, manager)
 			public := slackMsg("hi")
 			public.AgentRef = "public-agents-acme/billing"
 			reopen := open(t)
@@ -190,5 +247,64 @@ func TestSessionFor_APublicAgentStartsInTheThreadAnOlderAgentManagerRefused(t *t
 			require.Equal(t, requests[2], requests[4], "the conversation's end keeps the generation")
 			require.Equal(t, agent.streamedOn[0], agent.streamedOn[2], "the public agent's Session comes back")
 		})
+	}
+}
+
+// kagent keeps the request id of a Session deleted on request and refuses a
+// start under it. A thread whose Session is gone, deleted by the gateway's
+// reset or from another surface, starts its next conversation with that agent
+// under a request id no earlier start used, also after a gateway restart.
+// Another agent of the thread keeps its request id and its Session, and the
+// thread's starts before the deletion key as every start did.
+func TestSessionFor_AThreadStartsAFreshSessionAfterItsSessionWasDeleted(t *testing.T) {
+	// printf '5:slack|2:C1|0:|9:1700.0001|12:kagent/other|' | shasum -a 256
+	const otherRequest = "dad878ae3314f28913f7093215f9a3ec22e3496f0395d4a013688db5208be244"
+	// printf '5:slack|2:C1|0:|9:1700.0001|13:kagent/worker|' | shasum -a 256
+	const workerRequest = "84393e8104d7c8645e2f4e69d95afc4613c1c8ebe488e0d64a4c382c0c9a654c"
+	deletions := map[string]func(t *testing.T, gateway *channels.Facade, manager *upgradingManager, session string){
+		"reset": func(t *testing.T, gateway *channels.Facade, _ *upgradingManager, _ string) {
+			reset, err := gateway.ResetSession(t.Context(), slackMsg("resend"))
+			require.NoError(t, err)
+			require.True(t, reset)
+		},
+		"deleted elsewhere": func(t *testing.T, gateway *channels.Facade, manager *upgradingManager, session string) {
+			manager.deleteSession(session)
+			exists, checked := gateway.SessionResumable(t.Context(), slackMsg("still there?"))
+			require.True(t, checked)
+			require.False(t, exists)
+		},
+	}
+	for deletion, deleteSession := range deletions {
+		for backend, open := range durableStores {
+			t.Run(deletion+"/"+backend, func(t *testing.T) {
+				manager := &upgradingManager{receipts: map[string]startedSession{}}
+				agent := newManagedAgent(t, manager)
+				other := slackMsg("hi")
+				other.AgentRef = "kagent/other"
+				reopen := open(t)
+
+				before := reopen()
+				gateway := &channels.Facade{Agent: agent, Routes: before, ThreadTTL: channels.DefaultThreadTTL, Durable: true}
+				runTurn(t, gateway, other)
+				runTurn(t, gateway, slackMsg("you then"))
+				deleteSession(t, gateway, manager, agent.streamedOn[1])
+				require.NoError(t, before.Close())
+
+				after := reopen()
+				t.Cleanup(func() { _ = after.Close() })
+				gateway = &channels.Facade{Agent: agent, Routes: after, ThreadTTL: channels.DefaultThreadTTL, Durable: true}
+				runTurn(t, gateway, slackMsg("again"))
+				runTurn(t, gateway, other)
+
+				requests := manager.startRequests()
+				require.Len(t, requests, 4)
+				require.Equal(t, []string{otherRequest, workerRequest}, requests[:2], "the thread's starts key as every start did")
+				require.NotContains(t, requests[:2], requests[2], "the start after the deletion uses a request id no earlier start used")
+				require.NotContains(t, agent.streamedOn[:2], agent.streamedOn[2], "the turn runs on a fresh Session")
+				require.Equal(t, "kagent/worker", manager.agentOf(agent.streamedOn[2]))
+				require.Equal(t, otherRequest, requests[3], "the other agent keeps its request id")
+				require.Equal(t, agent.streamedOn[0], agent.streamedOn[3], "and its Session")
+			})
+		}
 	}
 }

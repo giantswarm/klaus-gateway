@@ -222,9 +222,11 @@ creates one, which a turn that switches agents does mid-thread.
   the initiator.
 - **When the session is gone.** Two cases clear only the binding fields of the row;
   the thread keeps its agent, its initiator and its grants, and the next turn creates
-  a fresh session. A session the controller no longer has is found by the resume
-  check that runs on the first reply this process sees in a thread: that reply gets
-  the starting-fresh notice ("The earlier conversation in this thread was not found, so the
+  a fresh session under a new request id: the controller keeps a deleted session's
+  request id and refuses a start under it, so the same write records it as spent
+  (`request_generations`, [kagent-a2a.md](kagent-a2a.md)). A session the controller
+  no longer has is found by the resume check that runs on the first reply this process
+  sees in a thread: that reply gets the starting-fresh notice ("The earlier conversation in this thread was not found, so the
   agent starts fresh."), and a loss found in the middle of a conversation posts no
   notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
   instead — "An earlier interrupted turn corrupted this conversation's history … I've

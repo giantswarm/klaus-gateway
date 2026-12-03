@@ -9,6 +9,19 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next — a Slack thread starts a fresh Session after its Session was deleted
+
+When the gateway resets a thread's Session (the recovery from a corrupt history) or finds it
+deleted from another surface, the thread's next turn now starts a fresh Session. Before, kagent
+refused that start, because it keeps the request id of a Session deleted on request, and every
+later turn in the thread failed as the agent being unavailable. The gateway now records the
+deleted Session's request id as spent in the thread's routing row (`request_generations`), and
+the thread's next start of that agent takes a new request id. Every other agent of the thread
+keeps its request id and its Session.
+
+- A thread whose Session an older gateway reset, or found deleted, has no such record: its
+  starts of that agent stay refused. The person starts a new thread.
+
 ## Next — a Slack thread starts the public agent after agent-manager's upgrade
 
 When an agent-manager older than v4.2.0-rc.2 answers a public agent's start in a Slack thread
