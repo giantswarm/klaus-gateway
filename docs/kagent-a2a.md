@@ -273,9 +273,9 @@ and any channel-owned facts on the row survive (a Slack thread's initiator and g
 next turn creates a fresh session.
 
 The controller keeps the request id of a Session deleted on request, and refuses a start under
-it (kagent's `request_id belongs to a deleted Session`, agent-manager's `conflict`) until the
-Session's Agent is deleted: the idle sweep releases only the request ids of the Sessions it
-deletes itself. So the write that clears
+it (kagent's `request_id belongs to a deleted Session`, agent-manager's `conflict`), and
+nothing releases it: kagent's sweeps release only the request ids of the Sessions they delete
+themselves. So the write that clears
 the binding also records the deleted Session's request id as spent, as for a start an older
 agent-manager spent (`request_generations`, above): the base request id of the binding's own
 agent and workspace moves to its next generation, and the thread's next start of that agent

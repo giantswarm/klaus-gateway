@@ -141,8 +141,8 @@ or `helm/`. Add a line when a review finds a new one.
   A start that agent-manager answered with a Session of another Agent (#655), and a Session
   deleted from under the thread's binding, by a reset or elsewhere: kagent keeps the request id
   of a Session deleted on request and refuses a start under it (`request_id belongs to a
-  deleted Session`). Its idle sweep releases only the request ids of the Sessions it deletes
-  itself; one deleted on request keeps its request id until its Agent is deleted (#662).
+  deleted Session`). Its sweeps release only the request ids of the Sessions they delete
+  themselves, so nothing releases the request id of one deleted on request (#662).
 - **An A2A call is routed by its tenant and the message's context id.** The tenant is the
   Agent, `namespace/name`; the context id is the Session's id, which the controller reports as
   its `context_id`. There is no routing header, and a call whose context id names another

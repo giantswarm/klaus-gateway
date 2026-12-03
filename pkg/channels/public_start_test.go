@@ -90,8 +90,8 @@ type startedSession struct{ id, agent string }
 // that keeps a start's request id, per caller, for the Session the start
 // created: the same request id gets that Session back for the same Agent and
 // is refused for any other, as kagent's create is. A Session deleted on
-// request keeps its request id too, and a start under it is refused: only the
-// Agent's deletion releases it. Until upgrade it
+// request keeps its request id too, and a start under it is refused: nothing
+// releases it. Until upgrade it
 // is an agent-manager older than v4.2.0-rc.2: it drops public and starts the
 // organization's own Agent of that name.
 type upgradingManager struct {
