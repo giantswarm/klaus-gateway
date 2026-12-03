@@ -56,6 +56,9 @@ type fakeAgents struct {
 	// runtime: the propagated request metadata and A2A-Extensions values.
 	metadata   []map[string]any
 	extensions [][]string
+	// listed are the ListTasks requests that reached the platform.
+	listed  []*a2a.ListTasksRequest
+	listErr error
 	// clientExtensions is whether each turn is marked as an A2A client's,
 	// which requests its own extensions only.
 	clientExtensions []bool
@@ -149,6 +152,17 @@ func (f *fakeAgents) Subscribe(context.Context, a2a.TaskID) iter.Seq2[a2a.Event,
 func (f *fakeAgents) GetTaskWithHistory(ctx context.Context, id a2a.TaskID, _ *int) (*a2a.Task, error) {
 	f.record(ctx)
 	return &a2a.Task{ID: id, ContextID: newSessionID, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}, nil
+}
+
+func (f *fakeAgents) ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
+	f.record(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listed = append(f.listed, req)
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: "task-1", ContextID: newSessionID, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}}, TotalSize: 1, PageSize: 1}, nil
 }
 
 func (f *fakeAgents) CancelTask(_ context.Context, id a2a.TaskID) (*a2a.Task, error) {
@@ -762,4 +776,45 @@ func TestSessionStartSignInReachesTheCaller(t *testing.T) {
 	require.NoError(t, err, "the same message sent again starts the Session")
 	require.Equal(t, []string{message.ID, message.ID}, agents.started, "both starts carry the message id agent-manager deduplicates by")
 	require.Len(t, agents.streamed, 1)
+}
+
+// ListTasks reaches the platform as the caller for the addressed agent, with
+// the caller's filters and page; an agent not offered is refused before.
+func TestListTasksAsksForTheAddressedAgentsTasks(t *testing.T) {
+	agents := &fakeAgents{}
+	_, card := serve(t, agents)
+	c := client(t, card, clientToken)
+	listed, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Tenant: "acme/public/helper", ContextID: newSessionID, PageSize: 20, PageToken: "p2"})
+	require.NoError(t, err)
+	require.Len(t, listed.Tasks, 1)
+	require.Len(t, agents.listed, 1)
+	require.Equal(t, newSessionID, agents.listed[0].ContextID)
+	require.Equal(t, 20, agents.listed[0].PageSize)
+	require.Equal(t, "p2", agents.listed[0].PageToken)
+	require.Contains(t, agents.refs, "public-agents-acme/helper")
+	require.Contains(t, agents.tokens, clientToken, "the platform is asked with the caller's token")
+
+	for _, refused := range []string{"acme/unknown", "shared/twin", "kagent/default-agent"} {
+		_, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Tenant: refused})
+		require.ErrorIs(t, err, a2a.ErrUnauthorized, refused)
+	}
+	require.Len(t, agents.listed, 1, "nothing is listed for an agent not offered")
+}
+
+func TestListTasksRefusesANegativeHistoryLength(t *testing.T) {
+	agents := &fakeAgents{}
+	_, card := serve(t, agents)
+	c := client(t, card, clientToken)
+	_, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Tenant: tenant, HistoryLength: new(-1)})
+	require.ErrorIs(t, err, a2a.ErrInvalidParams)
+	require.Empty(t, agents.listed)
+}
+
+func TestListTasksPlatformErrorsNameNothingBehindTheGateway(t *testing.T) {
+	agents := &fakeAgents{listErr: errors.New("kagent controller kagent-controller.kagent.svc: list failed")}
+	_, card := serve(t, agents)
+	c := client(t, card, clientToken)
+	_, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Tenant: tenant})
+	require.ErrorIs(t, err, a2a.ErrInternalError)
+	require.NotContains(t, err.Error(), "kagent")
 }

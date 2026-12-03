@@ -73,6 +73,13 @@ Zero omits history, a positive limit returns at most that many recent messages, 
 an omitted limit leaves history unrestricted. Negative limits are refused. Recognized
 downstream A2A errors retain their protocol codes with safe descriptions.
 
+`ListTasks` lists the addressed agent's tasks that the caller may read, as the agent
+runtime answers for the caller's identity: the tasks of the caller's own Sessions, of one
+context when `contextId` is set. Its `status`, `statusTimestampAfter`, `pageSize` (1 to
+100, 50 when omitted), `pageToken`, `historyLength` and `includeArtifacts` are passed on
+unchanged. Every user of an application acting as itself is the same caller, so the
+application lists the tasks of all its users' Sessions.
+
 ## Request metadata
 
 Request-level `params.metadata` is forwarded unchanged to the agent runtime, which adds its application entries directly to MCP `tools/call` request `_meta`:

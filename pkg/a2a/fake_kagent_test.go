@@ -61,6 +61,7 @@ type fakeKagent struct {
 	requestExtensions []string
 	sendRequest       *a2apb.SendMessageRequest
 	taskRequest       *a2apb.GetTaskRequest
+	listRequest       *a2apb.ListTasksRequest
 	busy              bool // refuse a new task: one is active
 	// shareRefusal, when set, is the controller's refusal to share any
 	// session, answered to its creator as FailedPrecondition.
@@ -372,6 +373,31 @@ func (f *fakeKagent) GetTask(ctx context.Context, req *a2apb.GetTaskRequest) (*a
 	task := f.tasks[req.GetId()]
 	f.mu.Unlock()
 	return pbconv.ToProtoTask(task)
+}
+
+// ListTasks mirrors the controller: the tasks of the tenant's Agent in the
+// sessions the caller reaches, those of req's context only when it names one.
+func (f *fakeKagent) ListTasks(ctx context.Context, req *a2apb.ListTasksRequest) (*a2apb.ListTasksResponse, error) {
+	f.record(ctx, "ListTasks")
+	if req.GetContextId() != "" {
+		if _, err := f.routedSession(ctx, req.GetTenant(), req.GetContextId(), ""); err != nil {
+			return nil, err
+		}
+	}
+	f.mu.Lock()
+	f.listRequest = req
+	var tasks []*a2apkg.Task
+	for _, task := range f.tasks {
+		session, ok := f.sessions[string(task.ContextID)]
+		if !ok || !f.reaches(ctx, session) || session.GetAgent().GetNamespace()+"/"+session.GetAgent().GetName() != req.GetTenant() {
+			continue
+		}
+		if req.GetContextId() == "" || string(task.ContextID) == req.GetContextId() {
+			tasks = append(tasks, task)
+		}
+	}
+	f.mu.Unlock()
+	return pbconv.ToProtoListTasksResponse(&a2apkg.ListTasksResponse{Tasks: tasks, TotalSize: len(tasks), PageSize: len(tasks)})
 }
 
 // SubscribeToTask serves a stored quiescent task whole, as the controller does,

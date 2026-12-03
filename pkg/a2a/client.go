@@ -684,6 +684,30 @@ func (c *Client) Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Seq2[
 	}
 }
 
+// ListTasks lists the tasks of the agent ctx names (WithAgentRef) that the
+// caller may read, filtered and paged as req asks. req's tenant is replaced by
+// the agent's.
+func (c *Client) ListTasks(ctx context.Context, req *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error) {
+	callCtx, err := c.a2aCtx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tenant, err := c.tenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	request := a2apkg.ListTasksRequest{}
+	if req != nil {
+		request = *req
+	}
+	request.Tenant = tenant
+	listed, err := c.a2a.ListTasks(callCtx, &request)
+	if err != nil {
+		return nil, c.mapA2AError(ctx, err)
+	}
+	return listed, nil
+}
+
 // GetTask returns a task of the agent's, found by its id.
 func (c *Client) GetTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
 	return c.GetTaskWithHistory(ctx, taskID, nil)
