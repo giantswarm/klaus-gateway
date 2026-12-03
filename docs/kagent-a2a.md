@@ -204,8 +204,8 @@ thread to exactly one session:
    controller's idle sweep deletes it (`KAGENT_SESSION_IDLE_TTL`; agent-platform sets
    `kagent.controller.sessionIdleTTL` to 336h), and until then the controller keeps the
    start's request id for it and refuses it for the public Agent (agent-manager's `conflict`,
-   "request_id was already used for a different Session"; kagent 1.34.0-rc.4 and later release
-   the request id when the sweep deletes the Session). So the gateway records in the
+   "request_id was already used for a different Session"; the sweep releases the request id
+   with the Session). So the gateway records in the
    thread's row that the request id is spent (`store.Entry.RequestGenerations`, JSON
    `request_generations`: by the start's base request id, the generation the next start takes),
    and the thread's next start of that Agent and workspace takes the next generation: the
@@ -213,8 +213,9 @@ thread to exactly one session:
    agent-manager's upgrade the same thread starts the public Agent. Each try before the upgrade
    spends one more request id, and leaves one more such Session for the sweep. Every other
    start keeps the base request id, so no thread without such a refusal changes its Session.
-   The record survives a gateway restart on the bolt and Valkey stores, a rebind and a reset,
-   and goes with the row when the conversation ends. A refusal by gateway 4.21.0, which kept
+   The record survives a gateway restart on the bolt and Valkey stores, a rebind, a reset and
+   the end of the conversation, and goes when the store drops the row (twice the thread's
+   lifetime). A refusal by gateway 4.21.0, which kept
    no record, holds the thread's request id until the sweep has deleted that Session. An older
    agent-manager's not-found refusal is shown in agent-manager's own words, as above.
 

@@ -96,10 +96,11 @@ var (
 	// ErrRequestSpent is returned by a SessionStarter whose start was answered
 	// with a Session of another Agent than the one it named: an agent-manager
 	// older than v4.2.0-rc.2 drops public and starts the organization's own
-	// Agent of that name. The controller keeps the start's request id for that
-	// Session and refuses it for any other Agent, so the conversation's next
-	// start names a new one. The error is also the refusal the person is shown
-	// (an AgentUnavailableError).
+	// Agent of that name, and one older than 4.0.0 drops organization and
+	// starts the Agent of that name in its default namespace. The controller
+	// keeps the start's request id for that Session and refuses it for any
+	// other Agent, so the conversation's next start names a new one. It wraps
+	// the refusal the start ends with (for public, an AgentUnavailableError).
 	ErrRequestSpent = errors.New("a2a: the start's request id now names a Session of another agent")
 
 	// ErrNoStarter is returned by StartSession on a Client configured without

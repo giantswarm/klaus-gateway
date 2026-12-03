@@ -22,7 +22,7 @@ the public agent in the same thread. Every other thread keeps its request id and
   that gets no message. kagent's idle sweep deletes it (`kagent.controller.sessionIdleTTL`,
   336h in agent-platform).
 - A thread whose start gateway 4.21.0 refused has no such record: its request id is free
-  again once the sweep has deleted that Session (kagent 1.34.0-rc.4 and later).
+  again once the sweep has deleted that Session.
 - A downgrade to 4.21.0 drops the record from a row the older gateway writes.
 
 ## 4.21.0 - the A2A server offers platform and public agents

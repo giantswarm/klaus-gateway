@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/stretchr/testify/require"
@@ -134,8 +135,9 @@ func (m *upgradingManager) startSession(call mustertest.Call) mustertest.Answer 
 // refuses, and the controller keeps the start's request id for that Session.
 // Once agent-manager is upgraded, here across a gateway restart, the same
 // thread starts the public agent under a request id no refused start spent, a
-// second refused try's included. The thread's first start, and its start of
-// another agent, keep the request id every start had before.
+// second refused try's included, and keeps it after its conversation ended.
+// The thread's first start, and its start of another agent, keep the request
+// id every start had before.
 func TestSessionFor_APublicAgentStartsInTheThreadAnOlderAgentManagerRefused(t *testing.T) {
 	// printf '5:slack|2:C1|0:|9:1700.0001|26:public-agents-acme/billing|' | shasum -a 256
 	const firstPublicRequest = "faa4d3a38b957d76b68c19eea93f87cbdb6c2eb27fc8e551ba470190d54e9ee4"
@@ -174,12 +176,19 @@ func TestSessionFor_APublicAgentStartsInTheThreadAnOlderAgentManagerRefused(t *t
 
 			runTurn(t, gateway, slackMsg("and you?"))
 
+			// The conversation ends after the thread's lifetime of silence, and
+			// the controller still holds the spent request ids.
+			gateway.SetNowFunc(func() time.Time { return time.Now().Add(channels.DefaultThreadTTL + time.Hour) })
+			runTurn(t, gateway, public)
+
 			requests := manager.startRequests()
-			require.Len(t, requests, 4)
+			require.Len(t, requests, 5)
 			require.Equal(t, firstPublicRequest, requests[0], "the thread's first start keys as every start did")
 			require.NotEqual(t, requests[0], requests[1], "the second try does not reuse the spent request id")
 			require.NotContains(t, requests[:2], requests[2], "the start after the upgrade uses a request id no refused start spent")
 			require.Equal(t, workerRequest, requests[3], "another agent of the thread keeps its request id")
+			require.Equal(t, requests[2], requests[4], "the conversation's end keeps the generation")
+			require.Equal(t, agent.streamedOn[0], agent.streamedOn[2], "the public agent's Session comes back")
 		})
 	}
 }

@@ -340,6 +340,8 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 	if err != nil {
 		return "", fmt.Errorf("channels: read session binding: %w", err)
 	}
+	// The request generations outlive the conversation (reopen keeps them).
+	generations := entry.RequestGenerations
 	if f.threadClosed(entry, now) {
 		// The conversation ended: the row is still there but its binding is
 		// not the thread's any more, so this turn creates a fresh session.
@@ -379,7 +381,7 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 	// A start an older agent-manager spent (ErrRequestSpent) moved the
 	// thread's starts under base to a later generation; every other start keys
 	// by base itself.
-	generation := entry.RequestGenerations[base]
+	generation := generations[base]
 	requestID := generationRequestID(base, generation)
 	// A Session keyed to a workspace starts in it or not at all: without the
 	// grant it would run without one under the workspace's key.
@@ -451,8 +453,8 @@ func (f *Facade) spendRequest(ctx context.Context, key store.Key, base string, g
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bindingWriteTimeout)
 	defer cancel()
 	err := f.Routes.Update(wctx, key, func(e *store.Entry, found bool) bool {
-		// A closed row is emptied first: the turn started under generation 0
-		// of a conversation that starts over.
+		// A closed row is emptied first, its request generations kept: the
+		// conversation starts over.
 		_ = f.reopen(e, found, now)
 		if e.RequestGenerations[base] > generation {
 			return false

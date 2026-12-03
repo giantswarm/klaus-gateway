@@ -223,9 +223,10 @@ func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a
 	// An agent-manager that does not take organization (another replica
 	// mid-rollout, a rollback since the lookup) drops it and starts the Agent
 	// of that name in its default namespace: the answer then names no
-	// organization, and the turn must not go to that Session.
+	// organization, and the turn must not go to that Session. The controller
+	// keeps requestID for that Session too.
 	if organization != "" && out.Organization != organization {
-		return pkga2a.Session{}, fmt.Errorf("agentmanager: start a Session of %s: %s started Session %s not in organization %s but in %q; nothing is sent to it", ref, s.tool, out.Session.ID, organization, out.Organization)
+		return pkga2a.Session{}, fmt.Errorf("%w: agentmanager: start a Session of %s: %s started Session %s not in organization %s but in %q; nothing is sent to it", pkga2a.ErrRequestSpent, ref, s.tool, out.Session.ID, organization, out.Organization)
 	}
 	// The routing store keeps the session id alone and every later turn names
 	// it as the message's context id, so the two must be the same.

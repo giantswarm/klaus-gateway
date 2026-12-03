@@ -158,8 +158,8 @@ type Entry struct {
 	// v4.2.0-rc.2 drops public): the controller keeps that request id for that
 	// Session, so the next start takes the generation after it, a request id of
 	// its own. A base no start spent has no entry and starts under the base
-	// id itself. Kept across a rebind and a reset; it goes with the row when
-	// the conversation ends.
+	// id itself. Kept across a rebind, a reset and the end of a conversation;
+	// it goes when the store drops the row.
 	RequestGenerations map[string]int `json:"request_generations,omitempty"`
 	// Initiator is the user whose mention launched the thread, and Granted the
 	// users that initiator allowed into it. Written by the channel adapter:

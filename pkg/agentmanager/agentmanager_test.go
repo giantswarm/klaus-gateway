@@ -248,7 +248,7 @@ func TestStartSession_APublicAgentNeedsAnAgentManagerThatTakesPublic(t *testing.
 // A start by organization that an agent-manager without organization
 // answered (another replica mid-rollout: it drops the argument and starts the
 // Agent of that name in its default namespace) is no Session of the
-// organization's Agent.
+// organization's Agent, and spends the request id it was started under.
 func TestStartSession_RefusesASessionOutsideTheOrganization(t *testing.T) {
 	starter, _ := starterWith(t, map[string]func(map[string]any) mustertest.Answer{
 		prefix + "list_organizations": func(map[string]any) mustertest.Answer {
@@ -260,6 +260,7 @@ func TestStartSession_RefusesASessionOutsideTheOrganization(t *testing.T) {
 	})
 	_, err := start(starter, "agents-acme", "billing", "", workspaces.Grant{})
 	require.ErrorContains(t, err, "not in organization acme")
+	require.ErrorIs(t, err, pkga2a.ErrRequestSpent)
 }
 
 // An organization agent-manager cannot start a Session in is refused in
