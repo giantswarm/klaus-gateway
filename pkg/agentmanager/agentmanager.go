@@ -134,7 +134,9 @@ func (s *Starter) Target(ctx context.Context, bearer, namespace, name string) (p
 // for the organization's public namespace; any other by namespace and name.
 // An agent-manager older than publicRelease, which refuses public or answers
 // a public start without public: true, is a pkga2a.AgentUnavailableError
-// that names the release, and nothing is sent to a Session it started.
+// that names the release, and nothing is sent to a Session it started. The
+// answer without public: true started a Session of another Agent under
+// requestID, so its refusal is also pkga2a.ErrRequestSpent.
 func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a.SessionTarget, requestID, sessionName string, grant workspaces.Grant) (pkga2a.Session, error) {
 	ref := target.Namespace + "/" + target.Name
 	organization := target.Organization
@@ -213,9 +215,10 @@ func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a
 	// An agent-manager older than publicRelease drops public and starts the
 	// Agent of that name in the organization's own namespace: an answer
 	// without public is not the public Agent's Session, and the turn must not
-	// go to it.
+	// go to it. The controller keeps requestID for that Session, and refuses
+	// it for the public Agent after agent-manager's upgrade.
 	if target.Public && !out.Public {
-		return pkga2a.Session{}, publicUnsupported(ref)
+		return pkga2a.Session{}, fmt.Errorf("%w (Session %s): %w", pkga2a.ErrRequestSpent, out.Session.ID, publicUnsupported(ref))
 	}
 	// An agent-manager that does not take organization (another replica
 	// mid-rollout, a rollback since the lookup) drops it and starts the Agent

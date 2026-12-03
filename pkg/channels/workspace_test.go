@@ -145,28 +145,33 @@ func TestSessionFor_WorkspaceReadersGoWithTheWorkspace(t *testing.T) {
 	require.Empty(t, readRow(t, routes).WorkspaceReaders, "a rebind drops them")
 }
 
+// durableStores are the stores that outlive the gateway's process, by
+// backend: each returns the function that opens the same store again, as a
+// restarted gateway does.
+var durableStores = map[string]func(t *testing.T) func() store.Store{
+	"bolt": func(t *testing.T) func() store.Store {
+		path := t.TempDir() + "/routes.bolt"
+		return func() store.Store {
+			s, err := boltstore.Open(path)
+			require.NoError(t, err)
+			return s
+		}
+	},
+	"valkey": func(t *testing.T) func() store.Store {
+		m := miniredis.RunT(t)
+		return func() store.Store {
+			s, err := valkeystore.New(valkeystore.Options{URL: m.Addr()})
+			require.NoError(t, err)
+			return s
+		}
+	},
+}
+
 // A gateway restart on a durable store keeps the thread's choice and its
 // Session: the next process's turn, which makes no choice, runs on the
 // Session the first one created, and creates none.
 func TestSessionFor_WorkspaceSurvivesRestart(t *testing.T) {
-	for name, open := range map[string]func(t *testing.T) func() store.Store{
-		"bolt": func(t *testing.T) func() store.Store {
-			path := t.TempDir() + "/routes.bolt"
-			return func() store.Store {
-				s, err := boltstore.Open(path)
-				require.NoError(t, err)
-				return s
-			}
-		},
-		"valkey": func(t *testing.T) func() store.Store {
-			m := miniredis.RunT(t)
-			return func() store.Store {
-				s, err := valkeystore.New(valkeystore.Options{URL: m.Addr()})
-				require.NoError(t, err)
-				return s
-			}
-		},
-	} {
+	for name, open := range durableStores {
 		t.Run(name, func(t *testing.T) {
 			agent := newFakeAgent(a2apkg.NewStatusUpdateEvent(taskInfo, a2apkg.TaskStateCompleted, nil))
 			reopen := open(t)

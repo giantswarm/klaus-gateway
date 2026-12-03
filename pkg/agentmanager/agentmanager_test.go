@@ -208,20 +208,30 @@ func startedAsAgentManagerAnswers(args map[string]any) mustertest.Answer {
 // argument and starts the Agent of that name in the organization's own
 // namespace, answering without public, or, checking its arguments, refuses
 // it. Either way the person is told which release a public agent needs, and
-// no Session is handed on for the turn.
+// no Session is handed on for the turn. Only the dropped argument started a
+// Session under the request id, which spends it.
 func TestStartSession_APublicAgentNeedsAnAgentManagerThatTakesPublic(t *testing.T) {
 	const reason = "starting a public agent needs agent-manager v4.2.0-rc.2 or later, and this installation runs an older one"
-	for name, answer := range map[string]mustertest.Answer{
-		"the argument dropped": {Text: `{"organization":"beta","session":{"id":"` + sessionID + `","state":"RUNTIME_STATE_READY"}}`},
-		"the argument refused": {IsError: true, Text: "invalid_request: start_session does not take public: argument names are exact and case-sensitive (describe the tool for its arguments)"},
+	for name, tc := range map[string]struct {
+		answer mustertest.Answer
+		spent  bool
+	}{
+		"the argument dropped": {
+			answer: mustertest.Answer{Text: `{"organization":"beta","session":{"id":"` + sessionID + `","state":"RUNTIME_STATE_READY"}}`},
+			spent:  true,
+		},
+		"the argument refused": {
+			answer: mustertest.Answer{IsError: true, Text: "invalid_request: start_session does not take public: argument names are exact and case-sensitive (describe the tool for its arguments)"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			starter, srv := starterAnswering(t, answer)
+			starter, srv := starterAnswering(t, tc.answer)
 			_, err := start(starter, "public-agents-beta", "billing", "a name", workspaces.Grant{})
 			var unavailable *pkga2a.AgentUnavailableError
 			require.ErrorAs(t, err, &unavailable)
 			require.Equal(t, reason, unavailable.Reason)
 			require.NotErrorIs(t, err, pkga2a.ErrInvalidSessionName, "not a refused name: going again unnamed would not help")
+			require.Equal(t, tc.spent, errors.Is(err, pkga2a.ErrRequestSpent), "the request id is spent only when a Session was started under it")
 			require.Len(t, srv.Calls(), 1)
 		})
 	}

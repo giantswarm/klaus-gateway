@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -321,7 +322,11 @@ func clearBinding(e *store.Entry, found bool) bool {
 // back while the controller still holds it. The thread's workspace choice is
 // part of the binding: a turn that makes none keeps the recorded one, a turn
 // whose choice differs from it starts a new session, and the choice enters
-// the start's key only when it names a workspace. ctx carries the identity the
+// the start's key only when it names a workspace. A start agent-manager
+// answered with a Session of another Agent (pkga2a.ErrRequestSpent: one older
+// than v4.2.0-rc.2 drops public) spent its key: the row records it, and the
+// thread's next start of that agent and workspace takes a new one, which
+// starts the agent once agent-manager takes the start. ctx carries the identity the
 // session is started under: on a collaborator turn, its creator's. A share of
 // a session the thread leaves, on a rebind or when the conversation ended,
 // is revoked when ctx is that session's creator's.
@@ -370,7 +375,12 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 	// it, or drop the parameter, and every hash changes — every live thread
 	// then asks for a session the controller does not have and starts its
 	// conversation over, empty.
-	requestID := SynthesizeContextID(msg.Channel, msg.ChannelID, "", msg.ThreadID, msg.AgentRef, workspace)
+	base := SynthesizeContextID(msg.Channel, msg.ChannelID, "", msg.ThreadID, msg.AgentRef, workspace)
+	// A start an older agent-manager spent (ErrRequestSpent) moved the
+	// thread's starts under base to a later generation; every other start keys
+	// by base itself.
+	generation := entry.RequestGenerations[base]
+	requestID := generationRequestID(base, generation)
 	// A Session keyed to a workspace starts in it or not at all: without the
 	// grant it would run without one under the workspace's key.
 	if workspace.Chosen() && msg.WorkspaceGrant.IsZero() {
@@ -380,6 +390,9 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 	session, err := f.Agent.StartSession(ctx, msg.AgentRef, requestID, sessionName(msg), msg.WorkspaceGrant)
 	created()
 	if err != nil {
+		if errors.Is(err, pkga2a.ErrRequestSpent) {
+			f.spendRequest(ctx, key, base, generation, now)
+		}
 		return "", err
 	}
 	var left *store.Share
@@ -423,6 +436,46 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 	slog.Info("channels: thread bound to session", "record", "session_bound",
 		"channel", msg.Channel, "channel_id", msg.ChannelID, "thread", msg.ThreadID, "agent", msg.AgentRef, "workspace", workspace.String(), "session", session.ID)
 	return session.ID, nil
+}
+
+// spendRequest records on key's thread that the start of generation under
+// base spent its request id: agent-manager answered it with a Session of
+// another Agent, and the controller keeps the request id for that Session. The
+// thread's next start under base then takes the generation after it; a
+// later generation already recorded (a concurrent refusal, a store that ran
+// the update twice) stays. The write is detached from the turn's
+// cancellation, and a failed one is logged: the turn's refusal is returned
+// either way, and the thread's next start then meets the controller's refusal
+// of the spent request id.
+func (f *Facade) spendRequest(ctx context.Context, key store.Key, base string, generation int, now time.Time) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bindingWriteTimeout)
+	defer cancel()
+	err := f.Routes.Update(wctx, key, func(e *store.Entry, found bool) bool {
+		// A closed row is emptied first: the turn started under generation 0
+		// of a conversation that starts over.
+		_ = f.reopen(e, found, now)
+		if e.RequestGenerations[base] > generation {
+			return false
+		}
+		// A copy: the memory store hands out its stored map with the row.
+		generations := maps.Clone(e.RequestGenerations)
+		if generations == nil {
+			generations = map[string]int{}
+		}
+		generations[base] = generation + 1
+		e.RequestGenerations, e.LastSeen = generations, now
+		if e.CreatedAt.IsZero() {
+			e.CreatedAt = now
+		}
+		if e.TTL <= 0 {
+			e.TTL = f.storeTTL()
+		}
+		return true
+	})
+	if err != nil {
+		slog.Warn("channels: record the spent request id of a refused Session start failed",
+			"channel", key.Channel, "thread", key.ThreadID, "generation", generation, "error", err)
+	}
 }
 
 // cancelTimeout bounds the server-side cancel of a task whose channel turn

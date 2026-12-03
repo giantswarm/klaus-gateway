@@ -9,6 +9,22 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next — a Slack thread starts the public agent after agent-manager's upgrade
+
+When an agent-manager older than v4.2.0-rc.2 answers a public agent's start in a Slack thread
+with a Session of the organization's own agent of that name, the gateway still refuses it and
+sends nothing to that Session. It now also records the start's request id as spent in the
+thread's routing row (`request_generations`), and the thread's next start of that agent takes
+a new request id. After agent-manager is upgraded to v4.2.0-rc.2 or later, the person starts
+the public agent in the same thread. Every other thread keeps its request id and its Session.
+
+- Each try before agent-manager's upgrade leaves one Session of the organization's own agent
+  that gets no message. kagent's idle sweep deletes it (`kagent.controller.sessionIdleTTL`,
+  336h in agent-platform).
+- A thread whose start gateway 4.21.0 refused has no such record: its request id is free
+  again once the sweep has deleted that Session (kagent 1.34.0-rc.4 and later).
+- A downgrade to 4.21.0 drops the record from a row the older gateway writes.
+
 ## 4.21.0 - the A2A server offers platform and public agents
 
 The A2A server now addresses every agent agent-manager can start: `<agent>` for an agent of
@@ -38,7 +54,8 @@ v4.2.0-rc.2 or later beside this release: an older one ignores `public`, and a p
 then does not start. When the organization also has its own agent of that name, an older
 agent-manager starts a Session of that agent for a member who tries; the gateway sends nothing
 to it, and the Session stays until the controller ends it. That Slack thread keeps the request
-id of the start, so after the upgrade the person starts the public agent in a new thread.
+id of the start until kagent's idle sweep deletes the Session; the next release starts the
+public agent in the same thread (above).
 
 ## 4.21.0 - drain Slack inboxes before downgrading
 
