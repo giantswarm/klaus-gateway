@@ -54,10 +54,13 @@ type fakeAgents struct {
 	refs     []string
 	// metadata and extensions are what each turn passes on to the agent
 	// runtime: the propagated request metadata and A2A-Extensions values.
-	metadata      []map[string]any
-	extensions    [][]string
-	streamErr     error
-	configuration *a2a.SendMessageConfig
+	metadata   []map[string]any
+	extensions [][]string
+	// clientExtensions is whether each turn is marked as an A2A client's,
+	// which requests its own extensions only.
+	clientExtensions []bool
+	streamErr        error
+	configuration    *a2a.SendMessageConfig
 	// startErrs are returned by the next Session starts, one each.
 	startErrs []error
 	// cardReads counts the agent cards read from the controller; cardErr,
@@ -114,6 +117,7 @@ func (f *fakeAgents) StreamWithConfig(ctx context.Context, sessionID string, msg
 	f.streamed = append(f.streamed, sessionID)
 	f.metadata = append(f.metadata, a2aext.GetMetadata(ctx))
 	f.extensions = append(f.extensions, propagatedExtensions(ctx))
+	f.clientExtensions = append(f.clientExtensions, pkga2a.ClientExtensionsFromContext(ctx))
 	err := f.streamErr
 	f.mu.Unlock()
 	return func(yield func(a2a.Event, error) bool) {
@@ -174,8 +178,9 @@ func (f *fakeAgents) AgentCard(ctx context.Context) (*a2a.AgentCard, error) {
 		DefaultInputModes:  []string{"text/plain"},
 		DefaultOutputModes: []string{"text/plain", "application/json"},
 		Skills:             []a2a.AgentSkill{{ID: "export", Name: "Export", Description: "Exports data.", Tags: []string{"export"}}},
-		Provider:           &a2a.AgentProvider{Org: "kagent", URL: "http://kagent-controller.kagent.svc:8083"},
-		IconURL:            "http://kagent-controller.kagent.svc:8083/icons/" + ref,
+		Provider:           &a2a.AgentProvider{Org: "Example", URL: "https://example.com"},
+		IconURL:            "https://example.com/icons/export-agent.png",
+		DocumentationURL:   "https://example.com/docs/export-agent",
 		Signatures:         []a2a.AgentCardSignature{{Protected: "e30", Signature: "c2ln"}},
 	}, nil
 }
@@ -421,6 +426,7 @@ func TestRequestedExtensionsReachTheAgent(t *testing.T) {
 	require.Contains(t, string(events), "TASK_STATE_COMPLETED")
 	require.Equal(t, values, agents.metadata[0])
 	require.Equal(t, []string{"https://example.com/extensions/other/v1"}, agents.extensions[0])
+	require.Equal(t, []bool{true}, agents.clientExtensions, "the agent is asked for the client's extensions only")
 }
 
 func TestRequestedExtensionsCannotBypassMCPMetadataValidation(t *testing.T) {

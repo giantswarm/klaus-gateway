@@ -162,7 +162,8 @@ func (h *Handler) agentCard(ctx context.Context, tenant string) (*a2a.AgentCard,
 }
 
 // publicAgentCard projects the agent's card onto this server's transport and
-// security. Push configuration is not served; the extended card is this card.
+// security, keeping the provider, icon and documentation the agent's card
+// names. Push configuration is not served; the extended card is this card.
 func (h *Handler) publicAgentCard(own *a2a.AgentCard, tenant string) *a2a.AgentCard {
 	base := h.Card.SupportedInterfaces[0]
 	capabilities := own.Capabilities
@@ -179,6 +180,9 @@ func (h *Handler) publicAgentCard(own *a2a.AgentCard, tenant string) *a2a.AgentC
 		DefaultInputModes:    own.DefaultInputModes,
 		DefaultOutputModes:   own.DefaultOutputModes,
 		Skills:               own.Skills,
+		Provider:             own.Provider,
+		IconURL:              own.IconURL,
+		DocumentationURL:     own.DocumentationURL,
 		SecuritySchemes:      h.Card.SecuritySchemes,
 		SecurityRequirements: h.Card.SecurityRequirements,
 	}

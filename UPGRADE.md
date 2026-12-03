@@ -20,7 +20,14 @@ identity reaches is its RBAC. With agent-platform's default `tenants.platform.us
 application acting as itself included, may use the platform namespace's agents and every
 public namespace's agents. Before enabling the A2A server for applications, set
 `tenants.platform.users` to the identity provider's group of the installation's people.
-Public agents need agent-manager v4.2.0-rc.2 or later (below).
+Public agents need agent-manager v4.2.0-rc.2 or later (below). Without organizations the
+A2A server offers the platform namespace's agents only.
+
+The A2A server requests only the extensions its client requests (`A2A-Extensions`). A client
+that reads kagent's typed approval and sign-in payloads requests
+`https://kagent.dev/extensions/hitl/v1` itself; without it a sign-in during a turn reaches
+the client as the URL in the text part. The agent cards keep the agent's `provider`,
+`iconUrl` and `documentationUrl` when the agent's card has them.
 
 ## Next - public agents start with agent-manager v4.2.0-rc.2 or later
 

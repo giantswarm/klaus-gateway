@@ -24,11 +24,9 @@ import (
 const a2aServerPath = "/a2a"
 
 // mountA2AServer serves the A2A server and its Agent Card. The agents of
-// platformNamespace are addressed by their name alone.
+// platformNamespace are addressed by their name alone; without organizations
+// (no Kubernetes client) they are the only agents offered.
 func mountA2AServer(_ context.Context, cfg config.A2AServerConfig, agents a2aserver.Agents, organizations pkga2a.OrganizationNames, platformNamespace string, r chi.Router, logger *slog.Logger) error {
-	if organizations == nil {
-		return fmt.Errorf("A2A clients address agents by organization: the gateway needs its Kubernetes client to read the organization namespaces")
-	}
 	verifier, err := platformVerifier(cfg.Token, cfg.CAFile)
 	if err != nil {
 		return err

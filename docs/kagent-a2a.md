@@ -267,8 +267,9 @@ is in [channels-slack.md](channels-slack.md).
 A tool bound with `requireApproval: true` (and the agent's built-in `ask_user` question tool)
 pauses the task at `input-required`. The pause only carries a decidable request when the
 client asked for kagent's HITL extension, so the gateway requests
-`https://kagent.dev/extensions/hitl/v1` on every A2A call (the `A2A-Extensions` service
-parameter, gRPC metadata `a2a-extensions`). The paused task's status message then carries a
+`https://kagent.dev/extensions/hitl/v1` on every A2A call of a channel (the `A2A-Extensions`
+service parameter, gRPC metadata `a2a-extensions`). A call of the A2A server requests the
+extensions its client requests instead ([a2a-server.md](a2a-server.md), "Extensions"). The paused task's status message then carries a
 typed payload under the extension URI in its metadata:
 
 - `tool_approval_request` — `hint`, `tools[]` (`id`, `call_id`, `name`, `args`), optionally

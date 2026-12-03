@@ -151,7 +151,7 @@ func TestAgentCardNamesNothingBehindTheGateway(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, string(body))
 	// The extensions keep their own URIs (kagent.dev); nothing else may name
 	// the controller, its namespace or its URLs.
-	for _, leak := range []string{"kagent-controller", "agents-acme-x7k2q", "8083", "grpc://", "signatures", "iconUrl", "provider"} {
+	for _, leak := range []string{"kagent-controller", "agents-acme-x7k2q", "8083", "grpc://", "signatures"} {
 		require.NotContains(t, string(body), leak)
 	}
 	agentCard := decodeCard(t, body)
@@ -160,6 +160,16 @@ func TestAgentCardNamesNothingBehindTheGateway(t *testing.T) {
 	}}, agentCard.SupportedInterfaces, "the agent's only interface is its endpoint on the gateway")
 	require.Equal(t, card.SecuritySchemes, agentCard.SecuritySchemes, "the gateway's sign-in schemes, not the controller's")
 	require.Equal(t, card.SecurityRequirements, agentCard.SecurityRequirements)
+}
+
+func TestAgentCardKeepsTheAgentsProviderIconAndDocumentation(t *testing.T) {
+	srv, _ := serve(t, &fakeAgents{})
+	status, body := getAgentCard(t, srv, agentCardPath, clientToken)
+	require.Equal(t, http.StatusOK, status)
+	agentCard := decodeCard(t, body)
+	require.Equal(t, &a2a.AgentProvider{Org: "Example", URL: "https://example.com"}, agentCard.Provider)
+	require.Equal(t, "https://example.com/icons/export-agent.png", agentCard.IconURL)
+	require.Equal(t, "https://example.com/docs/export-agent", agentCard.DocumentationURL)
 }
 
 func TestAgentCardKeepsTheConfiguredPublicOriginAndPath(t *testing.T) {

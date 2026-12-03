@@ -89,9 +89,9 @@ See the [metadata contract](a2a-metadata-contract.md) for top-level key validati
 
 ## Extensions
 
-The extensions an A2A client requests with the `A2A-Extensions` header are requested on the
-agent's call too, next to kagent's HITL extension, which the gateway always requests. The
-agent runtime decides which extensions it activates. Request metadata stays bound for
+The extensions an A2A client requests with the `A2A-Extensions` header, and only those, are
+requested on the agent's call: the gateway adds none of its own. The agent runtime decides
+which extensions it activates. Request metadata stays bound for
 MCP `_meta` and always gets its key validation, including when an extension with the
 same name is requested. An extension's URI-keyed data can travel in message or part
 metadata; the gateway does not forward that metadata to MCP.
@@ -184,7 +184,8 @@ muster's page.
   step, the client sends the same message again, with the same `messageId`: agent-manager
   starts one Session per message id, and muster's decision applies to that retry.
 - **During a turn.** The agent runtime relays muster's URL elicitation as kagent's HITL
-  extension: the task stops at `TASK_STATE_INPUT_REQUIRED`, and its status message carries
+  extension, for a client that requests `https://kagent.dev/extensions/hitl/v1`: the task
+  stops at `TASK_STATE_INPUT_REQUIRED`, and its status message carries
   a `url_elicitation_request` (`id`, `server`, `message`, `url`, `elicitation_id`) under
   `https://kagent.dev/extensions/hitl/v1` in its metadata. The text part also carries the
   URL. The client answers the task with a `url_elicitation_response` (`accept` or
@@ -213,12 +214,12 @@ needs the platform token, like the endpoint itself. An agent the caller may not 
 an agent that does not exist both answer 404.
 
 The gateway reads the agent's card from the kagent controller as the caller and keeps
-its `name`, `description`, `version`, `skills`, default input and output modes and
-extensions. Streaming follows the agent's capabilities; the gateway provides an extended
+its `name`, `description`, `version`, `skills`, default input and output modes,
+extensions, and its `provider`, `iconUrl` and `documentationUrl` when it has them. Streaming follows the agent's capabilities; the gateway provides an extended
 card and no push notification configuration. It replaces the interfaces with the
 agent's JSON-RPC endpoint on the gateway, `<publicUrl>/a2a/<address>`, and
 the security schemes with the gateway's (below), and drops the controller's signatures,
-provider and icon: the card names nothing behind the gateway. A card is reused for one
+which no longer match the card. A card is reused for one
 minute; whether the caller may use the agent is checked on every read. An agent without
 A2A skills ([kagent-dev/kagent#3804](https://github.com/kagent-dev/kagent/issues/3804)) gets
 one skill with its name and description, tagged `agent`, since a card needs at least one.

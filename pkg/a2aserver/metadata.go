@@ -9,6 +9,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aext"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+
+	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 )
 
 // mcpMetadataKey is the MCP _meta key syntax: an optional prefix of
@@ -63,8 +65,19 @@ func reservedMCPPrefix(key string) bool {
 	return len(labels) > 1 && (strings.EqualFold(labels[1], "modelcontextprotocol") || strings.EqualFold(labels[1], "mcp"))
 }
 
+// clientExtensionsInterceptor marks every call as made for the A2A client,
+// so the agent is asked for the client's extensions only.
+type clientExtensionsInterceptor struct {
+	a2asrv.PassthroughCallInterceptor
+}
+
+func (*clientExtensionsInterceptor) Before(ctx context.Context, _ *a2asrv.CallContext, _ *a2asrv.Request) (context.Context, any, error) {
+	return pkga2a.WithClientExtensions(ctx), nil, nil
+}
+
 // NewRequestHandler validates request metadata and propagates it with the
-// extensions the caller requests (A2A-Extensions) to the agent.
+// extensions the caller requests (A2A-Extensions), and only those, to the
+// agent.
 func NewRequestHandler(handler *Handler) a2asrv.RequestHandler {
 	return newRequestHandler(handler)
 }
@@ -72,7 +85,7 @@ func NewRequestHandler(handler *Handler) a2asrv.RequestHandler {
 // newRequestHandler is NewRequestHandler with first run before its own
 // interceptors.
 func newRequestHandler(handler *Handler, first ...a2asrv.CallInterceptor) a2asrv.RequestHandler {
-	interceptors := append(first, &mcpRequestMetadataInterceptor{}, a2aext.NewServerPropagator(&a2aext.ServerPropagatorConfig{
+	interceptors := append(first, &clientExtensionsInterceptor{}, &mcpRequestMetadataInterceptor{}, a2aext.NewServerPropagator(&a2aext.ServerPropagatorConfig{
 		MetadataPredicate: func(context.Context, string) bool { return true },
 		HeaderPredicate:   func(_ context.Context, key string) bool { return strings.EqualFold(key, a2a.SvcParamExtensions) },
 	}))
