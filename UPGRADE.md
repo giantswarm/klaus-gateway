@@ -9,7 +9,7 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next - the A2A server offers platform and public agents
+## 4.21.0 - the A2A server offers platform and public agents
 
 The A2A server now addresses every agent agent-manager can start: `<agent>` for an agent of
 the platform namespace (`a2a.namespace`, the default agent among them) and
@@ -29,7 +29,7 @@ that reads kagent's typed approval and sign-in payloads requests
 the client as the URL in the text part. The agent cards keep the agent's `provider`,
 `iconUrl` and `documentationUrl` when the agent's card has them.
 
-## Next - public agents start with agent-manager v4.2.0-rc.2 or later
+## 4.21.0 - public agents start with agent-manager v4.2.0-rc.2 or later
 
 The roster lists the agents of every organization's public namespace
 (`agent-platform.giantswarm.io/space: public`) for every person, and their start sends
@@ -40,7 +40,7 @@ agent-manager starts a Session of that agent for a member who tries; the gateway
 to it, and the Session stays until the controller ends it. That Slack thread keeps the request
 id of the start, so after the upgrade the person starts the public agent in a new thread.
 
-## Next - drain Slack inboxes before downgrading
+## 4.21.0 - drain Slack inboxes before downgrading
 
 Conversation messages waiting for a turn are stored in the routing row's `held.inbox`.
 Before downgrading to a version without inbox support, stop new Slack input and let every
