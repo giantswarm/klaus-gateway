@@ -183,7 +183,7 @@ thread to exactly one session:
    in agent-manager's own words.
 
    **An organization's public Agent.** An Agent of an organization's public namespace
-   (`agent-platform.giantswarm.io/space: public`; Slack offers it, the A2A server does not) is
+   (`agent-platform.giantswarm.io/space: public`; Slack and the A2A server offer it) is
    started by the organization's name and
    `public: true` (`organization`, `public`, `name`), which agent-manager v4.2.0-rc.2 and later
    take. `list_organizations` names no public namespace and lists only the person's own

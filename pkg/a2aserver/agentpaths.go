@@ -28,12 +28,13 @@ func agentURL(base, tenant string) string {
 }
 
 // NewAgentPaths serves each agent under prefix (the A2A server's endpoint
-// path with a trailing slash), addressed as <organization>/<agent>:
+// path with a trailing slash), at its address (Handler.tenant): <agent>,
+// <organization>/<agent> or <organization>/public/<agent>.
 //
-//   - POST <prefix><organization>/<agent>: A2A JSON-RPC for that agent. A
-//     request's tenant, when set, must name the same agent.
-//   - GET <prefix><organization>/<agent>/.well-known/agent-card.json: the
-//     agent's own Agent Card.
+//   - POST <prefix><address>: A2A JSON-RPC for that agent. A request's
+//     tenant, when set, must name the same agent.
+//   - GET <prefix><address>/.well-known/agent-card.json: the agent's own
+//     Agent Card.
 //
 // An agent the caller may not use is not found, the same as one that does
 // not exist. Callers wrap the handler in the Authenticator.
@@ -44,23 +45,9 @@ func NewAgentPaths(handler *Handler, prefix string) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		parts := strings.Split(rest, "/")
-		switch {
-		case len(parts) == 2 || (len(parts) == 3 && parts[2] == ""):
-			tenant, ok := agentTenant(parts[0], parts[1])
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			if r.Method != http.MethodPost {
-				w.Header().Set("Allow", http.MethodPost)
-				http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-				return
-			}
-			a2asrv.NewJSONRPCHandler(newRequestHandler(handler, &pathTenant{tenant: tenant})).ServeHTTP(w, r)
-		case len(parts) == 4 && "/"+parts[2]+"/"+parts[3] == a2asrv.WellKnownAgentCardPath:
-			tenant, ok := agentTenant(parts[0], parts[1])
-			if !ok {
+		if tenant, card := strings.CutSuffix("/"+rest, a2asrv.WellKnownAgentCardPath); card {
+			tenant = strings.TrimPrefix(tenant, "/")
+			if !validTenant(tenant) {
 				http.NotFound(w, r)
 				return
 			}
@@ -70,17 +57,20 @@ func NewAgentPaths(handler *Handler, prefix string) http.Handler {
 				return
 			}
 			handler.serveAgentCard(w, r, tenant)
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		tenant := strings.TrimSuffix(rest, "/")
+		if !validTenant(tenant) {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		a2asrv.NewJSONRPCHandler(newRequestHandler(handler, &pathTenant{tenant: tenant})).ServeHTTP(w, r)
 	})
-}
-
-func agentTenant(organization, agent string) (string, bool) {
-	if organization == "" || agent == "" {
-		return "", false
-	}
-	return organization + "/" + agent, true
 }
 
 // pathTenant makes the agent the URL names the request's tenant, refusing a

@@ -9,6 +9,19 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next - the A2A server offers platform and public agents
+
+The A2A server now addresses every agent agent-manager can start: `<agent>` for an agent of
+the platform namespace (`a2a.namespace`, the default agent among them) and
+`<organization>/public/<agent>` for an agent of an organization's public namespace, beside
+`<organization>/<agent>` (docs/a2a-server.md, "Addresses"). Which of them an application's
+identity reaches is its RBAC. With agent-platform's default `tenants.platform.users`
+(`system:authenticated`), every identity whose token the Kubernetes API accepts, an
+application acting as itself included, may use the platform namespace's agents and every
+public namespace's agents. Before enabling the A2A server for applications, set
+`tenants.platform.users` to the identity provider's group of the installation's people.
+Public agents need agent-manager v4.2.0-rc.2 or later (below).
+
 ## Next - public agents start with agent-manager v4.2.0-rc.2 or later
 
 The roster lists the agents of every organization's public namespace

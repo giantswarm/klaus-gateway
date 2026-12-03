@@ -23,8 +23,8 @@ endpoints. agentgateway's routes, rendered by agent-platform, send them to the g
 | Path | What |
 |---|---|
 | `GET /.well-known/agent-card.json` | Public server card: the `/a2a` interface and one security scheme per trusted issuer, any one of which is enough. Needs no token. |
-| `POST /a2a/<organization>/<agent>` | A2A JSON-RPC for one agent. A request's `tenant`, when set, must be `<organization>/<agent>`; another is refused with `-32602` (invalid params). |
-| `GET /a2a/<organization>/<agent>/.well-known/agent-card.json` | The agent's own Agent Card (see [Agent Card](#agent-card)). |
+| `POST /a2a/<address>` | A2A JSON-RPC for one agent at its [address](#addresses). A request's `tenant`, when set, must be the same address; another is refused with `-32602` (invalid params). |
+| `GET /a2a/<address>/.well-known/agent-card.json` | The agent's own Agent Card (see [Agent Card](#agent-card)). |
 | `POST /a2a` | A2A JSON-RPC for every agent, each addressed by its `tenant`. `GetExtendedAgentCard` with that tenant returns the agent's card. There is no tenantless extended card or agent directory. |
 
 Every path under `/a2a` needs `Authorization: Bearer <platform token>`. The body is read
@@ -35,11 +35,25 @@ with 413 before it is read as JSON.
 Every call must send `A2A-Version: 1.0`: a call without it is an A2A 0.3 call (A2A 1.0
 section 3.6.2) and is refused with `-32009` (version not supported).
 
-An agent is addressed as `<organization>/<agent>`, by its endpoint's path or by the A2A
-`tenant`. Only agents of an organization are offered; an unknown or unoffered agent is
-refused with the same error. An agent of an organization's public namespace
-([kagent-a2a.md](kagent-a2a.md), "An organization's public Agent") is not offered: it would
-have the address of the organization's own agent of its name.
+### Addresses
+
+An agent is addressed by its endpoint's path or by the A2A `tenant`, the way agent-manager's
+`start_session` names it:
+
+| Address | Agent | agent-manager names it by |
+|---|---|---|
+| `<agent>` | an agent of the platform namespace (`a2a.namespace`) | `name` |
+| `<organization>/<agent>` | an organization's own agent | `organization`, `name` |
+| `<organization>/public/<agent>` | an agent of the organization's public namespace ([kagent-a2a.md](kagent-a2a.md), "An organization's public Agent") | `organization`, `public: true`, `name` |
+
+An address names no namespace. A tenant of another shape is refused with `-32602` (invalid
+params). The agents offered are those the roster lists for the caller, listed with the
+caller's token, so which agents a caller reaches and which cards it reads follow its RBAC.
+Not offered: an agent outside the platform namespace and every organization, an agent of an
+organization whose name more than one organization has, and an agent that cannot run. An
+unknown agent, an agent not offered and an agent the caller may not use are refused with the
+same error.
+
 A message without a context id starts a platform Session, and the Session id is the
 context id of every later message. A message with a task id continues that task's
 Session: the gateway reads the task as the caller and uses its context id. A context
@@ -192,7 +206,7 @@ Who can complete a step:
 
 ## Agent Card
 
-Each agent has its own Agent Card at `/a2a/<organization>/<agent>/.well-known/agent-card.json`.
+Each agent has its own Agent Card at `/a2a/<address>/.well-known/agent-card.json`.
 A2A 1.0.1 has one well-known card per host (section 8.2), so these are pre-configured
 card URLs (section 8): an application is given the URL of the agent it uses. Reading one
 needs the platform token, like the endpoint itself. An agent the caller may not use and
@@ -202,7 +216,7 @@ The gateway reads the agent's card from the kagent controller as the caller and 
 its `name`, `description`, `version`, `skills`, default input and output modes and
 extensions. Streaming follows the agent's capabilities; the gateway provides an extended
 card and no push notification configuration. It replaces the interfaces with the
-agent's JSON-RPC endpoint on the gateway, `<publicUrl>/a2a/<organization>/<agent>`, and
+agent's JSON-RPC endpoint on the gateway, `<publicUrl>/a2a/<address>`, and
 the security schemes with the gateway's (below), and drops the controller's signatures,
 provider and icon: the card names nothing behind the gateway. A card is reused for one
 minute; whether the caller may use the agent is checked on every read. An agent without

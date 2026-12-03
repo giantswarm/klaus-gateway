@@ -23,8 +23,9 @@ import (
 // a2aServerPath is where the A2A server is served.
 const a2aServerPath = "/a2a"
 
-// mountA2AServer serves the A2A server and its Agent Card.
-func mountA2AServer(_ context.Context, cfg config.A2AServerConfig, agents a2aserver.Agents, organizations pkga2a.OrganizationNames, r chi.Router, logger *slog.Logger) error {
+// mountA2AServer serves the A2A server and its Agent Card. The agents of
+// platformNamespace are addressed by their name alone.
+func mountA2AServer(_ context.Context, cfg config.A2AServerConfig, agents a2aserver.Agents, organizations pkga2a.OrganizationNames, platformNamespace string, r chi.Router, logger *slog.Logger) error {
 	if organizations == nil {
 		return fmt.Errorf("A2A clients address agents by organization: the gateway needs its Kubernetes client to read the organization namespaces")
 	}
@@ -48,7 +49,7 @@ func mountA2AServer(_ context.Context, cfg config.A2AServerConfig, agents a2aser
 		Realm:            "klaus-gateway",
 		Logger:           logger,
 	}
-	server := &a2aserver.Handler{Agents: agents, Card: card, Organizations: organizations, Logger: logger}
+	server := &a2aserver.Handler{Agents: agents, Card: card, Organizations: organizations, PlatformNamespace: platformNamespace, Logger: logger}
 	r.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card))
 	r.Handle(a2aServerPath, auth.Middleware(a2asrv.NewJSONRPCHandler(a2aserver.NewRequestHandler(server))))
 	r.Handle(a2aServerPath+"/*", auth.Middleware(a2aserver.NewAgentPaths(server, a2aServerPath+"/")))

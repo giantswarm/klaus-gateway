@@ -43,7 +43,7 @@ func TestPublicChainNeverReadsAnUnauthenticatedBody(t *testing.T) {
 	}
 	logger := slog.New(slog.DiscardHandler)
 	public := chi.NewRouter()
-	require.NoError(t, mountA2AServer(t.Context(), cfg, noAgents{}, noOrganizations{}, public, logger))
+	require.NoError(t, mountA2AServer(t.Context(), cfg, noAgents{}, noOrganizations{}, "kagent", public, logger))
 	handler := server.New(server.Options{Logger: logger, Public: public}).PublicHandler()
 
 	for _, path := range []string{"/a2a", "/a2a/acme/billing"} {

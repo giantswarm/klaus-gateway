@@ -198,6 +198,45 @@ func TestAgentCardOfAnAgentTheCallerMayNotUseIsNotFound(t *testing.T) {
 	require.Equal(t, unknown, body, "the controller's refusal reads like an unknown agent")
 }
 
+// Every address shape has its card and endpoint, and the card's interface is
+// the endpoint at the same address.
+func TestEveryAddressHasItsCardAndEndpoint(t *testing.T) {
+	for address, ref := range map[string]string{
+		"default-agent":      "kagent/default-agent",
+		"acme/export-agent":  agentRef,
+		"acme/public/helper": "public-agents-acme/helper",
+	} {
+		t.Run(address, func(t *testing.T) {
+			agents := &fakeAgents{}
+			srv, _ := serve(t, agents)
+			status, body := getAgentCard(t, srv, "/a2a/"+address+"/.well-known/agent-card.json", clientToken)
+			require.Equal(t, http.StatusOK, status)
+			agentCard := decodeCard(t, body)
+			require.Equal(t, srv.URL+"/a2a/"+address, agentCard.SupportedInterfaces[0].URL)
+
+			c, err := a2aclient.NewFromCard(t.Context(), agentCard, a2aclient.WithJSONRPCTransport(&http.Client{Transport: bearerTransport{token: clientToken}}))
+			require.NoError(t, err)
+			_, err = c.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
+			require.NoError(t, err)
+			require.Contains(t, agents.refs, ref)
+		})
+	}
+}
+
+func TestMalformedAgentPathsAreNotFound(t *testing.T) {
+	agents := &fakeAgents{}
+	srv, _ := serve(t, agents)
+	for _, path := range []string{
+		"/a2a/.well-known/agent-card.json",
+		"/a2a/acme/team/export-agent/.well-known/agent-card.json",
+		"/a2a/acme/public/helper/x/.well-known/agent-card.json",
+	} {
+		status, _ := getAgentCard(t, srv, path, clientToken)
+		require.Equal(t, http.StatusNotFound, status, path)
+	}
+	require.Zero(t, agents.cardReads)
+}
+
 func TestAgentCardNeedsAToken(t *testing.T) {
 	agents := &fakeAgents{}
 	srv, _ := serve(t, agents)
