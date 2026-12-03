@@ -22,7 +22,7 @@ or `helm/`. Add a line when a review finds a new one.
   out. It leaves the inbox atomically with its A2A task record, or once dispatch is done with it
   (parked, refused), in the write that keeps what dispatch parked of it; one that cannot be
   queued because five messages wait already, or that waited 24 hours, is answered privately.
-  Failed admission returns HTTP 503 or leaves the Socket Mode envelope unacknowledged, and
+  Failed preparation returns HTTP 503 or leaves the Socket Mode envelope unacknowledged, and
   releases both dedup reservations so a retry can store it. Notices are best effort. A command word is answered after the acknowledgement, and a `stop` or
   `mute` that rejects an open approval card is queued after it too: a crash in between leaves
   the card open (#528).
@@ -155,11 +155,27 @@ or `helm/`. Add a line when a review finds a new one.
   adapter's memory keeps the row's `inbox`, and an inbox write keeps the rest of the row's `held`
   as it is: the inbox is written before Slack is answered, also before the start-up restore has
   read the row back (#528).
+- **Delivery deduplication records acceptance, not execution.** The `event_id` and the
+  message's (channel, ts) are reserved as `store.DedupRecord` entries for 5 s. Successful
+  preparation before acknowledgement sets `Accepted` and retains the keys for two hours,
+  covering Slack's [default delivery window](https://docs.slack.dev/apis/events-api/#delayed-events-retry).
+  Delayed Events is not enabled by the app manifest; enabling that optional Slack setting
+  requires longer retention to cover its hourly retries for 24 hours.
+  Failed preparation releases its reservations; another delivery waits within its inbound
+  deadline for the outcome. Valkey decides whether a stored key is live using server-side
+  expiry, independent of the reading pod's clock. A dedup store failure bypasses further
+  deduplication for that delivery with a warning; durable inbox insertion must still succeed.
+  This is best-effort deduplication: an outage, expired reservation or crash between an
+  acknowledgement and its command's execution can still duplicate or lose that command (#649).
 - **The Slack chart runs one replica with Recreate.** Turn ownership and prompts remain
   process-local. Inboxes drain after restoration; overlapping gateways are unsupported.
   Valkey `Store.Update` uses
   compare-and-set to preserve concurrent row changes, but does not grant turn ownership.
-  Durable deduplication and a turn lease are required before multiple Slack replicas are safe.
+  A turn lease is required before multiple Slack replicas are safe (#647). State that stays
+  per pod on purpose, because losing it costs a repeated notice or a cache miss: sign-in card
+  anchors (`signInPrompted`, `signInDMs`, `signInNotices`, `sessionConnects`), open
+  authorization modals, usage totals, the inspect tool logs, Session titles, the once-per-window
+  notice throttles and the email and display-name caches.
   Shutdown leaves queued input for recovery on durable stores; the memory store drains until
   exit. Delivery is not exactly once: acceptance of a remote A2A task and its local journal
   cannot be one transaction, so a crash between them can replay input (#528).

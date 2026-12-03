@@ -227,6 +227,7 @@ func newTestAdapter(t *testing.T) (*Adapter, *fakeSlackServer) {
 		Logger:  slog.New(slog.DiscardHandler),
 	}
 	a.gw = newMemoryRecorder()
+	t.Cleanup(func() { require.NoError(t, a.Stop(context.WithoutCancel(t.Context()))) })
 	return a, srv
 }
 

@@ -1,7 +1,7 @@
 // Package bolt provides a bbolt-backed implementation of routing.Store.
 // Entries survive process restarts; one bucket ("routes") holds the
 // canonicalised key -> JSON-encoded entry mapping, a second ("reviews") the
-// team-review records by id.
+// team-review records by id, a third ("dedup") delivery deduplication records by key.
 package bolt
 
 import (
@@ -23,6 +23,7 @@ const EvictionInterval = time.Minute
 var (
 	bucketName    = []byte("routes")
 	reviewsBucket = []byte("reviews")
+	dedupBucket   = []byte("dedup")
 )
 
 // Store is a bbolt-backed routing store.
@@ -41,7 +42,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("open bolt %s: %w", path, err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketName, reviewsBucket} {
+		for _, name := range [][]byte{bucketName, reviewsBucket, dedupBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -211,6 +212,36 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 	return found, err
 }
 
+// UpdateDedup atomically updates a delivery record, deleting expired records.
+func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(dedupBucket)
+		now := time.Now()
+		var a store.DedupRecord
+		found := false
+		if v := b.Get([]byte(key)); v != nil {
+			if err := json.Unmarshal(v, &a); err != nil {
+				return err
+			}
+			found = !a.Expired(now)
+		}
+		if !found {
+			a = store.DedupRecord{}
+		}
+		if !mutate(&a, found) {
+			return nil
+		}
+		if a.Expired(now) {
+			return b.Delete([]byte(key))
+		}
+		buf, err := json.Marshal(a)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(key), buf)
+	})
+}
+
 // Close stops the eviction goroutine and closes the database.
 func (s *Store) Close() error {
 	s.stopOnce.Do(func() {
@@ -234,7 +265,7 @@ func (s *Store) evictLoop() {
 	}
 }
 
-// evict scans both buckets and deletes expired entries and reviews.
+// evict deletes expired records from every bucket.
 func (s *Store) evict() error {
 	now := time.Now()
 	expiredEntry := func(v []byte) (bool, error) {
@@ -247,17 +278,26 @@ func (s *Store) evict() error {
 		err := json.Unmarshal(v, &r)
 		return r.Expired(now), err
 	}
+	expiredDedup := func(v []byte) (bool, error) {
+		var a store.DedupRecord
+		err := json.Unmarshal(v, &a)
+		return a.Expired(now), err
+	}
 	if err := s.evictBucket(bucketName, expiredEntry); err != nil {
 		return err
 	}
-	return s.evictBucket(reviewsBucket, expiredReview)
+	if err := s.evictBucket(reviewsBucket, expiredReview); err != nil {
+		return err
+	}
+	return s.evictBucket(dedupBucket, expiredDedup)
 }
 
 // evictBucket deletes the keys of bucket whose value expired reports stale.
 func (s *Store) evictBucket(bucket []byte, expired func(v []byte) (bool, error)) error {
-	var toDelete [][]byte
-	if err := s.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucket).ForEach(func(k, v []byte) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		var toDelete [][]byte
+		b := tx.Bucket(bucket)
+		if err := b.ForEach(func(k, v []byte) error {
 			stale, err := expired(v)
 			if err != nil {
 				return err
@@ -268,15 +308,9 @@ func (s *Store) evictBucket(bucket []byte, expired func(v []byte) (bool, error))
 				toDelete = append(toDelete, kc)
 			}
 			return nil
-		})
-	}); err != nil {
-		return err
-	}
-	if len(toDelete) == 0 {
-		return nil
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bucket)
+		}); err != nil {
+			return err
+		}
 		for _, k := range toDelete {
 			if err := b.Delete(k); err != nil {
 				return err

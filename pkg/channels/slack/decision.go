@@ -462,7 +462,7 @@ func (a *Adapter) handleDecisionAnswerSubmission(ctx context.Context, payload in
 // message of the bot's own is looked up, so every other message costs no
 // store read here; the app_mention twin of a reply that mentions the bot is
 // consumed with it.
-func (a *Adapter) answerDecisionReply(ctx context.Context, inner slackInnerEvent, admission *inboundAdmission) (func(context.Context), bool, error) {
+func (a *Adapter) answerDecisionReply(ctx context.Context, inner slackInnerEvent, dedup *inboundDedup) (func(context.Context), bool, error) {
 	if (inner.Type != evtMessage && inner.Type != evtAppMention) || inner.ThreadTS == "" || inner.ThreadTS == inner.TS ||
 		inner.BotID != "" || inner.User == "" || !routableSubtype(inner.SubType) ||
 		inner.ParentUserID == "" || inner.ParentUserID != a.botID(ctx) {
@@ -477,7 +477,7 @@ func (a *Adapter) answerDecisionReply(ctx context.Context, inner slackInnerEvent
 	if !found || (rv.Decision == nil && rv.Conversation == nil) {
 		return nil, false, nil
 	}
-	if duplicate, err := admission.reserve(ctx, messageDedupKey(inner.Channel, inner.TS)); duplicate || err != nil {
+	if duplicate, err := dedup.reserve(ctx, messageDedupKey(inner.Channel, inner.TS)); duplicate || err != nil {
 		return nil, true, err
 	}
 	if rv.Conversation != nil {

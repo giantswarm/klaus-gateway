@@ -73,7 +73,7 @@ func (h *eventsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ev.receivedAt = time.Now()
 		next, err = h.adapter.handleInbound(r.Context(), ev, env.EventID)
 		if err != nil {
-			h.logger.Warn("slack: event admission failed", "event_id", env.EventID, "error", err)
+			h.logger.Warn("slack: event preparation failed", "event_id", env.EventID, "error", err)
 			http.Error(w, "event could not be stored", http.StatusServiceUnavailable)
 			return
 		}
@@ -121,8 +121,3 @@ type eventEnvelope struct {
 	EventID   string           `json:"event_id,omitempty"`
 	Event     *slackInnerEvent `json:"event,omitempty"`
 }
-
-// seenEventTTL bounds how long delivered event IDs are remembered for dedup.
-// Slack redelivers within roughly an hour at most; entries past the TTL are
-// swept opportunistically on insert.
-const seenEventTTL = time.Hour

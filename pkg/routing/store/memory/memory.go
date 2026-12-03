@@ -20,6 +20,7 @@ type Store struct {
 	mu      sync.RWMutex
 	data    map[string]store.Entry
 	reviews map[string]store.Review
+	dedup   map[string]store.DedupRecord
 	now     func() time.Time
 
 	evictOnce sync.Once
@@ -32,6 +33,7 @@ func New() *Store {
 	return &Store{
 		data:      make(map[string]store.Entry),
 		reviews:   make(map[string]store.Review),
+		dedup:     make(map[string]store.DedupRecord),
 		now:       time.Now,
 		stopEvict: make(chan struct{}),
 		evictDone: make(chan struct{}),
@@ -136,6 +138,29 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 	return true, nil
 }
 
+// UpdateDedup atomically updates a delivery record, deleting expired records.
+func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	s.mu.Lock()
+	now := s.now()
+	a, found := s.dedup[key]
+	if found && a.Expired(now) {
+		a, found = store.DedupRecord{}, false
+	}
+	changed := mutate(&a, found)
+	if changed {
+		if a.Expired(now) {
+			delete(s.dedup, key)
+		} else {
+			s.dedup[key] = a
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		s.evictOnce.Do(s.startEvict)
+	}
+	return nil
+}
+
 // Close stops the eviction goroutine and releases resources.
 func (s *Store) Close() error {
 	select {
@@ -181,6 +206,11 @@ func (s *Store) evict() {
 	for id, r := range s.reviews {
 		if r.Expired(now) {
 			delete(s.reviews, id)
+		}
+	}
+	for key, a := range s.dedup {
+		if a.Expired(now) {
+			delete(s.dedup, key)
 		}
 	}
 }

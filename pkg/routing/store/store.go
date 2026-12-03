@@ -463,8 +463,35 @@ type ReviewStore interface {
 	UpdateReview(ctx context.Context, id string, mutate func(r *Review) bool) (found bool, err error)
 }
 
-// Store is the routing-table backend, and the review store with it: one
-// durable state for the gateway.
+// DedupRecord tracks an inbound delivery by its event ID or message key.
+// This is application state, not a protocol authorization decision.
+type DedupRecord struct {
+	// Holder identifies the delivery holding the reservation; empty once accepted.
+	Holder string `json:"holder,omitempty"`
+	// Accepted means preparation before acknowledgement succeeded, not execution.
+	Accepted bool `json:"accepted,omitempty"`
+	// ExpiresAt ends the reservation or the accepted delivery's retention.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Expired reports whether the record has expired; the zero record is expired.
+func (a DedupRecord) Expired(now time.Time) bool {
+	return !now.Before(a.ExpiresAt)
+}
+
+// DedupStore keeps delivery reservations and accepted delivery markers by key.
+type DedupStore interface {
+	// UpdateDedup applies mutate to the record at key, the zero
+	// DedupRecord when none is live, and writes the result when mutate
+	// returns true; a record mutate leaves expired is removed. The
+	// read-modify-write is atomic against every other writer of the key,
+	// replicas included, as Update's is: mutate may run more than once and
+	// must derive what it reports from the record it is given.
+	UpdateDedup(ctx context.Context, key string, mutate func(record *DedupRecord, found bool) bool) error
+}
+
+// Store is the routing-table backend, and the review and deduplication stores
+// with it: one durable state for the gateway.
 type Store interface {
 	Get(ctx context.Context, k Key) (Entry, bool, error)
 	List(ctx context.Context) ([]KeyEntry, error)
@@ -478,5 +505,6 @@ type Store interface {
 	// given. A backend that keeps losing that race fails with ErrConflict.
 	Update(ctx context.Context, k Key, mutate func(e *Entry, found bool) bool) error
 	ReviewStore
+	DedupStore
 	Close() error
 }
