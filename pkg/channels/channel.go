@@ -57,7 +57,8 @@ type Gateway interface {
 	// could not be told.
 	SessionResumable(ctx context.Context, msg InboundMessage) (exists, checked bool)
 	// ResetSession deletes the thread's Session, so the next message
-	// starts a fresh one; it reports whether one was deleted.
+	// starts a fresh one under a new request id; it reports whether one was
+	// deleted.
 	ResetSession(ctx context.Context, msg InboundMessage) (bool, error)
 
 	// ThreadRecord and UpdateThreadRecord read and read-modify-write the

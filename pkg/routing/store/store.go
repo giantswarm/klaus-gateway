@@ -157,9 +157,12 @@ type Entry struct {
 	// agent-manager answers it with a Session of another Agent (one older than
 	// v4.2.0-rc.2 drops public): the controller keeps that request id for that
 	// Session, so the next start takes the generation after it, a request id of
-	// its own. A base no start spent has no entry and starts under the base
-	// id itself. Kept across a rebind, a reset and the end of a conversation;
-	// it goes when the store drops the row.
+	// its own. The binding's request id is spent the same way when its Session
+	// is deleted (a reset, or a Session the controller no longer has): the
+	// controller keeps a deleted Session's request id too. A base no start
+	// spent has no entry and starts under the base id itself. Kept across a
+	// rebind, a reset and the end of a conversation; it goes when the store
+	// drops the row.
 	RequestGenerations map[string]int `json:"request_generations,omitempty"`
 	// Initiator is the user whose mention launched the thread, and Granted the
 	// users that initiator allowed into it. Written by the channel adapter:

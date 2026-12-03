@@ -129,8 +129,8 @@ thread to exactly one session:
    organization's Agent, `organization`, `name`, see below), the
    `requestId` = the gateway's synthesized context id (a SHA-256 hex over `channel,
    channelID, "", threadID, agentRef`, followed by the workspace's namespace and name when the
-   thread chose one; after a start an older agent-manager spent, a later generation of it,
-   below) and the `sessionName`, for a thread that chose a workspace the
+   thread chose one; after a start an older agent-manager spent, or after the thread's Session
+   was deleted, a later generation of it, below) and the `sessionName`, for a thread that chose a workspace the
    `workspaceGrant` `authorize_workspace` answered the initiator (a Session keyed to a
    workspace is never started without it), `noWorkspace: true` for every other (agent-manager
    would otherwise start it in the Agent's default workspace, which the gateway chooses itself,
@@ -211,8 +211,10 @@ thread to exactly one session:
    and the thread's next start of that Agent and workspace takes the next generation: the
    SHA-256 hex over the base request id and the generation, both length-prefixed. After
    agent-manager's upgrade the same thread starts the public Agent. Each try before the upgrade
-   spends one more request id, and leaves one more such Session for the sweep. Every other
-   start keeps the base request id, so no thread without such a refusal changes its Session.
+   spends one more request id, and leaves one more such Session for the sweep. A Session
+   deleted from under the thread's binding spends its request id the same way ("Starting fresh
+   and resets", below). Every other start keeps the base request id, so no thread without such
+   a refusal or a deleted Session changes its Session.
    The record survives a gateway restart on the bolt and Valkey stores, a rebind, a reset and
    the end of the conversation, and goes when the store drops the row (twice the thread's
    lifetime). A refusal by gateway 4.21.0, which kept
@@ -269,6 +271,20 @@ same way, and so is the corrupt-session recovery (`ResetSession`, which also cal
 `resume`, `share`, `instance_creator`, `workspace`) rather than the whole row: the thread keeps its agent,
 and any channel-owned facts on the row survive (a Slack thread's initiator and grants), so the
 next turn creates a fresh session.
+
+The controller keeps the request id of a Session deleted on request, and refuses a start under
+it (kagent's `request_id belongs to a deleted Session`, agent-manager's `conflict`), and
+nothing releases it: kagent's sweeps release only the request ids of the Sessions they delete
+themselves. So the write that clears
+the binding also records the deleted Session's request id as spent, as for a start an older
+agent-manager spent (`request_generations`, above): the base request id of the binding's own
+agent and workspace moves to its next generation, and the thread's next start of that agent
+takes it and gets a fresh Session, also after a gateway restart on the bolt and Valkey stores.
+Another agent of the thread keeps its request id and its session. Two cases have no such
+record, and their starts of that agent stay refused, as the agent being unavailable, so the
+person starts a new thread: a thread whose Session a gateway reset, or found deleted, before
+it recorded this (`UPGRADE.md`), and a thread silent for so long that the store dropped its row
+(twice the thread's lifetime), whose next start takes the base request id again.
 
 **Shares.** A granted collaborator's turn reaches the initiator's session through a read-write
 `SessionShare` the gateway mints under the creator's token (`CreateSessionShare`, with `ttl` =

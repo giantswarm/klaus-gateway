@@ -203,9 +203,10 @@ creates one, which a turn that switches agents does mid-thread.
   fields keep their stored names (`agent_instance_id`, `instance_creator`,
   the share's `instance_id`): they hold the Session's id and creator.
 - A collaborator's turn that finds the session's history corrupt deletes the
-  session through the share, the same recovery an initiator's turn runs;
-  without the share or the creator's token the reset is refused and the
-  thread is told to start a new one.
+  session through the share, the same recovery an initiator's turn runs, and
+  the thread's next turn starts a fresh session (below); without the share or
+  the creator's token the reset is refused and the thread is told to start a
+  new one.
 - **A Session the controller will not share takes its owner's turns only.** kagent's
   `CreateSessionShare` (1.11.1 and later) refuses a share of a Session whose Agent's Harness
   may run code a turn leaves behind (every runtime but `kagent`), or whose Agent is gone,
@@ -222,9 +223,11 @@ creates one, which a turn that switches agents does mid-thread.
   the initiator.
 - **When the session is gone.** Two cases clear only the binding fields of the row;
   the thread keeps its agent, its initiator and its grants, and the next turn creates
-  a fresh session. A session the controller no longer has is found by the resume
-  check that runs on the first reply this process sees in a thread: that reply gets
-  the starting-fresh notice ("The earlier conversation in this thread was not found, so the
+  a fresh session under a new request id: the controller keeps a deleted session's
+  request id and refuses a start under it, so the same write records it as spent
+  (`request_generations`, [kagent-a2a.md](kagent-a2a.md)). A session the controller
+  no longer has is found by the resume check that runs on the first reply this process
+  sees in a thread: that reply gets the starting-fresh notice ("The earlier conversation in this thread was not found, so the
   agent starts fresh."), and a loss found in the middle of a conversation posts no
   notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
   instead — "An earlier interrupted turn corrupted this conversation's history … I've
