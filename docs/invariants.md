@@ -155,11 +155,22 @@ or `helm/`. Add a line when a review finds a new one.
   adapter's memory keeps the row's `inbox`, and an inbox write keeps the rest of the row's `held`
   as it is: the inbox is written before Slack is answered, also before the start-up restore has
   read the row back (#528).
+- **An event runs once across processes through its admission in the store.** The event_id
+  and the message's (channel, ts) are each reserved as a `store.Admission`: held by one
+  admission for 5 s, admitted for an hour once it succeeded, released when it failed. A delivery
+  that finds its key held waits for the holder's outcome; one that finds it admitted is a
+  duplicate. A store that fails lets the delivery through: a duplicate turn is better than a
+  dropped message. A lease is read against the reading pod's clock, so pods whose clocks drift
+  apart by more than its 5 s can both admit one event (#649).
 - **The Slack chart runs one replica with Recreate.** Turn ownership and prompts remain
   process-local. Inboxes drain after restoration; overlapping gateways are unsupported.
   Valkey `Store.Update` uses
   compare-and-set to preserve concurrent row changes, but does not grant turn ownership.
-  Durable deduplication and a turn lease are required before multiple Slack replicas are safe.
+  A turn lease is required before multiple Slack replicas are safe (#647). State that stays
+  per pod on purpose, because losing it costs a repeated notice or a cache miss: sign-in card
+  anchors (`signInPrompted`, `signInDMs`, `signInNotices`, `sessionConnects`), open
+  authorization modals, usage totals, the inspect tool logs, Session titles, the once-per-window
+  notice throttles and the email and display-name caches.
   Shutdown leaves queued input for recovery on durable stores; the memory store drains until
   exit. Delivery is not exactly once: acceptance of a remote A2A task and its local journal
   cannot be one transaction, so a crash between them can replay input (#528).

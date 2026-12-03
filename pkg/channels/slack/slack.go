@@ -22,6 +22,7 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/auth/musterlink"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 	"github.com/giantswarm/klaus-gateway/pkg/workspaces"
 )
 
@@ -145,6 +146,11 @@ type Adapter struct {
 	// process (valkey, bolt) a review survives a restart. Nil keeps them in
 	// process memory, as --store=memory does.
 	Reviews store.ReviewStore
+	// Admissions keeps the admissions of inbound events, by which a
+	// redelivered event, or the twin of a message, runs once: the gateway's
+	// routing store, so processes sharing a valkey store dedup each other's
+	// deliveries. Nil keeps them in process memory, as --store=memory does.
+	Admissions store.AdmissionStore
 	// RefusalWindow is how long one egress refusal notice covers its agent
 	// and destination; zero is DefaultRefusalWindow.
 	RefusalWindow time.Duration
@@ -313,10 +319,10 @@ type Adapter struct {
 	inboxMu sync.Mutex
 	inboxes map[store.Key]*inboxState
 
-	// reviewsMu guards memReviews, the in-process review store used when
-	// Reviews is nil (see reviews in teamreview.go).
-	reviewsMu  sync.Mutex
-	memReviews store.ReviewStore
+	// memStoreMu guards memStore, the in-process store that stands in for
+	// Reviews and Admissions when they are nil (see localStore).
+	memStoreMu sync.Mutex
+	memStore   *memory.Store
 
 	emailMu    sync.Mutex
 	emailCache map[string]emailEntry // Slack user ID -> resolved email
@@ -326,10 +332,6 @@ type Adapter struct {
 	// distinct author rather than one per message.
 	displayNameMu sync.Mutex
 	displayNames  map[string]ttlEntry[string] // Slack user ID -> display name
-
-	seenEventsMu      sync.Mutex
-	seenEvents        map[string]time.Time // event and message keys to dedup expiry
-	pendingAdmissions map[string]*inboundAdmission
 
 	botIDMu     sync.Mutex
 	botUserID   string // this bot's own Slack user ID (auth.test), cached; "" until resolved
@@ -447,6 +449,18 @@ const maxParkedPerThread = 5
 // (the paused A2A task has long been resumable by nobody) and is swept on the
 // next store.
 const pendingTTL = 24 * time.Hour
+
+// localStore is the in-process store an adapter given no Reviews or
+// Admissions (tests, a gateway without a store) keeps them in, so they live
+// for the life of the process as on --store=memory.
+func (a *Adapter) localStore() *memory.Store {
+	a.memStoreMu.Lock()
+	defer a.memStoreMu.Unlock()
+	if a.memStore == nil {
+		a.memStore = memory.New()
+	}
+	return a.memStore
+}
 
 // Start wires the Gateway facade and initialises the chosen connection mode.
 // No event is taken before Open.

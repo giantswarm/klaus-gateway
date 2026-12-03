@@ -463,8 +463,41 @@ type ReviewStore interface {
 	UpdateReview(ctx context.Context, id string, mutate func(r *Review) bool) (found bool, err error)
 }
 
-// Store is the routing-table backend, and the review store with it: one
-// durable state for the gateway.
+// Admission is the store's record of one inbound event's admission, by the
+// key a channel adapter dedups the event on (Slack's event_id, or the
+// channel and timestamp of the message it carries). Processes sharing the
+// store read it to run an event once, whichever process receives it: one
+// admission holds the key while it admits the event, and the key stays
+// admitted after that, so a delivery that finds it admitted is a duplicate.
+type Admission struct {
+	// Holder names the admission that holds the key; "" once admitted.
+	Holder string `json:"holder,omitempty"`
+	// Admitted is set once an admission of the event succeeded.
+	Admitted bool `json:"admitted,omitempty"`
+	// Until is when the record lapses: a holder's lease ends, or an
+	// admitted key stops guarding against duplicates.
+	Until time.Time `json:"until"`
+}
+
+// Lapsed reports whether the record no longer holds at now; the zero
+// Admission has lapsed.
+func (a Admission) Lapsed(now time.Time) bool {
+	return !now.Before(a.Until)
+}
+
+// AdmissionStore keeps the admissions of inbound events by key.
+type AdmissionStore interface {
+	// UpdateAdmission applies mutate to the admission at key, the zero
+	// Admission when none is live, and writes the result when mutate
+	// returns true; an admission mutate leaves lapsed is removed. The
+	// read-modify-write is atomic against every other writer of the key,
+	// replicas included, as Update's is: mutate may run more than once and
+	// must derive what it reports from the admission it is given.
+	UpdateAdmission(ctx context.Context, key string, mutate func(a *Admission, found bool) bool) error
+}
+
+// Store is the routing-table backend, and the review and admission stores
+// with it: one durable state for the gateway.
 type Store interface {
 	Get(ctx context.Context, k Key) (Entry, bool, error)
 	List(ctx context.Context) ([]KeyEntry, error)
@@ -478,5 +511,6 @@ type Store interface {
 	// given. A backend that keeps losing that race fails with ErrConflict.
 	Update(ctx context.Context, k Key, mutate func(e *Entry, found bool) bool) error
 	ReviewStore
+	AdmissionStore
 	Close() error
 }

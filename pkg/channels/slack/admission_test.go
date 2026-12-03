@@ -3,6 +3,7 @@ package slack
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
 type unavailableAdmission struct{ channels.Gateway }
@@ -156,17 +158,40 @@ func TestAdmissionFailureRemainsRetryable(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Len(t, adapter.heldOf("100.000", entry.Held).Inbox, 1)
-			require.Empty(t, adapter.pendingAdmissions)
+			admission, found := readAdmission(t, adapter, "event-1")
+			require.Equal(t, retryID == "event-1", found, "the failed admission released its event key")
+			require.True(t, !found || admission.Admitted)
 		})
 	}
+}
+
+// readAdmission returns the admission at key in the adapter's admission
+// store without writing it.
+func readAdmission(t *testing.T, adapter *Adapter, key string) (store.Admission, bool) {
+	t.Helper()
+	var got store.Admission
+	var found bool
+	require.NoError(t, adapter.admissions().UpdateAdmission(t.Context(), key, func(a *store.Admission, ok bool) bool {
+		got, found = *a, ok
+		return false
+	}))
+	return got, found
+}
+
+// synctestAdapter is an adapter whose admission store lives in the calling
+// synctest bubble and is closed with it.
+func synctestAdapter(t *testing.T) *Adapter {
+	t.Helper()
+	admissions := memory.New()
+	t.Cleanup(func() { _ = admissions.Close() })
+	return &Adapter{Admissions: admissions, Logger: slog.New(slog.DiscardHandler)}
 }
 
 func TestAdmissionConcurrentDuplicateWaitsForOutcome(t *testing.T) {
 	for _, committed := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			adapter := &Adapter{}
-			first := &inboundAdmission{adapter: adapter, done: make(chan struct{})}
-			second := &inboundAdmission{adapter: adapter, done: make(chan struct{})}
+			adapter := synctestAdapter(t)
+			first, second := newInboundAdmission(adapter), newInboundAdmission(adapter)
 			duplicate, err := first.reserve(t.Context(), messageDedupKey("C1", "1.1"))
 			require.NoError(t, err)
 			require.False(t, duplicate)
@@ -184,26 +209,25 @@ func TestAdmissionConcurrentDuplicateWaitsForOutcome(t *testing.T) {
 				t.Fatal("a pending delivery was treated as successful")
 			default:
 			}
-			first.finish(committed)
+			first.finish(t.Context(), committed)
 			require.Equal(t, committed, <-result)
-			second.finish(false)
+			second.finish(t.Context(), false)
 		})
 	}
 }
 
 func TestAdmissionPendingDuplicateHasBoundedWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		adapter := &Adapter{}
-		first := &inboundAdmission{adapter: adapter, done: make(chan struct{})}
-		second := &inboundAdmission{adapter: adapter, done: make(chan struct{})}
+		adapter := synctestAdapter(t)
+		first, second := newInboundAdmission(adapter), newInboundAdmission(adapter)
 		_, err := first.reserve(t.Context(), "event")
 		require.NoError(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), inboundAdmissionTimeout)
 		defer cancel()
 		_, err = second.reserve(ctx, "event")
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		first.finish(false)
-		second.finish(false)
+		first.finish(t.Context(), false)
+		second.finish(t.Context(), false)
 	})
 }
 
@@ -220,4 +244,21 @@ func TestInboxSchedulerSeparatesChannels(t *testing.T) {
 	require.True(t, adapter.settleInbox(first, time.Time{}))
 	require.Equal(t, "100.002", adapter.queuedRunning(second))
 	require.True(t, adapter.settleInbox(second, time.Time{}))
+}
+
+// failingAdmissions is an admission store whose every update fails: Valkey
+// down.
+type failingAdmissions struct{}
+
+func (failingAdmissions) UpdateAdmission(context.Context, string, func(*store.Admission, bool) bool) error {
+	return errors.New("valkey: dial tcp: connection refused")
+}
+
+func TestAdmissionStoreFailureLetsDeliveryThrough(t *testing.T) {
+	adapter := &Adapter{Admissions: failingAdmissions{}, Logger: slog.New(slog.DiscardHandler)}
+	admission := newInboundAdmission(adapter)
+	duplicate, err := admission.reserve(t.Context(), "event")
+	require.NoError(t, err)
+	require.False(t, duplicate, "a duplicate turn is better than a dropped message")
+	require.Empty(t, admission.keys, "a key the store did not take is not this admission's to finish")
 }

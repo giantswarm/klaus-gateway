@@ -1,7 +1,8 @@
 // Package valkey provides a Valkey-backed implementation of store.Store: one
 // key per routing entry, the JSON-encoded entry as its value, the entry's TTL
-// as the key's expiry; team reviews the same way under their own prefix, their
-// updates a compare-and-set so replicas cannot both claim one review. It is
+// as the key's expiry; team reviews and the admissions of inbound events the
+// same way under their own prefixes, their updates a compare-and-set so
+// replicas cannot both claim one review or both admit one event. It is
 // the store installations run: the platform already operates a Valkey for
 // muster's token store, so the routing table shares it and survives a gateway
 // restart without a volume or API-server access.
@@ -45,9 +46,11 @@ const (
 	minExpiry = time.Millisecond
 
 	// routeSuffix is the last segment of the default routing prefix; the
-	// review prefix is derived by swapping it (see Store.reviewPrefix).
+	// review and admission prefixes are derived by swapping it (see
+	// Store.reviewPrefix).
 	routeSuffix       = "route:"
 	reviewSuffix      = "review:"
+	admissionSuffix   = "admission:"
 	maxUpdateAttempts = 32
 )
 
@@ -94,6 +97,9 @@ type Store struct {
 	// with them. It sits next to the routing keys, not under them, so the
 	// routing SCAN never reads a review.
 	reviewPrefix string
+	// admissionPrefix namespaces the admission keys, derived from KeyPrefix
+	// as reviewPrefix is, with "admission:".
+	admissionPrefix string
 
 	mu     sync.Mutex
 	client valkeygo.Client
@@ -118,9 +124,11 @@ func New(opts Options) (*Store, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = DefaultTimeout
 	}
+	base := strings.TrimSuffix(opts.KeyPrefix, routeSuffix)
 	return &Store{
-		opts:         opts,
-		reviewPrefix: strings.TrimSuffix(opts.KeyPrefix, routeSuffix) + reviewSuffix,
+		opts:            opts,
+		reviewPrefix:    base + reviewSuffix,
+		admissionPrefix: base + admissionSuffix,
 	}, nil
 }
 
@@ -375,6 +383,49 @@ func decodeReview(raw []byte, now time.Time) (store.Review, bool, error) {
 	return r, true, nil
 }
 
+// UpdateAdmission applies mutate to the admission at key and writes the
+// result as a compare-and-set on its bytes (compareAndSet), what is left of
+// its Until as the key's expiry: of two processes taking one key, one
+// writes and the other re-reads it held. An admission mutate leaves lapsed
+// removes the key.
+func (s *Store) UpdateAdmission(ctx context.Context, key string, mutate func(a *store.Admission, found bool) bool) error {
+	c, err := s.conn()
+	if err != nil {
+		return err
+	}
+	return s.compareAndSet(ctx, c, s.admissionKey(key), func(raw []byte) ([]byte, time.Duration, bool, error) {
+		now := time.Now()
+		a, found, err := decodeAdmission(raw, now)
+		if err != nil || !mutate(&a, found) {
+			return nil, 0, false, err
+		}
+		if a.Lapsed(now) {
+			return nil, 0, true, nil
+		}
+		buf, err := json.Marshal(a)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("valkey: encode admission: %w", err)
+		}
+		return buf, max(a.Until.Sub(now), minExpiry), true, nil
+	})
+}
+
+// decodeAdmission decodes the value of an admission key; a nil raw (no key)
+// and an admission that has lapsed are the zero Admission, not found.
+func decodeAdmission(raw []byte, now time.Time) (store.Admission, bool, error) {
+	if raw == nil {
+		return store.Admission{}, false, nil
+	}
+	var a store.Admission
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return store.Admission{}, false, fmt.Errorf("valkey: decode admission: %w", err)
+	}
+	if a.Lapsed(now) {
+		return store.Admission{}, false, nil
+	}
+	return a, true, nil
+}
+
 // Ping checks the connection; the readiness probe uses it instead of List.
 func (s *Store) Ping(ctx context.Context) error {
 	c, err := s.conn()
@@ -402,6 +453,8 @@ func (s *Store) Close() error {
 func (s *Store) key(k store.Key) string { return s.opts.KeyPrefix + k.String() }
 
 func (s *Store) reviewKey(id string) string { return s.reviewPrefix + id }
+
+func (s *Store) admissionKey(key string) string { return s.admissionPrefix + key }
 
 // conn returns the client, dialing on first use. A failed dial is not
 // remembered: the next call tries again.

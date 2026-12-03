@@ -1,7 +1,8 @@
 // Package bolt provides a bbolt-backed implementation of routing.Store.
 // Entries survive process restarts; one bucket ("routes") holds the
 // canonicalised key -> JSON-encoded entry mapping, a second ("reviews") the
-// team-review records by id.
+// team-review records by id, a third ("admissions") the admissions of inbound
+// events by key.
 package bolt
 
 import (
@@ -21,8 +22,9 @@ import (
 const EvictionInterval = time.Minute
 
 var (
-	bucketName    = []byte("routes")
-	reviewsBucket = []byte("reviews")
+	bucketName       = []byte("routes")
+	reviewsBucket    = []byte("reviews")
+	admissionsBucket = []byte("admissions")
 )
 
 // Store is a bbolt-backed routing store.
@@ -41,7 +43,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("open bolt %s: %w", path, err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketName, reviewsBucket} {
+		for _, name := range [][]byte{bucketName, reviewsBucket, admissionsBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -211,6 +213,38 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 	return found, err
 }
 
+// UpdateAdmission applies mutate to the admission at key inside one write
+// transaction, so no two writers interleave. A lapsed admission is absent,
+// and one mutate leaves lapsed is removed.
+func (s *Store) UpdateAdmission(_ context.Context, key string, mutate func(a *store.Admission, found bool) bool) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(admissionsBucket)
+		now := time.Now()
+		var a store.Admission
+		found := false
+		if v := b.Get([]byte(key)); v != nil {
+			if err := json.Unmarshal(v, &a); err != nil {
+				return err
+			}
+			found = !a.Lapsed(now)
+		}
+		if !found {
+			a = store.Admission{}
+		}
+		if !mutate(&a, found) {
+			return nil
+		}
+		if a.Lapsed(now) {
+			return b.Delete([]byte(key))
+		}
+		buf, err := json.Marshal(a)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(key), buf)
+	})
+}
+
 // Close stops the eviction goroutine and closes the database.
 func (s *Store) Close() error {
 	s.stopOnce.Do(func() {
@@ -234,7 +268,8 @@ func (s *Store) evictLoop() {
 	}
 }
 
-// evict scans both buckets and deletes expired entries and reviews.
+// evict scans every bucket and deletes expired entries and reviews and
+// lapsed admissions.
 func (s *Store) evict() error {
 	now := time.Now()
 	expiredEntry := func(v []byte) (bool, error) {
@@ -247,10 +282,18 @@ func (s *Store) evict() error {
 		err := json.Unmarshal(v, &r)
 		return r.Expired(now), err
 	}
+	lapsedAdmission := func(v []byte) (bool, error) {
+		var a store.Admission
+		err := json.Unmarshal(v, &a)
+		return a.Lapsed(now), err
+	}
 	if err := s.evictBucket(bucketName, expiredEntry); err != nil {
 		return err
 	}
-	return s.evictBucket(reviewsBucket, expiredReview)
+	if err := s.evictBucket(reviewsBucket, expiredReview); err != nil {
+		return err
+	}
+	return s.evictBucket(admissionsBucket, lapsedAdmission)
 }
 
 // evictBucket deletes the keys of bucket whose value expired reports stale.

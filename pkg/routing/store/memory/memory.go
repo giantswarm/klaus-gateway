@@ -17,10 +17,11 @@ const EvictionInterval = time.Minute
 
 // Store is a concurrency-safe in-memory routing store with TTL eviction.
 type Store struct {
-	mu      sync.RWMutex
-	data    map[string]store.Entry
-	reviews map[string]store.Review
-	now     func() time.Time
+	mu         sync.RWMutex
+	data       map[string]store.Entry
+	reviews    map[string]store.Review
+	admissions map[string]store.Admission
+	now        func() time.Time
 
 	evictOnce sync.Once
 	stopEvict chan struct{}
@@ -30,11 +31,12 @@ type Store struct {
 // New returns an empty Store.
 func New() *Store {
 	return &Store{
-		data:      make(map[string]store.Entry),
-		reviews:   make(map[string]store.Review),
-		now:       time.Now,
-		stopEvict: make(chan struct{}),
-		evictDone: make(chan struct{}),
+		data:       make(map[string]store.Entry),
+		reviews:    make(map[string]store.Review),
+		admissions: make(map[string]store.Admission),
+		now:        time.Now,
+		stopEvict:  make(chan struct{}),
+		evictDone:  make(chan struct{}),
 	}
 }
 
@@ -136,6 +138,31 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 	return true, nil
 }
 
+// UpdateAdmission applies mutate to the admission at key under the store's
+// lock, so no two writers interleave. A lapsed admission is absent, and one
+// mutate leaves lapsed is removed.
+func (s *Store) UpdateAdmission(_ context.Context, key string, mutate func(a *store.Admission, found bool) bool) error {
+	s.mu.Lock()
+	now := s.now()
+	a, found := s.admissions[key]
+	if found && a.Lapsed(now) {
+		a, found = store.Admission{}, false
+	}
+	changed := mutate(&a, found)
+	if changed {
+		if a.Lapsed(now) {
+			delete(s.admissions, key)
+		} else {
+			s.admissions[key] = a
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		s.evictOnce.Do(s.startEvict)
+	}
+	return nil
+}
+
 // Close stops the eviction goroutine and releases resources.
 func (s *Store) Close() error {
 	select {
@@ -181,6 +208,11 @@ func (s *Store) evict() {
 	for id, r := range s.reviews {
 		if r.Expired(now) {
 			delete(s.reviews, id)
+		}
+	}
+	for key, a := range s.admissions {
+		if a.Lapsed(now) {
+			delete(s.admissions, key)
 		}
 	}
 }

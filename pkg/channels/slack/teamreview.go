@@ -17,7 +17,6 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
-	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
 // The team review is the prompt kind a manager posts into a team's channel
@@ -971,19 +970,12 @@ func (a *Adapter) linkedSubject(slackUser string) string {
 // --- review records: one atomic update of the store's record per transition ---
 
 // reviews returns the store the review records live in: Adapter.Reviews, the
-// gateway's store, or — for an adapter given none (tests, a gateway without a
-// store) — an in-process memory store, so the records live for the life of
-// the process as on --store=memory.
+// gateway's store, or localStore for an adapter given none.
 func (a *Adapter) reviews() store.ReviewStore {
 	if a.Reviews != nil {
 		return a.Reviews
 	}
-	a.reviewsMu.Lock()
-	defer a.reviewsMu.Unlock()
-	if a.memReviews == nil {
-		a.memReviews = memory.New()
-	}
-	return a.memReviews
+	return a.localStore()
 }
 
 // claimTeamReview marks the review as being decided by user, as one atomic

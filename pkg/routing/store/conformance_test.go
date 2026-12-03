@@ -366,6 +366,37 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.Equal(t, fmt.Sprintf("U%02d", winners[0]), got.DecidedBy)
 	})
 
+	t.Run("admission-round-trip-and-lapse", func(t *testing.T) {
+		s := factory(t)
+		ctx := t.Context()
+		held := store.Admission{Holder: "h1", Until: time.Now().Add(time.Hour)}
+		require.NoError(t, s.UpdateAdmission(ctx, "Ev1", func(a *store.Admission, found bool) bool {
+			require.False(t, found)
+			require.Zero(t, *a)
+			*a = held
+			return true
+		}))
+		got, found := readAdmission(t, s, "Ev1")
+		require.True(t, found)
+		require.Equal(t, held.Holder, got.Holder)
+		require.False(t, got.Admitted)
+		require.WithinDuration(t, held.Until, got.Until, time.Millisecond)
+
+		require.NoError(t, s.UpdateAdmission(ctx, "Ev1", func(a *store.Admission, _ bool) bool {
+			*a = store.Admission{}
+			return true
+		}))
+		_, found = readAdmission(t, s, "Ev1")
+		require.False(t, found, "an admission written lapsed is removed")
+
+		require.NoError(t, s.UpdateAdmission(ctx, "Ev2", func(a *store.Admission, _ bool) bool {
+			*a = store.Admission{Admitted: true, Until: time.Now().Add(-time.Second)}
+			return true
+		}))
+		_, found = readAdmission(t, s, "Ev2")
+		require.False(t, found, "a lapsed admission is absent")
+	})
+
 	t.Run("ttl-expired-filtered", func(t *testing.T) {
 		s := factory(t)
 		ctx := context.Background()
@@ -466,6 +497,44 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		require.Equal(t, "U0", got.Initiator)
 	})
 
+	t.Run("admission-taken-once-under-contention", func(t *testing.T) {
+		// Every holder on either store tries to take one key at once; the
+		// stored holder is the arbiter and exactly one take lands.
+		first, second := factory(t)
+		ctx := t.Context()
+		const perStore = 16
+		stores := []store.Store{first, second}
+		var wg sync.WaitGroup
+		wins := make([]bool, perStore*len(stores))
+		errs := make([]error, len(wins))
+		for i := range wins {
+			s := stores[i%len(stores)]
+			holder := fmt.Sprintf("h%02d", i)
+			wg.Go(func() {
+				errs[i] = s.UpdateAdmission(ctx, "Ev1", func(a *store.Admission, found bool) bool {
+					wins[i] = !found
+					if found {
+						return false
+					}
+					*a = store.Admission{Holder: holder, Until: time.Now().Add(time.Hour)}
+					return true
+				})
+			})
+		}
+		wg.Wait()
+		var winners []int
+		for i := range wins {
+			require.NoError(t, errs[i])
+			if wins[i] {
+				winners = append(winners, i)
+			}
+		}
+		require.Len(t, winners, 1, "one holder takes the key, every other one finds it held")
+		got, found := readAdmission(t, second, "Ev1")
+		require.True(t, found)
+		require.Equal(t, fmt.Sprintf("h%02d", winners[0]), got.Holder)
+	})
+
 	t.Run("update-of-an-expired-row-under-contention", func(t *testing.T) {
 		first, second := factory(t)
 		ctx := t.Context()
@@ -477,6 +546,18 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		require.True(t, ok)
 		require.ElementsMatch(t, granted, got.Granted, "the writers that started the row over kept each other's grants")
 	})
+}
+
+// readAdmission returns the admission at key without writing it.
+func readAdmission(t *testing.T, s store.Store, key string) (store.Admission, bool) {
+	t.Helper()
+	var got store.Admission
+	var found bool
+	require.NoError(t, s.UpdateAdmission(t.Context(), key, func(a *store.Admission, ok bool) bool {
+		got, found = *a, ok
+		return false
+	}))
+	return got, found
 }
 
 // appendGrantsConcurrently has 16 writers on each store append their own

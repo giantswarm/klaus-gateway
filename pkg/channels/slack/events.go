@@ -121,8 +121,3 @@ type eventEnvelope struct {
 	EventID   string           `json:"event_id,omitempty"`
 	Event     *slackInnerEvent `json:"event,omitempty"`
 }
-
-// seenEventTTL bounds how long delivered event IDs are remembered for dedup.
-// Slack redelivers within roughly an hour at most; entries past the TTL are
-// swept opportunistically on insert.
-const seenEventTTL = time.Hour

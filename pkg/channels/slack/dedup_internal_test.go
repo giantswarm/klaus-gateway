@@ -7,10 +7,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
+	valkeystore "github.com/giantswarm/klaus-gateway/pkg/routing/store/valkey"
 )
 
 // A mention inside a channel thread is delivered as both app_mention and
@@ -56,6 +61,51 @@ func TestHandleInbound_CrossEventTypeTwinDeduped(t *testing.T) {
 	next.TS = "201.000"
 	handleNow(t.Context(), a, next, "Ev-next")
 	require.Equal(t, 2, gw.sendCount())
+}
+
+// Two adapters sharing one store are two gateway replicas. A command word
+// is answered without writing the thread's row, so only the admission store
+// tells a retry on the other replica from a new message: Slack retries the
+// event there, and it is answered once (klaus-gateway#649).
+func TestHandleInbound_RetryAcrossReplicasDeduped(t *testing.T) {
+	for name, stores := range map[string]func(t *testing.T) (store.AdmissionStore, store.AdmissionStore){
+		"memory": func(t *testing.T) (store.AdmissionStore, store.AdmissionStore) {
+			s := memory.New()
+			t.Cleanup(func() { _ = s.Close() })
+			return s, s
+		},
+		"valkey": func(t *testing.T) (store.AdmissionStore, store.AdmissionStore) {
+			server := miniredis.RunT(t)
+			return newValkeyStore(t, server.Addr()), newValkeyStore(t, server.Addr())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, srv := newTestAdapter(t)
+			b := &Adapter{APIBase: a.APIBase, Secrets: a.Secrets, Logger: a.Logger}
+			b.gw = a.gw
+			a.Admissions, b.Admissions = stores(t)
+			for _, replica := range []*Adapter{a, b} {
+				replica.OBO = identOBO{}
+				replica.started.Store(true)
+			}
+			mention := slackInnerEvent{
+				Type: evtAppMention, Channel: "C1", TS: "9.100", ThreadTS: "T9",
+				User: "U1", Text: "<@UBOT> login",
+			}
+			handleNow(t.Context(), a, mention, "Ev1")
+			require.Equal(t, int32(1), srv.ephemerals.Load(), "the first delivery is answered")
+			handleNow(t.Context(), b, mention, "Ev1")
+			require.Equal(t, int32(1), srv.ephemerals.Load(), "the retry on the other replica is not answered again")
+		})
+	}
+}
+
+func newValkeyStore(t *testing.T, addr string) *valkeystore.Store {
+	t.Helper()
+	s, err := valkeystore.New(valkeystore.Options{URL: addr, Timeout: time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
 }
 
 // handleNow runs one event through handleInbound and then, on this goroutine,
