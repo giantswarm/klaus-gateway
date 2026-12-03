@@ -508,8 +508,25 @@ func (c *Client) serviceCtx(ctx context.Context) (context.Context, error) {
 	return metadata.AppendToOutgoingContext(ctx, kv...), nil
 }
 
+type clientExtensionsKey struct{}
+
+// WithClientExtensions marks ctx as a call made for an A2A client, which
+// requests the extensions it implements itself (A2A-Extensions, forwarded by
+// the metadata propagator): the gateway then requests none of its own.
+func WithClientExtensions(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clientExtensionsKey{}, true)
+}
+
+// ClientExtensionsFromContext reports whether ctx is marked by
+// WithClientExtensions.
+func ClientExtensionsFromContext(ctx context.Context) bool {
+	marked, _ := ctx.Value(clientExtensionsKey{}).(bool)
+	return marked
+}
+
 // a2aCtx attaches the A2A service parameters of a call: the caller's bearer,
-// the share token ctx carries, and the HITL extension request. The gRPC
+// the share token ctx carries, and, unless an A2A client requests its own
+// (WithClientExtensions), the HITL extension the channels implement. The gRPC
 // transport carries them as metadata (keys lower-cased), so the extension
 // request lands as `a2a-extensions`.
 func (c *Client) a2aCtx(ctx context.Context) (context.Context, error) {
@@ -517,9 +534,9 @@ func (c *Client) a2aCtx(ctx context.Context) (context.Context, error) {
 	if err != nil {
 		return nil, err
 	}
-	params := a2aclient.ServiceParams{
-		"authorization":           {"Bearer " + token},
-		a2apkg.SvcParamExtensions: {HITLExtensionURI},
+	params := a2aclient.ServiceParams{"authorization": {"Bearer " + token}}
+	if !ClientExtensionsFromContext(ctx) {
+		params[a2apkg.SvcParamExtensions] = []string{HITLExtensionURI}
 	}
 	if share := ShareTokenFromContext(ctx); share != "" {
 		params[ShareTokenHeader] = []string{share}
@@ -774,8 +791,7 @@ func isMessageSizeLimit(err error) bool {
 }
 
 // metadataPropagator forwards the request metadata and the requested
-// extensions (A2A-Extensions) the server propagator recorded, next to the
-// HITL extension every call requests.
+// extensions (A2A-Extensions) the server propagator recorded.
 func metadataPropagator() a2aclient.CallInterceptor {
 	return a2aext.NewClientPropagator(&a2aext.ClientPropagatorConfig{
 		MetadataPredicate: func(context.Context, *a2apkg.AgentCard, string) bool { return true },

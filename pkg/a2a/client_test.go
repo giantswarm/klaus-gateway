@@ -1225,4 +1225,8 @@ func TestClientStreamPassesRequestMetadataAndRequestedExtensions(t *testing.T) {
 	}
 	require.Empty(t, fake.requestMetadata)
 	require.Equal(t, []string{pkga2a.HITLExtensionURI}, fake.requestExtensions, "a call without a caller requests HITL alone")
+	for _, err := range client.StreamWithConfig(pkga2a.WithClientExtensions(ctx), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{requested}, fake.requestExtensions, "an A2A client's call requests its own extensions only")
 }

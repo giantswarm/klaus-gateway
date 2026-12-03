@@ -340,7 +340,7 @@ func run(args []string) error {
 			"agent_manager_tools_prefix", cfg.A2A.AgentManagerToolsPrefix,
 		)
 		if cfg.A2AServer.Enabled {
-			if err := mountA2AServer(ctx, cfg.A2AServer, kagentClient, organizations, publicMux, logger); err != nil {
+			if err := mountA2AServer(ctx, cfg.A2AServer, kagentClient, organizations, cfg.A2A.Namespace, publicMux, logger); err != nil {
 				return fmt.Errorf("a2a server: %w", err)
 			}
 		}

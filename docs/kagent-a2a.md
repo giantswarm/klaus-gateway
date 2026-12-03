@@ -183,7 +183,7 @@ thread to exactly one session:
    in agent-manager's own words.
 
    **An organization's public Agent.** An Agent of an organization's public namespace
-   (`agent-platform.giantswarm.io/space: public`; Slack offers it, the A2A server does not) is
+   (`agent-platform.giantswarm.io/space: public`; Slack and the A2A server offer it) is
    started by the organization's name and
    `public: true` (`organization`, `public`, `name`), which agent-manager v4.2.0-rc.2 and later
    take. `list_organizations` names no public namespace and lists only the person's own
@@ -267,8 +267,9 @@ is in [channels-slack.md](channels-slack.md).
 A tool bound with `requireApproval: true` (and the agent's built-in `ask_user` question tool)
 pauses the task at `input-required`. The pause only carries a decidable request when the
 client asked for kagent's HITL extension, so the gateway requests
-`https://kagent.dev/extensions/hitl/v1` on every A2A call (the `A2A-Extensions` service
-parameter, gRPC metadata `a2a-extensions`). The paused task's status message then carries a
+`https://kagent.dev/extensions/hitl/v1` on every A2A call of a channel (the `A2A-Extensions`
+service parameter, gRPC metadata `a2a-extensions`). A call of the A2A server requests the
+extensions its client requests instead ([a2a-server.md](a2a-server.md), "Extensions"). The paused task's status message then carries a
 typed payload under the extension URI in its metadata:
 
 - `tool_approval_request` — `hint`, `tools[]` (`id`, `call_id`, `name`, `args`), optionally
