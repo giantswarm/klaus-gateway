@@ -26,13 +26,14 @@ type Agents interface {
 	StreamWithConfig(ctx context.Context, sessionID string, message *a2a.Message, configuration *a2a.SendMessageConfig) iter.Seq2[a2a.Event, error]
 	Subscribe(ctx context.Context, taskID a2a.TaskID) iter.Seq2[a2a.Event, error]
 	GetTaskWithHistory(ctx context.Context, taskID a2a.TaskID, historyLength *int) (*a2a.Task, error)
+	ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error)
 	CancelTask(ctx context.Context, taskID a2a.TaskID) (*a2a.Task, error)
 	// AgentCard is the Agent Card of the agent ctx names (pkga2a.WithAgentRef).
 	AgentCard(ctx context.Context) (*a2a.AgentCard, error)
 }
 
 // Handler serves the A2A protocol methods of the channel. Push notification
-// configs and task listing are not offered.
+// configs are not offered.
 type Handler struct {
 	Agents Agents
 	// Card supplies the public endpoint and security schemes for per-agent cards.
@@ -280,9 +281,22 @@ func (h *Handler) GetExtendedAgentCard(ctx context.Context, request *a2a.GetExte
 	return h.agentCard(ctx, request.Tenant)
 }
 
-// ListTasks is not offered.
-func (h *Handler) ListTasks(context.Context, *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
-	return nil, a2a.ErrUnsupportedOperation
+// ListTasks lists the tasks of the agent the caller may read: the agent
+// runtime answers for the caller's identity, so another caller's tasks are
+// never listed.
+func (h *Handler) ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
+	if req.HistoryLength != nil && *req.HistoryLength < 0 {
+		return nil, fmt.Errorf("%w: historyLength must be nonnegative", a2a.ErrInvalidParams)
+	}
+	ctx, _, err := h.agentContext(ctx, req.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	listed, err := h.Agents.ListTasks(ctx, req)
+	if err != nil {
+		return nil, h.refusal(ctx, "list tasks", err)
+	}
+	return listed, nil
 }
 
 // GetTaskPushConfig is not offered.

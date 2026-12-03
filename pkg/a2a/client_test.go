@@ -1230,3 +1230,24 @@ func TestClientStreamPassesRequestMetadataAndRequestedExtensions(t *testing.T) {
 	}
 	require.Equal(t, []string{requested}, fake.requestExtensions, "an A2A client's call requests its own extensions only")
 }
+
+// ListTasks asks the controller as the caller, for the Agent the context
+// names, with the caller's filters and page.
+func TestClient_ListTasksAsksForTheAgentsTasksAsTheCaller(t *testing.T) {
+	f := readyFake(t)
+	f.tasks["task-1"] = &a2apkg.Task{ID: "task-1", ContextID: sessionID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted}}
+	client := f.serve(t, pkga2a.Config{})
+
+	listed, err := client.ListTasks(asUser(t.Context(), userToken), &a2apkg.ListTasksRequest{Tenant: "acme/sre-agent", ContextID: sessionID, PageSize: 10, PageToken: "next"})
+	require.NoError(t, err)
+	require.Len(t, listed.Tasks, 1)
+	require.Equal(t, a2apkg.TaskID("task-1"), listed.Tasks[0].ID)
+	require.Equal(t, sreTenant, f.listRequest.GetTenant(), "the Agent is the tenant, not the caller's address")
+	require.Equal(t, sessionID, f.listRequest.GetContextId())
+	require.EqualValues(t, 10, f.listRequest.GetPageSize())
+	require.Equal(t, "next", f.listRequest.GetPageToken())
+	require.Equal(t, []string{"Bearer " + userToken}, f.lastMD("ListTasks").Get("authorization"))
+
+	_, err = client.ListTasks(asUser(t.Context(), "stranger-jwt"), &a2apkg.ListTasksRequest{ContextID: sessionID})
+	require.Error(t, err, "another caller's context is refused by the controller")
+}
