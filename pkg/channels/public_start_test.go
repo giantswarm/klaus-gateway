@@ -90,8 +90,8 @@ type startedSession struct{ id, agent string }
 // that keeps a start's request id, per caller, for the Session the start
 // created: the same request id gets that Session back for the same Agent and
 // is refused for any other, as kagent's create is. A Session deleted on
-// request keeps its request id too, and a start under it is refused: only
-// kagent's idle sweep or the Agent's deletion releases it. Until upgrade it
+// request keeps its request id too, and a start under it is refused: only the
+// Agent's deletion releases it. Until upgrade it
 // is an agent-manager older than v4.2.0-rc.2: it drops public and starts the
 // organization's own Agent of that name.
 type upgradingManager struct {
@@ -253,14 +253,14 @@ func TestSessionFor_APublicAgentStartsInTheThreadAnOlderAgentManagerRefused(t *t
 // kagent keeps the request id of a Session deleted on request and refuses a
 // start under it. A thread whose Session is gone, deleted by the gateway's
 // reset or from another surface, starts its next conversation with that agent
-// under a request id no earlier start used, also after a gateway restart.
-// Another agent of the thread keeps its request id and its Session, and the
-// thread's starts before the deletion key as every start did.
+// and workspace under a request id no earlier start used, also after a
+// gateway restart. Another agent of the thread keeps its request id and its
+// Session, and the thread's starts before the deletion key as every start did.
 func TestSessionFor_AThreadStartsAFreshSessionAfterItsSessionWasDeleted(t *testing.T) {
 	// printf '5:slack|2:C1|0:|9:1700.0001|12:kagent/other|' | shasum -a 256
 	const otherRequest = "dad878ae3314f28913f7093215f9a3ec22e3496f0395d4a013688db5208be244"
-	// printf '5:slack|2:C1|0:|9:1700.0001|13:kagent/worker|' | shasum -a 256
-	const workerRequest = "84393e8104d7c8645e2f4e69d95afc4613c1c8ebe488e0d64a4c382c0c9a654c"
+	// printf '5:slack|2:C1|0:|9:1700.0001|13:kagent/worker|6:kagent|9:klaus-dev|' | shasum -a 256
+	const workerRequest = "0226bb21c6dffaa630bfcf16123a80d25ff88f2f8bd01542eec7f0ecc97c97ec"
 	deletions := map[string]func(t *testing.T, gateway *channels.Facade, manager *upgradingManager, session string){
 		"reset": func(t *testing.T, gateway *channels.Facade, _ *upgradingManager, _ string) {
 			reset, err := gateway.ResetSession(t.Context(), slackMsg("resend"))
@@ -286,14 +286,16 @@ func TestSessionFor_AThreadStartsAFreshSessionAfterItsSessionWasDeleted(t *testi
 				before := reopen()
 				gateway := &channels.Facade{Agent: agent, Routes: before, ThreadTTL: channels.DefaultThreadTTL, Durable: true}
 				runTurn(t, gateway, other)
-				runTurn(t, gateway, slackMsg("you then"))
+				runTurn(t, gateway, withWorkspace(t, slackMsg("you then"), klausDev))
 				deleteSession(t, gateway, manager, agent.streamedOn[1])
 				require.NoError(t, before.Close())
 
 				after := reopen()
 				t.Cleanup(func() { _ = after.Close() })
 				gateway = &channels.Facade{Agent: agent, Routes: after, ThreadTTL: channels.DefaultThreadTTL, Durable: true}
-				runTurn(t, gateway, slackMsg("again"))
+				// The binding's workspace choice went with it: the thread chose it
+				// again.
+				runTurn(t, gateway, withWorkspace(t, slackMsg("again"), klausDev))
 				runTurn(t, gateway, other)
 
 				requests := manager.startRequests()

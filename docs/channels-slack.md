@@ -203,9 +203,10 @@ creates one, which a turn that switches agents does mid-thread.
   fields keep their stored names (`agent_instance_id`, `instance_creator`,
   the share's `instance_id`): they hold the Session's id and creator.
 - A collaborator's turn that finds the session's history corrupt deletes the
-  session through the share, the same recovery an initiator's turn runs;
-  without the share or the creator's token the reset is refused and the
-  thread is told to start a new one.
+  session through the share, the same recovery an initiator's turn runs, and
+  the thread's next turn starts a fresh session (below); without the share or
+  the creator's token the reset is refused and the thread is told to start a
+  new one.
 - **A Session the controller will not share takes its owner's turns only.** kagent's
   `CreateSessionShare` (1.11.1 and later) refuses a share of a Session whose Agent's Harness
   may run code a turn leaves behind (every runtime but `kagent`), or whose Agent is gone,

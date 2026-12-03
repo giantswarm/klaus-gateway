@@ -273,15 +273,18 @@ and any channel-owned facts on the row survive (a Slack thread's initiator and g
 next turn creates a fresh session.
 
 The controller keeps the request id of a Session deleted on request, and refuses a start under
-it (kagent's `request_id belongs to a deleted Session`, agent-manager's `conflict`): only its
-idle sweep or the Agent's deletion releases a Session's request id. So the write that clears
+it (kagent's `request_id belongs to a deleted Session`, agent-manager's `conflict`) until the
+Session's Agent is deleted: the idle sweep releases only the request ids of the Sessions it
+deletes itself. So the write that clears
 the binding also records the deleted Session's request id as spent, as for a start an older
 agent-manager spent (`request_generations`, above): the base request id of the binding's own
 agent and workspace moves to its next generation, and the thread's next start of that agent
 takes it and gets a fresh Session, also after a gateway restart on the bolt and Valkey stores.
-Another agent of the thread keeps its request id and its session. A thread whose Session a
-gateway older than 4.22.0 reset, or found deleted, has no such record: its starts of that agent
-stay refused, as the agent being unavailable, and the person starts a new thread.
+Another agent of the thread keeps its request id and its session. Two cases have no such
+record, and their starts of that agent stay refused, as the agent being unavailable, so the
+person starts a new thread: a thread whose Session a gateway reset, or found deleted, before
+it recorded this (`UPGRADE.md`), and a thread silent for so long that the store dropped its row
+(twice the thread's lifetime), whose next start takes the base request id again.
 
 **Shares.** A granted collaborator's turn reaches the initiator's session through a read-write
 `SessionShare` the gateway mints under the creator's token (`CreateSessionShare`, with `ttl` =
