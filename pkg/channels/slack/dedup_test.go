@@ -20,27 +20,27 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
-type unavailableAdmission struct{ channels.Gateway }
+type unavailableInbox struct{ channels.Gateway }
 
-func (g unavailableAdmission) UpdateThreadRecord(context.Context, string, string, string, func(*store.Entry, bool) bool) error {
+func (g unavailableInbox) UpdateThreadRecord(context.Context, string, string, string, func(*store.Entry, bool) bool) error {
 	return errors.New("store unavailable")
 }
 
-type switchableAdmission struct {
+type switchableInbox struct {
 	channels.Gateway
 	fail atomic.Bool
 }
 
-func (g *switchableAdmission) UpdateThreadRecord(ctx context.Context, channel, channelID, threadID string, mutate func(*store.Entry, bool) bool) error {
+func (g *switchableInbox) UpdateThreadRecord(ctx context.Context, channel, channelID, threadID string, mutate func(*store.Entry, bool) bool) error {
 	if g.fail.Load() {
 		return errors.New("store unavailable")
 	}
 	return g.Gateway.UpdateThreadRecord(ctx, channel, channelID, threadID, mutate)
 }
 
-func TestSocketAdmissionFailureIsNotAcknowledged(t *testing.T) {
-	adapter, _ := admissionHandler(t)
-	gateway := &switchableAdmission{Gateway: adapter.gw}
+func TestSocketPreparationFailureIsNotAcknowledged(t *testing.T) {
+	adapter, _ := inboundHandler(t)
+	gateway := &switchableInbox{Gateway: adapter.gw}
 	gateway.fail.Store(true)
 	adapter.gw = gateway
 	result := make(chan error, 1)
@@ -59,7 +59,7 @@ func TestSocketAdmissionFailureIsNotAcknowledged(t *testing.T) {
 			return
 		} //nolint:staticcheck
 		if !strings.Contains(acknowledgement, "marker") {
-			result <- errors.New("failed admission was acknowledged")
+			result <- errors.New("failed dedup was acknowledged")
 			return
 		}
 		gateway.fail.Store(false)
@@ -124,7 +124,7 @@ func TestQueuedInputDoesNotConsumeAnotherChannelsPrompt(t *testing.T) {
 	}
 }
 
-func admissionHandler(t *testing.T) (*Adapter, *eventsHandler) {
+func inboundHandler(t *testing.T) (*Adapter, *eventsHandler) {
 	t.Helper()
 	adapter, _ := newTestAdapter(t)
 	require.NoError(t, adapter.gw.UpdateThreadRecord(t.Context(), ChannelName, "D1", "100.000", func(entry *store.Entry, _ bool) bool {
@@ -135,7 +135,7 @@ func admissionHandler(t *testing.T) (*Adapter, *eventsHandler) {
 	return adapter, &eventsHandler{signingSecret: "test-secret", adapter: adapter, logger: adapter.Logger}
 }
 
-func deliverAdmission(t *testing.T, handler *eventsHandler, eventID string) int {
+func deliverInbound(t *testing.T, handler *eventsHandler, eventID string) int {
 	t.Helper()
 	body := []byte(`{"type":"event_callback","event_id":"` + eventID + `","event":{"type":"message","channel_type":"im","channel":"D1","user":"U1","text":"queued input","ts":"100.001","thread_ts":"100.000"}}`)
 	request := httptest.NewRequest(http.MethodPost, "/channels/slack/events", strings.NewReader(string(body)))
@@ -145,53 +145,49 @@ func deliverAdmission(t *testing.T, handler *eventsHandler, eventID string) int 
 	return response.Code
 }
 
-func TestAdmissionFailureRemainsRetryable(t *testing.T) {
+func TestDedupFailureRemainsRetryable(t *testing.T) {
 	for _, retryID := range []string{"event-1", "event-twin"} {
 		t.Run(retryID, func(t *testing.T) {
-			adapter, handler := admissionHandler(t)
+			adapter, handler := inboundHandler(t)
 			gateway := adapter.gw
-			adapter.gw = unavailableAdmission{gateway}
-			require.Equal(t, http.StatusServiceUnavailable, deliverAdmission(t, handler, "event-1"))
+			adapter.gw = unavailableInbox{gateway}
+			require.Equal(t, http.StatusServiceUnavailable, deliverInbound(t, handler, "event-1"))
 			adapter.gw = gateway
-			require.Equal(t, http.StatusOK, deliverAdmission(t, handler, retryID))
+			require.Equal(t, http.StatusOK, deliverInbound(t, handler, retryID))
 			entry, found, err := gateway.ThreadRecord(t.Context(), ChannelName, "D1", "100.000")
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Len(t, adapter.heldOf("100.000", entry.Held).Inbox, 1)
-			admission, found := readAdmission(t, adapter, "event-1")
-			require.Equal(t, retryID == "event-1", found, "the failed admission released its event key")
-			require.True(t, !found || admission.Admitted)
+			dedup, found := readDedup(t, adapter, "event-1")
+			require.Equal(t, retryID == "event-1", found, "the failed dedup released its event key")
+			require.True(t, !found || dedup.Accepted)
 		})
 	}
 }
 
-// readAdmission returns the admission at key in the adapter's admission
-// store without writing it.
-func readAdmission(t *testing.T, adapter *Adapter, key string) (store.Admission, bool) {
+func readDedup(t *testing.T, adapter *Adapter, key string) (store.DedupRecord, bool) {
 	t.Helper()
-	var got store.Admission
+	var got store.DedupRecord
 	var found bool
-	require.NoError(t, adapter.admissions().UpdateAdmission(t.Context(), key, func(a *store.Admission, ok bool) bool {
+	require.NoError(t, adapter.dedup().UpdateDedup(t.Context(), key, func(a *store.DedupRecord, ok bool) bool {
 		got, found = *a, ok
 		return false
 	}))
 	return got, found
 }
 
-// synctestAdapter is an adapter whose admission store lives in the calling
-// synctest bubble and is closed with it.
 func synctestAdapter(t *testing.T) *Adapter {
 	t.Helper()
-	admissions := memory.New()
-	t.Cleanup(func() { _ = admissions.Close() })
-	return &Adapter{Admissions: admissions, Logger: slog.New(slog.DiscardHandler)}
+	dedup := memory.New()
+	t.Cleanup(func() { _ = dedup.Close() })
+	return &Adapter{Dedup: dedup, Logger: slog.New(slog.DiscardHandler)}
 }
 
-func TestAdmissionConcurrentDuplicateWaitsForOutcome(t *testing.T) {
+func TestDedupConcurrentDuplicateWaitsForOutcome(t *testing.T) {
 	for _, committed := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			adapter := synctestAdapter(t)
-			first, second := newInboundAdmission(adapter), newInboundAdmission(adapter)
+			first, second := newInboundDedup(adapter), newInboundDedup(adapter)
 			duplicate, err := first.reserve(t.Context(), messageDedupKey("C1", "1.1"))
 			require.NoError(t, err)
 			require.False(t, duplicate)
@@ -216,13 +212,13 @@ func TestAdmissionConcurrentDuplicateWaitsForOutcome(t *testing.T) {
 	}
 }
 
-func TestAdmissionPendingDuplicateHasBoundedWait(t *testing.T) {
+func TestDedupPendingDuplicateHasBoundedWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		adapter := synctestAdapter(t)
-		first, second := newInboundAdmission(adapter), newInboundAdmission(adapter)
+		first, second := newInboundDedup(adapter), newInboundDedup(adapter)
 		_, err := first.reserve(t.Context(), "event")
 		require.NoError(t, err)
-		ctx, cancel := context.WithTimeout(t.Context(), inboundAdmissionTimeout)
+		ctx, cancel := context.WithTimeout(t.Context(), inboundTimeout)
 		defer cancel()
 		_, err = second.reserve(ctx, "event")
 		require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -246,19 +242,17 @@ func TestInboxSchedulerSeparatesChannels(t *testing.T) {
 	require.True(t, adapter.settleInbox(second, time.Time{}))
 }
 
-// failingAdmissions is an admission store whose every update fails: Valkey
-// down.
-type failingAdmissions struct{}
+type failingDedupStore struct{}
 
-func (failingAdmissions) UpdateAdmission(context.Context, string, func(*store.Admission, bool) bool) error {
+func (failingDedupStore) UpdateDedup(context.Context, string, func(*store.DedupRecord, bool) bool) error {
 	return errors.New("valkey: dial tcp: connection refused")
 }
 
-func TestAdmissionStoreFailureLetsDeliveryThrough(t *testing.T) {
-	adapter := &Adapter{Admissions: failingAdmissions{}, Logger: slog.New(slog.DiscardHandler)}
-	admission := newInboundAdmission(adapter)
-	duplicate, err := admission.reserve(t.Context(), "event")
+func TestDedupStoreFailureLetsDeliveryThrough(t *testing.T) {
+	adapter := &Adapter{Dedup: failingDedupStore{}, Logger: slog.New(slog.DiscardHandler)}
+	dedup := newInboundDedup(adapter)
+	duplicate, err := dedup.reserve(t.Context(), "event")
 	require.NoError(t, err)
 	require.False(t, duplicate, "a duplicate turn is better than a dropped message")
-	require.Empty(t, admission.keys, "a key the store did not take is not this admission's to finish")
+	require.Empty(t, dedup.keys, "a key the store did not take is not this dedup's to finish")
 }

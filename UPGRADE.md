@@ -9,13 +9,17 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next — Slack events are deduplicated in the routing store
+## Next: Slack events are deduplicated in the routing store
 
 The Slack adapter now keeps the event ids and message timestamps it deduplicates on in the
 routing store instead of in process memory, so a gateway process sharing a `valkey` store with
-another one does not answer an event that the other one already answered. On `valkey` each Slack
-event adds a key under `klaus-gateway:admission:` (the routing prefix with `route:` swapped for
-`admission:`) that expires after an hour. On `bolt` the keys go into a new `admissions` bucket.
+another one can suppress a delivery the other has accepted. On `valkey` each Slack
+event adds a key under `klaus-gateway:dedup:` (the routing prefix with `route:` swapped for
+`dedup:`) that expires after two hours once accepted, covering Slack's default delivery window.
+The app manifest does not enable Slack's Delayed Events setting; enabling it requires longer
+retention for its hourly retries over 24 hours.
+On `bolt` the keys go into a new `dedup` bucket. Deduplication is best effort during store
+outages and crashes; acceptance does not guarantee a command executed after acknowledgement.
 Nothing needs to be done; the chart still runs the Slack adapter as one replica.
 
 ## Next — a Slack thread starts a fresh Session after its Session was deleted

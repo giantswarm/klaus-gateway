@@ -231,15 +231,13 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		var wg sync.WaitGroup
 		errs := make([]error, writers)
 		for i := range writers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs[i] = s.Update(ctx, k, func(e *store.Entry, _ bool) bool {
 					e.Granted = append(e.Granted, fmt.Sprintf("U%02d", i))
 					e.LastSeen, e.TTL = time.Now(), time.Hour
 					return true
 				})
-			}()
+			})
 		}
 		wg.Wait()
 		for _, err := range errs {
@@ -337,9 +335,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		wins := make([]bool, clickers)
 		errs := make([]error, clickers)
 		for i := range clickers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				user := fmt.Sprintf("U%02d", i)
 				_, errs[i] = s.UpdateReview(ctx, "r1", func(r *store.Review) bool {
 					wins[i] = false
@@ -349,7 +345,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 					r.DecidedBy, wins[i] = user, true
 					return true
 				})
-			}()
+			})
 		}
 		wg.Wait()
 		var winners []int
@@ -366,35 +362,35 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.Equal(t, fmt.Sprintf("U%02d", winners[0]), got.DecidedBy)
 	})
 
-	t.Run("admission-round-trip-and-lapse", func(t *testing.T) {
+	t.Run("dedup-round-trip-and-expiry", func(t *testing.T) {
 		s := factory(t)
 		ctx := t.Context()
-		held := store.Admission{Holder: "h1", Until: time.Now().Add(time.Hour)}
-		require.NoError(t, s.UpdateAdmission(ctx, "Ev1", func(a *store.Admission, found bool) bool {
+		held := store.DedupRecord{Holder: "h1", ExpiresAt: time.Now().Add(time.Hour)}
+		require.NoError(t, s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, found bool) bool {
 			require.False(t, found)
 			require.Zero(t, *a)
 			*a = held
 			return true
 		}))
-		got, found := readAdmission(t, s, "Ev1")
+		got, found := readDedup(t, s, "Ev1")
 		require.True(t, found)
 		require.Equal(t, held.Holder, got.Holder)
-		require.False(t, got.Admitted)
-		require.WithinDuration(t, held.Until, got.Until, time.Millisecond)
+		require.False(t, got.Accepted)
+		require.WithinDuration(t, held.ExpiresAt, got.ExpiresAt, time.Millisecond)
 
-		require.NoError(t, s.UpdateAdmission(ctx, "Ev1", func(a *store.Admission, _ bool) bool {
-			*a = store.Admission{}
+		require.NoError(t, s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, _ bool) bool {
+			*a = store.DedupRecord{}
 			return true
 		}))
-		_, found = readAdmission(t, s, "Ev1")
-		require.False(t, found, "an admission written lapsed is removed")
+		_, found = readDedup(t, s, "Ev1")
+		require.False(t, found, "an expired record is removed")
 
-		require.NoError(t, s.UpdateAdmission(ctx, "Ev2", func(a *store.Admission, _ bool) bool {
-			*a = store.Admission{Admitted: true, Until: time.Now().Add(-time.Second)}
+		require.NoError(t, s.UpdateDedup(ctx, "Ev2", func(a *store.DedupRecord, _ bool) bool {
+			*a = store.DedupRecord{Accepted: true, ExpiresAt: time.Now().Add(-time.Second)}
 			return true
 		}))
-		_, found = readAdmission(t, s, "Ev2")
-		require.False(t, found, "a lapsed admission is absent")
+		_, found = readDedup(t, s, "Ev2")
+		require.False(t, found, "an expired record is absent")
 	})
 
 	t.Run("ttl-expired-filtered", func(t *testing.T) {
@@ -497,7 +493,7 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		require.Equal(t, "U0", got.Initiator)
 	})
 
-	t.Run("admission-taken-once-under-contention", func(t *testing.T) {
+	t.Run("dedup-reserved-once-under-contention", func(t *testing.T) {
 		// Every holder on either store tries to take one key at once; the
 		// stored holder is the arbiter and exactly one take lands.
 		first, second := factory(t)
@@ -511,12 +507,12 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 			s := stores[i%len(stores)]
 			holder := fmt.Sprintf("h%02d", i)
 			wg.Go(func() {
-				errs[i] = s.UpdateAdmission(ctx, "Ev1", func(a *store.Admission, found bool) bool {
+				errs[i] = s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, found bool) bool {
 					wins[i] = !found
 					if found {
 						return false
 					}
-					*a = store.Admission{Holder: holder, Until: time.Now().Add(time.Hour)}
+					*a = store.DedupRecord{Holder: holder, ExpiresAt: time.Now().Add(time.Hour)}
 					return true
 				})
 			})
@@ -530,7 +526,7 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 			}
 		}
 		require.Len(t, winners, 1, "one holder takes the key, every other one finds it held")
-		got, found := readAdmission(t, second, "Ev1")
+		got, found := readDedup(t, second, "Ev1")
 		require.True(t, found)
 		require.Equal(t, fmt.Sprintf("h%02d", winners[0]), got.Holder)
 	})
@@ -548,12 +544,11 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 	})
 }
 
-// readAdmission returns the admission at key without writing it.
-func readAdmission(t *testing.T, s store.Store, key string) (store.Admission, bool) {
+func readDedup(t *testing.T, s store.Store, key string) (store.DedupRecord, bool) {
 	t.Helper()
-	var got store.Admission
+	var got store.DedupRecord
 	var found bool
-	require.NoError(t, s.UpdateAdmission(t.Context(), key, func(a *store.Admission, ok bool) bool {
+	require.NoError(t, s.UpdateDedup(t.Context(), key, func(a *store.DedupRecord, ok bool) bool {
 		got, found = *a, ok
 		return false
 	}))
@@ -573,15 +568,13 @@ func appendGrantsConcurrently(t *testing.T, k store.Key, stores ...store.Store) 
 		for i := range perStore {
 			user := fmt.Sprintf("S%dU%02d", si, i)
 			granted = append(granted, user)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs <- s.Update(ctx, k, func(e *store.Entry, _ bool) bool {
 					e.Granted = append(e.Granted, user)
 					e.LastSeen, e.TTL = time.Now(), time.Hour
 					return true
 				})
-			}()
+			})
 		}
 	}
 	wg.Wait()

@@ -73,7 +73,7 @@ func (h *eventsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ev.receivedAt = time.Now()
 		next, err = h.adapter.handleInbound(r.Context(), ev, env.EventID)
 		if err != nil {
-			h.logger.Warn("slack: event admission failed", "event_id", env.EventID, "error", err)
+			h.logger.Warn("slack: event preparation failed", "event_id", env.EventID, "error", err)
 			http.Error(w, "event could not be stored", http.StatusServiceUnavailable)
 			return
 		}

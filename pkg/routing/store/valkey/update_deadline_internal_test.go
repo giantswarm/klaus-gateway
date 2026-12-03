@@ -28,7 +28,7 @@ func TestUpdateSharesDeadlineAcrossAttempts(t *testing.T) {
 	first, err := New(Options{URL: server.Addr()})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, first.Close()) })
-	client, err := first.conn()
+	client, err := first.conn(t.Context())
 	require.NoError(t, err)
 	recorder := &deadlineRecordingClient{Client: client}
 	first.client = recorder

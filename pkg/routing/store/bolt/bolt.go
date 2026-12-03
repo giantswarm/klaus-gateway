@@ -1,8 +1,7 @@
 // Package bolt provides a bbolt-backed implementation of routing.Store.
 // Entries survive process restarts; one bucket ("routes") holds the
 // canonicalised key -> JSON-encoded entry mapping, a second ("reviews") the
-// team-review records by id, a third ("admissions") the admissions of inbound
-// events by key.
+// team-review records by id, a third ("dedup") delivery deduplication records by key.
 package bolt
 
 import (
@@ -22,9 +21,9 @@ import (
 const EvictionInterval = time.Minute
 
 var (
-	bucketName       = []byte("routes")
-	reviewsBucket    = []byte("reviews")
-	admissionsBucket = []byte("admissions")
+	bucketName    = []byte("routes")
+	reviewsBucket = []byte("reviews")
+	dedupBucket   = []byte("dedup")
 )
 
 // Store is a bbolt-backed routing store.
@@ -43,7 +42,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("open bolt %s: %w", path, err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketName, reviewsBucket, admissionsBucket} {
+		for _, name := range [][]byte{bucketName, reviewsBucket, dedupBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -213,28 +212,26 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 	return found, err
 }
 
-// UpdateAdmission applies mutate to the admission at key inside one write
-// transaction, so no two writers interleave. A lapsed admission is absent,
-// and one mutate leaves lapsed is removed.
-func (s *Store) UpdateAdmission(_ context.Context, key string, mutate func(a *store.Admission, found bool) bool) error {
+// UpdateDedup atomically updates a delivery record, deleting expired records.
+func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(admissionsBucket)
+		b := tx.Bucket(dedupBucket)
 		now := time.Now()
-		var a store.Admission
+		var a store.DedupRecord
 		found := false
 		if v := b.Get([]byte(key)); v != nil {
 			if err := json.Unmarshal(v, &a); err != nil {
 				return err
 			}
-			found = !a.Lapsed(now)
+			found = !a.Expired(now)
 		}
 		if !found {
-			a = store.Admission{}
+			a = store.DedupRecord{}
 		}
 		if !mutate(&a, found) {
 			return nil
 		}
-		if a.Lapsed(now) {
+		if a.Expired(now) {
 			return b.Delete([]byte(key))
 		}
 		buf, err := json.Marshal(a)
@@ -268,8 +265,7 @@ func (s *Store) evictLoop() {
 	}
 }
 
-// evict scans every bucket and deletes expired entries and reviews and
-// lapsed admissions.
+// evict deletes expired records from every bucket.
 func (s *Store) evict() error {
 	now := time.Now()
 	expiredEntry := func(v []byte) (bool, error) {
@@ -282,10 +278,10 @@ func (s *Store) evict() error {
 		err := json.Unmarshal(v, &r)
 		return r.Expired(now), err
 	}
-	lapsedAdmission := func(v []byte) (bool, error) {
-		var a store.Admission
+	expiredDedup := func(v []byte) (bool, error) {
+		var a store.DedupRecord
 		err := json.Unmarshal(v, &a)
-		return a.Lapsed(now), err
+		return a.Expired(now), err
 	}
 	if err := s.evictBucket(bucketName, expiredEntry); err != nil {
 		return err
@@ -293,14 +289,15 @@ func (s *Store) evict() error {
 	if err := s.evictBucket(reviewsBucket, expiredReview); err != nil {
 		return err
 	}
-	return s.evictBucket(admissionsBucket, lapsedAdmission)
+	return s.evictBucket(dedupBucket, expiredDedup)
 }
 
 // evictBucket deletes the keys of bucket whose value expired reports stale.
 func (s *Store) evictBucket(bucket []byte, expired func(v []byte) (bool, error)) error {
-	var toDelete [][]byte
-	if err := s.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucket).ForEach(func(k, v []byte) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		var toDelete [][]byte
+		b := tx.Bucket(bucket)
+		if err := b.ForEach(func(k, v []byte) error {
 			stale, err := expired(v)
 			if err != nil {
 				return err
@@ -311,15 +308,9 @@ func (s *Store) evictBucket(bucket []byte, expired func(v []byte) (bool, error))
 				toDelete = append(toDelete, kc)
 			}
 			return nil
-		})
-	}); err != nil {
-		return err
-	}
-	if len(toDelete) == 0 {
-		return nil
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bucket)
+		}); err != nil {
+			return err
+		}
 		for _, k := range toDelete {
 			if err := b.Delete(k); err != nil {
 				return err

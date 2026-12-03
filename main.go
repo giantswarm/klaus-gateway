@@ -182,12 +182,9 @@ func run(args []string) error {
 			slackAdapter.DefaultAgent = cfg.A2A.DefaultAgent
 			slackAdapter.Namespace = cfg.A2A.Namespace
 		}
-		// The team reviews live in the same store as the routing table, so a
-		// review posted before a restart is decided by a click after it on
-		// every store that outlives the process; the admissions of inbound
-		// events too, so replicas sharing it run each event once.
+		// Reviews and delivery deduplication share the routing store's durability.
 		slackAdapter.Reviews = routeStore
-		slackAdapter.Admissions = routeStore
+		slackAdapter.Dedup = routeStore
 		if cfg.Store == config.StoreMemory {
 			logger.Warn("slack: the routing store is memory, so every thread's agent, initiator, grants and session binding, and every open team review, are lost on a restart; installations run routing.store: valkey")
 		}

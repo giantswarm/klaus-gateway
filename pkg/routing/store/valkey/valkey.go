@@ -1,11 +1,6 @@
-// Package valkey provides a Valkey-backed implementation of store.Store: one
-// key per routing entry, the JSON-encoded entry as its value, the entry's TTL
-// as the key's expiry; team reviews and the admissions of inbound events the
-// same way under their own prefixes, their updates a compare-and-set so
-// replicas cannot both claim one review or both admit one event. It is
-// the store installations run: the platform already operates a Valkey for
-// muster's token store, so the routing table shares it and survives a gateway
-// restart without a volume or API-server access.
+// Package valkey persists routing entries, reviews and delivery deduplication
+// records as JSON under separate key prefixes with server-side expiry.
+// Compare-and-set coordinates concurrent updates across replicas.
 //
 // Dialing and each command are bounded by Options.Timeout. A compare-and-set
 // update shares one deadline across all its attempts.
@@ -46,11 +41,11 @@ const (
 	minExpiry = time.Millisecond
 
 	// routeSuffix is the last segment of the default routing prefix; the
-	// review and admission prefixes are derived by swapping it (see
+	// review and deduplication prefixes are derived by swapping it (see
 	// Store.reviewPrefix).
 	routeSuffix       = "route:"
 	reviewSuffix      = "review:"
-	admissionSuffix   = "admission:"
+	dedupSuffix       = "dedup:"
 	maxUpdateAttempts = 32
 )
 
@@ -97,13 +92,13 @@ type Store struct {
 	// with them. It sits next to the routing keys, not under them, so the
 	// routing SCAN never reads a review.
 	reviewPrefix string
-	// admissionPrefix namespaces the admission keys, derived from KeyPrefix
-	// as reviewPrefix is, with "admission:".
-	admissionPrefix string
+	// dedupPrefix namespaces the delivery deduplication keys, derived from KeyPrefix
+	// as reviewPrefix is, with "dedup:".
+	dedupPrefix string
 
-	mu     sync.Mutex
-	client valkeygo.Client
-	closed bool
+	connectionGate chan struct{}
+	client         valkeygo.Client
+	closed         bool
 
 	// keyLocks serialise Update on one key inside this process, so writers
 	// of one row in the same process do not spend each other's
@@ -126,15 +121,16 @@ func New(opts Options) (*Store, error) {
 	}
 	base := strings.TrimSuffix(opts.KeyPrefix, routeSuffix)
 	return &Store{
-		opts:            opts,
-		reviewPrefix:    base + reviewSuffix,
-		admissionPrefix: base + admissionSuffix,
+		connectionGate: make(chan struct{}, 1),
+		opts:           opts,
+		reviewPrefix:   base + reviewSuffix,
+		dedupPrefix:    base + dedupSuffix,
 	}, nil
 }
 
 // Get returns the entry for k, or (_, false, nil) when absent or expired.
 func (s *Store) Get(ctx context.Context, k store.Key) (store.Entry, bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return store.Entry{}, false, err
 	}
@@ -191,7 +187,7 @@ func (s *Store) Update(ctx context.Context, k store.Key, mutate func(e *store.En
 	mu := s.keyLock(k)
 	mu.Lock()
 	defer mu.Unlock()
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
@@ -258,7 +254,7 @@ func (s *Store) keyLock(k store.Key) *sync.Mutex {
 // routing key is skipped: a key of an older layout outlives the upgrade until
 // an operator removes it, and must not break the listing.
 func (s *Store) List(ctx context.Context) ([]store.KeyEntry, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +302,7 @@ func (s *Store) List(ctx context.Context) ([]store.KeyEntry, error) {
 // its TTL (counted from PostedAt) as the key's expiry; one that has already
 // expired removes the key instead.
 func (s *Store) PutReview(ctx context.Context, r store.Review) error {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
@@ -329,7 +325,7 @@ func (s *Store) PutReview(ctx context.Context, r store.Review) error {
 
 // GetReview returns the record for id, or (_, false, nil) when absent or expired.
 func (s *Store) GetReview(ctx context.Context, id string) (store.Review, bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return store.Review{}, false, err
 	}
@@ -346,7 +342,7 @@ func (s *Store) GetReview(ctx context.Context, id string) (store.Review, bool, e
 // re-read, and mutate runs again on it. Replicas sharing the server therefore
 // never lose each other's writes — two clicks cannot both claim one review.
 func (s *Store) UpdateReview(ctx context.Context, id string, mutate func(r *store.Review) bool) (bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -383,52 +379,45 @@ func decodeReview(raw []byte, now time.Time) (store.Review, bool, error) {
 	return r, true, nil
 }
 
-// UpdateAdmission applies mutate to the admission at key and writes the
-// result as a compare-and-set on its bytes (compareAndSet), what is left of
-// its Until as the key's expiry: of two processes taking one key, one
-// writes and the other re-reads it held. An admission mutate leaves lapsed
-// removes the key.
-func (s *Store) UpdateAdmission(ctx context.Context, key string, mutate func(a *store.Admission, found bool) bool) error {
-	c, err := s.conn()
+// UpdateDedup atomically updates a delivery record with server-side expiry.
+func (s *Store) UpdateDedup(ctx context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
-	return s.compareAndSet(ctx, c, s.admissionKey(key), func(raw []byte) ([]byte, time.Duration, bool, error) {
+	return s.compareAndSet(ctx, c, s.dedupKey(key), func(raw []byte) ([]byte, time.Duration, bool, error) {
 		now := time.Now()
-		a, found, err := decodeAdmission(raw, now)
+		a, found, err := decodeDedup(raw)
 		if err != nil || !mutate(&a, found) {
 			return nil, 0, false, err
 		}
-		if a.Lapsed(now) {
+		if a.Expired(now) {
 			return nil, 0, true, nil
 		}
 		buf, err := json.Marshal(a)
 		if err != nil {
-			return nil, 0, false, fmt.Errorf("valkey: encode admission: %w", err)
+			return nil, 0, false, fmt.Errorf("valkey: encode dedup record: %w", err)
 		}
-		return buf, max(a.Until.Sub(now), minExpiry), true, nil
+		return buf, max(a.ExpiresAt.Sub(now), minExpiry), true, nil
 	})
 }
 
-// decodeAdmission decodes the value of an admission key; a nil raw (no key)
-// and an admission that has lapsed are the zero Admission, not found.
-func decodeAdmission(raw []byte, now time.Time) (store.Admission, bool, error) {
+// decodeDedup trusts server-side expiry so a reader's clock cannot end another
+// pod's reservation early.
+func decodeDedup(raw []byte) (store.DedupRecord, bool, error) {
 	if raw == nil {
-		return store.Admission{}, false, nil
+		return store.DedupRecord{}, false, nil
 	}
-	var a store.Admission
+	var a store.DedupRecord
 	if err := json.Unmarshal(raw, &a); err != nil {
-		return store.Admission{}, false, fmt.Errorf("valkey: decode admission: %w", err)
-	}
-	if a.Lapsed(now) {
-		return store.Admission{}, false, nil
+		return store.DedupRecord{}, false, fmt.Errorf("valkey: decode dedup record: %w", err)
 	}
 	return a, true, nil
 }
 
 // Ping checks the connection; the readiness probe uses it instead of List.
 func (s *Store) Ping(ctx context.Context) error {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
@@ -440,8 +429,8 @@ func (s *Store) Ping(ctx context.Context) error {
 
 // Close releases the connection. Further calls fail.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.connectionGate <- struct{}{}
+	defer func() { <-s.connectionGate }()
 	s.closed = true
 	if s.client != nil {
 		s.client.Close()
@@ -454,19 +443,51 @@ func (s *Store) key(k store.Key) string { return s.opts.KeyPrefix + k.String() }
 
 func (s *Store) reviewKey(id string) string { return s.reviewPrefix + id }
 
-func (s *Store) admissionKey(key string) string { return s.admissionPrefix + key }
+func (s *Store) dedupKey(key string) string { return s.dedupPrefix + key }
 
 // conn returns the client, dialing on first use. A failed dial is not
 // remembered: the next call tries again.
-func (s *Store) conn() (valkeygo.Client, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) conn(ctx context.Context) (valkeygo.Client, error) {
+	select {
+	case s.connectionGate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.connectionGate
+		return nil, err
+	}
 	if s.closed {
+		<-s.connectionGate
 		return nil, errors.New("valkey: store is closed")
 	}
 	if s.client != nil {
-		return s.client, nil
+		client := s.client
+		<-s.connectionGate
+		return client, nil
 	}
+	// Initialization belongs to the store; callers may stop waiting without
+	// changing the client's timeout for later reconnects. Close joins it.
+	connected := make(chan struct{})
+	var client valkeygo.Client
+	var err error
+	go func() {
+		defer func() { <-s.connectionGate }()
+		client, err = s.newClient()
+		if err == nil {
+			s.client = client
+		}
+		close(connected)
+	}()
+	select {
+	case <-connected:
+		return client, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Store) newClient() (valkeygo.Client, error) {
 	c, err := valkeygo.NewClient(valkeygo.ClientOption{
 		InitAddress:      []string{s.opts.URL},
 		Username:         s.opts.Username,
@@ -489,9 +510,11 @@ func (s *Store) conn() (valkeygo.Client, error) {
 		ForceSingleClient: true,
 	})
 	if err != nil {
+		if c != nil {
+			c.Close()
+		}
 		return nil, fmt.Errorf("valkey: connect %s: %w", s.opts.URL, err)
 	}
-	s.client = c
 	return c, nil
 }
 
@@ -563,13 +586,7 @@ func remaining(ttl time.Duration, since, now time.Time) time.Duration {
 	if ttl <= 0 {
 		return 0
 	}
-	left := ttl - now.Sub(since)
-	if left > ttl {
-		left = ttl
-	}
-	if left < minExpiry {
-		left = minExpiry
-	}
+	left := max(min(ttl-now.Sub(since), ttl), minExpiry)
 	return left
 }
 

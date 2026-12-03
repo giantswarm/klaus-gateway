@@ -17,11 +17,11 @@ const EvictionInterval = time.Minute
 
 // Store is a concurrency-safe in-memory routing store with TTL eviction.
 type Store struct {
-	mu         sync.RWMutex
-	data       map[string]store.Entry
-	reviews    map[string]store.Review
-	admissions map[string]store.Admission
-	now        func() time.Time
+	mu      sync.RWMutex
+	data    map[string]store.Entry
+	reviews map[string]store.Review
+	dedup   map[string]store.DedupRecord
+	now     func() time.Time
 
 	evictOnce sync.Once
 	stopEvict chan struct{}
@@ -31,12 +31,12 @@ type Store struct {
 // New returns an empty Store.
 func New() *Store {
 	return &Store{
-		data:       make(map[string]store.Entry),
-		reviews:    make(map[string]store.Review),
-		admissions: make(map[string]store.Admission),
-		now:        time.Now,
-		stopEvict:  make(chan struct{}),
-		evictDone:  make(chan struct{}),
+		data:      make(map[string]store.Entry),
+		reviews:   make(map[string]store.Review),
+		dedup:     make(map[string]store.DedupRecord),
+		now:       time.Now,
+		stopEvict: make(chan struct{}),
+		evictDone: make(chan struct{}),
 	}
 }
 
@@ -138,22 +138,20 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 	return true, nil
 }
 
-// UpdateAdmission applies mutate to the admission at key under the store's
-// lock, so no two writers interleave. A lapsed admission is absent, and one
-// mutate leaves lapsed is removed.
-func (s *Store) UpdateAdmission(_ context.Context, key string, mutate func(a *store.Admission, found bool) bool) error {
+// UpdateDedup atomically updates a delivery record, deleting expired records.
+func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
 	s.mu.Lock()
 	now := s.now()
-	a, found := s.admissions[key]
-	if found && a.Lapsed(now) {
-		a, found = store.Admission{}, false
+	a, found := s.dedup[key]
+	if found && a.Expired(now) {
+		a, found = store.DedupRecord{}, false
 	}
 	changed := mutate(&a, found)
 	if changed {
-		if a.Lapsed(now) {
-			delete(s.admissions, key)
+		if a.Expired(now) {
+			delete(s.dedup, key)
 		} else {
-			s.admissions[key] = a
+			s.dedup[key] = a
 		}
 	}
 	s.mu.Unlock()
@@ -210,9 +208,9 @@ func (s *Store) evict() {
 			delete(s.reviews, id)
 		}
 	}
-	for key, a := range s.admissions {
-		if a.Lapsed(now) {
-			delete(s.admissions, key)
+	for key, a := range s.dedup {
+		if a.Expired(now) {
+			delete(s.dedup, key)
 		}
 	}
 }

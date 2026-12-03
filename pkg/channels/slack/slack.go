@@ -146,11 +146,9 @@ type Adapter struct {
 	// process (valkey, bolt) a review survives a restart. Nil keeps them in
 	// process memory, as --store=memory does.
 	Reviews store.ReviewStore
-	// Admissions keeps the admissions of inbound events, by which a
-	// redelivered event, or the twin of a message, runs once: the gateway's
-	// routing store, so processes sharing a valkey store dedup each other's
-	// deliveries. Nil keeps them in process memory, as --store=memory does.
-	Admissions store.AdmissionStore
+	// Dedup shares delivery reservations and accepted delivery markers across replicas.
+	// Nil keeps them in process memory.
+	Dedup store.DedupStore
 	// RefusalWindow is how long one egress refusal notice covers its agent
 	// and destination; zero is DefaultRefusalWindow.
 	RefusalWindow time.Duration
@@ -320,7 +318,7 @@ type Adapter struct {
 	inboxes map[store.Key]*inboxState
 
 	// memStoreMu guards memStore, the in-process store that stands in for
-	// Reviews and Admissions when they are nil (see localStore).
+	// Reviews and Dedup when they are nil.
 	memStoreMu sync.Mutex
 	memStore   *memory.Store
 
@@ -450,9 +448,7 @@ const maxParkedPerThread = 5
 // next store.
 const pendingTTL = 24 * time.Hour
 
-// localStore is the in-process store an adapter given no Reviews or
-// Admissions (tests, a gateway without a store) keeps them in, so they live
-// for the life of the process as on --store=memory.
+// localStore owns the fallback review and delivery records until Stop.
 func (a *Adapter) localStore() *memory.Store {
 	a.memStoreMu.Lock()
 	defer a.memStoreMu.Unlock()
@@ -662,6 +658,11 @@ func (a *Adapter) Stop(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		a.memStoreMu.Lock()
+		defer a.memStoreMu.Unlock()
+		if a.memStore != nil {
+			return a.memStore.Close()
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1936,10 +1937,10 @@ func (a *Adapter) setSessionStatus(ctx context.Context, channel, threadTS string
 	w.setSessionStatus(ctx, status)
 }
 
-// prepareInbound separates admission under the transport's deadline from
-// work that may run after acknowledgement. Failed admission stays retryable.
-func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eventID string, admission *inboundAdmission) (func(context.Context), error) {
-	duplicate, err := admission.reserve(ctx, eventID)
+// prepareInbound separates work required before acknowledgement from callbacks.
+// A preparation error leaves the delivery retryable.
+func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eventID string, dedup *inboundDedup) (func(context.Context), error) {
+	duplicate, err := dedup.reserve(ctx, eventID)
 	if err != nil {
 		return nil, err
 	}
@@ -1967,7 +1968,7 @@ func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eve
 	// A reply under a decision is an answer, and one under a conversation a
 	// message to its agent, in a DM or a channel, served or not: the decision
 	// or the conversation went there on purpose.
-	if answer, ok, err := a.answerDecisionReply(ctx, inner, admission); ok || err != nil {
+	if answer, ok, err := a.answerDecisionReply(ctx, inner, dedup); ok || err != nil {
 		return answer, err
 	}
 	if inner.isDM() {
@@ -2049,7 +2050,7 @@ func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eve
 			return nil, nil
 		}
 	}
-	duplicate, err = admission.reserve(ctx, messageDedupKey(inner.Channel, msg.MessageID))
+	duplicate, err = dedup.reserve(ctx, messageDedupKey(inner.Channel, msg.MessageID))
 	if err != nil {
 		return nil, err
 	}
@@ -2535,14 +2536,12 @@ func (a *Adapter) fetchAttachments(ctx context.Context, msg *channels.InboundMes
 		if att.SourceURL == "" {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			bytes, err := client.downloadFile(ctx, att.SourceURL, att.ContentType, att.Size)
 			results[i] = result{bytes: bytes, err: err}
-		}()
+		})
 	}
 	wg.Wait()
 	var dropped []string
@@ -2877,8 +2876,7 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		// failure here would also cancel the completed task, recording the
 		// person's turn as canceled (klaus-gateway#242). What did land stays;
 		// the note explains that the reply is incomplete.
-		var rerr *renderError
-		if errors.As(err, &rerr) {
+		if rerr, ok := errors.AsType[*renderError](err); ok {
 			outcome = channels.OutcomeRenderFailed
 			a.Logger.Error("slack: reply could not be delivered in full", "channel", slackChannel, "thread", threadID, "error", rerr.err)
 			prog.failed(cctx)

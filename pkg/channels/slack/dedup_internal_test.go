@@ -63,18 +63,14 @@ func TestHandleInbound_CrossEventTypeTwinDeduped(t *testing.T) {
 	require.Equal(t, 2, gw.sendCount())
 }
 
-// Two adapters sharing one store are two gateway replicas. A command word
-// is answered without writing the thread's row, so only the admission store
-// tells a retry on the other replica from a new message: Slack retries the
-// event there, and it is answered once (klaus-gateway#649).
 func TestHandleInbound_RetryAcrossReplicasDeduped(t *testing.T) {
-	for name, stores := range map[string]func(t *testing.T) (store.AdmissionStore, store.AdmissionStore){
-		"memory": func(t *testing.T) (store.AdmissionStore, store.AdmissionStore) {
+	for name, stores := range map[string]func(t *testing.T) (store.DedupStore, store.DedupStore){
+		"memory": func(t *testing.T) (store.DedupStore, store.DedupStore) {
 			s := memory.New()
 			t.Cleanup(func() { _ = s.Close() })
 			return s, s
 		},
-		"valkey": func(t *testing.T) (store.AdmissionStore, store.AdmissionStore) {
+		"valkey": func(t *testing.T) (store.DedupStore, store.DedupStore) {
 			server := miniredis.RunT(t)
 			return newValkeyStore(t, server.Addr()), newValkeyStore(t, server.Addr())
 		},
@@ -83,9 +79,14 @@ func TestHandleInbound_RetryAcrossReplicasDeduped(t *testing.T) {
 			a, srv := newTestAdapter(t)
 			b := &Adapter{APIBase: a.APIBase, Secrets: a.Secrets, Logger: a.Logger}
 			b.gw = a.gw
-			a.Admissions, b.Admissions = stores(t)
+			a.Dedup, b.Dedup = stores(t)
+			require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "C1", "T9", func(entry *store.Entry, _ bool) bool {
+				entry.AgentRef, entry.Initiator = "worker", "U1"
+				return true
+			}))
 			for _, replica := range []*Adapter{a, b} {
 				replica.OBO = identOBO{}
+				replica.botUserID = "UBOT"
 				replica.started.Store(true)
 			}
 			mention := slackInnerEvent{
@@ -96,6 +97,16 @@ func TestHandleInbound_RetryAcrossReplicasDeduped(t *testing.T) {
 			require.Equal(t, int32(1), srv.ephemerals.Load(), "the first delivery is answered")
 			handleNow(t.Context(), b, mention, "Ev1")
 			require.Equal(t, int32(1), srv.ephemerals.Load(), "the retry on the other replica is not answered again")
+			twin := mention
+			twin.Type, twin.ChannelType = evtMessage, "channel"
+			handleNow(t.Context(), b, twin, "Ev2")
+			require.Equal(t, int32(1), srv.ephemerals.Load(), "the message twin with a different event ID is not answered again")
+			twin.TS = "9.200"
+			handleNow(t.Context(), b, twin, "Ev3")
+			require.Equal(t, int32(2), srv.ephemerals.Load(), "a new message still runs")
+			mention.TS = twin.TS
+			handleNow(t.Context(), a, mention, "Ev4")
+			require.Equal(t, int32(2), srv.ephemerals.Load(), "the app_mention twin is suppressed when message arrives first")
 		})
 	}
 }
