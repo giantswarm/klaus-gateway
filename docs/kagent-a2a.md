@@ -129,7 +129,8 @@ thread to exactly one session:
    organization's Agent, `organization`, `name`, see below), the
    `requestId` = the gateway's synthesized context id (a SHA-256 hex over `channel,
    channelID, "", threadID, agentRef`, followed by the workspace's namespace and name when the
-   thread chose one) and the `sessionName`, for a thread that chose a workspace the
+   thread chose one; after a start an older agent-manager spent, a later generation of it,
+   below) and the `sessionName`, for a thread that chose a workspace the
    `workspaceGrant` `authorize_workspace` answered the initiator (a Session keyed to a
    workspace is never started without it), `noWorkspace: true` for every other (agent-manager
    would otherwise start it in the Agent's default workspace, which the gateway chooses itself,
@@ -200,9 +201,23 @@ thread to exactly one session:
    with "The conversation did not start: starting a public agent needs agent-manager
    v4.2.0-rc.2 or later, and this installation runs an older one. Nothing was sent to the
    agent.", and nothing is sent to a Session it started. Such a Session stays until the
-   controller ends it, and it holds the thread's request id: after the upgrade, the same thread
-   cannot start the public agent, and the person starts it in a new thread. Its not-found
-   refusal is shown in agent-manager's own words, as above.
+   controller's idle sweep deletes it (`KAGENT_SESSION_IDLE_TTL`; agent-platform sets
+   `kagent.controller.sessionIdleTTL` to 336h), and until then the controller keeps the
+   start's request id for it and refuses it for the public Agent (agent-manager's `conflict`,
+   "request_id was already used for a different Session"; the sweep releases the request id
+   with the Session). So the gateway records in the
+   thread's row that the request id is spent (`store.Entry.RequestGenerations`, JSON
+   `request_generations`: by the start's base request id, the generation the next start takes),
+   and the thread's next start of that Agent and workspace takes the next generation: the
+   SHA-256 hex over the base request id and the generation, both length-prefixed. After
+   agent-manager's upgrade the same thread starts the public Agent. Each try before the upgrade
+   spends one more request id, and leaves one more such Session for the sweep. Every other
+   start keeps the base request id, so no thread without such a refusal changes its Session.
+   The record survives a gateway restart on the bolt and Valkey stores, a rebind, a reset and
+   the end of the conversation, and goes when the store drops the row (twice the thread's
+   lifetime). A refusal by gateway 4.21.0, which kept
+   no record, holds the thread's request id until the sweep has deleted that Session. An older
+   agent-manager's not-found refusal is shown in agent-manager's own words, as above.
 
    The start also carries `sessionName`, the conversation's display name: the message that opened the
    thread, rendered on one line and cut at the controller's 200-character limit on a word

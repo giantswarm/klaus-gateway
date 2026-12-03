@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
@@ -26,6 +27,24 @@ func SynthesizeContextID(channel, channelID, userID, threadID, agentRef string, 
 	if workspace.Chosen() {
 		parts = append(parts, workspace.Namespace, workspace.Name)
 	}
+	return hashParts(parts...)
+}
+
+// generationRequestID is the request id of a Session start whose base request
+// id (SynthesizeContextID) is base, in generation: base itself for generation
+// 0, so a thread whose starts never spent a request id keeps the key it
+// always had; for a later one, the hash of base and the generation. Two parts
+// where SynthesizeContextID hashes five or seven, so no generation's id is
+// another conversation's base id.
+func generationRequestID(base string, generation int) string {
+	if generation <= 0 {
+		return base
+	}
+	return hashParts(base, strconv.Itoa(generation))
+}
+
+// hashParts is the hex SHA-256 of parts, each length-prefixed.
+func hashParts(parts ...string) string {
 	h := sha256.New()
 	for _, s := range parts {
 		_, _ = fmt.Fprintf(h, "%d:%s|", len(s), s)

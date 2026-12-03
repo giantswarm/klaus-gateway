@@ -93,6 +93,16 @@ var (
 	// of a start, so StartSession goes again unnamed.
 	ErrInvalidSessionName = errors.New("a2a: session start refused as invalid")
 
+	// ErrRequestSpent is returned by a SessionStarter whose start was answered
+	// with a Session of another Agent than the one it named: an agent-manager
+	// older than v4.2.0-rc.2 drops public and starts the organization's own
+	// Agent of that name, and one older than 4.0.0 drops organization and
+	// starts the Agent of that name in its default namespace. The controller
+	// keeps the start's request id for that Session and refuses it for any
+	// other Agent, so the conversation's next start names a new one. It wraps
+	// the refusal the start ends with (for public, an AgentUnavailableError).
+	ErrRequestSpent = errors.New("a2a: the start's request id now names a Session of another agent")
+
 	// ErrNoStarter is returned by StartSession on a Client configured without
 	// a SessionStarter: the gateway starts a Session only through
 	// agent-manager.
@@ -283,8 +293,9 @@ type OrganizationNames interface {
 // same target. Their refusals are the errors a channel renders:
 // AgentUnavailableError, ErrNoIdentity, ErrAgentUnknown,
 // ErrInvalidSessionName, OrganizationLookupError, and ErrAgentNotPermitted
-// for a caller the controller refuses the Agent to. *agentmanager.Starter
-// satisfies it.
+// for a caller the controller refuses the Agent to. A refusal that is also
+// ErrRequestSpent started a Session of another Agent under requestID.
+// *agentmanager.Starter satisfies it.
 type SessionStarter interface {
 	Target(ctx context.Context, bearer, namespace, name string) (SessionTarget, error)
 	StartSession(ctx context.Context, bearer string, target SessionTarget, requestID, sessionName string, grant workspaces.Grant) (Session, error)

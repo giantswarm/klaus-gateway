@@ -151,6 +151,16 @@ type Entry struct {
 	// Session pass without asking again. Names only, never a grant. Dropped
 	// with the binding, and whenever Workspace changes.
 	WorkspaceReaders []string `json:"workspace_readers,omitempty"`
+	// RequestGenerations holds, for the base request id of a Session start
+	// (the thread, its agent and its workspace hashed), the generation the
+	// thread's next start under it takes. A start spends its request id when
+	// agent-manager answers it with a Session of another Agent (one older than
+	// v4.2.0-rc.2 drops public): the controller keeps that request id for that
+	// Session, so the next start takes the generation after it, a request id of
+	// its own. A base no start spent has no entry and starts under the base
+	// id itself. Kept across a rebind, a reset and the end of a conversation;
+	// it goes when the store drops the row.
+	RequestGenerations map[string]int `json:"request_generations,omitempty"`
 	// Initiator is the user whose mention launched the thread, and Granted the
 	// users that initiator allowed into it. Written by the channel adapter:
 	// the facts it cannot recover after a restart.
