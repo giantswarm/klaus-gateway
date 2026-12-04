@@ -57,12 +57,12 @@ type Gateway interface {
 	// ResumesTurns reports whether a turn cut short by a shutdown is delivered
 	// after the restart (the record must outlive the process).
 	ResumesTurns() bool
-	// InFlightTurns lists the turns a previous process left running for
-	// channel; InFlightTurn is the one on msg's thread, if any.
+	// InFlightTurns lists channel's turns with unsettled delivery records;
+	// InFlightTurn is the one on msg's thread, if any.
 	InFlightTurns(ctx context.Context, channel string) ([]InFlightTurn, error)
 	InFlightTurn(ctx context.Context, msg InboundMessage) (InFlightTurn, bool, error)
-	// ResumeTurn resubscribes to taskID, a turn left running on msg's thread,
-	// and streams the rest of its reply; CompleteDelivery acknowledges rendering.
+	// ResumeTurn resubscribes to taskID on msg's thread and streams its remaining
+	// result, including a completed task's reply. CompleteDelivery acknowledges rendering.
 	ResumeTurn(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error)
 	// CancelTurn cancels taskID, a turn on msg's thread that another process
 	// streams, under msg's identity: that process sees the task end.
@@ -186,8 +186,8 @@ type InboundMessage struct {
 	ReceivedAt time.Time
 }
 
-// InFlightTurn is a turn a previous gateway process left running at its
-// controller: the task to resubscribe to and the thread it belongs to. Msg
+// InFlightTurn records a turn whose channel delivery is unsettled. Its A2A
+// task may be running, waiting for input, or terminal. Msg
 // carries the thread's identity (Channel, ChannelID, ThreadID, AgentRef) and
 // the Resume data the turn was dispatched with; Delivered is what the
 // previous process had already rendered of the reply, for the adapter to

@@ -557,9 +557,8 @@ func (f *Facade) ResumesTurns() bool {
 	return f != nil && f.Agent != nil && f.Routes != nil && f.Durable
 }
 
-// InFlightTurns lists the turns a previous process left running for channel:
-// every thread of that channel whose row still records a task. A channel
-// adapter calls it once at start to resubscribe to each and deliver the result.
+// InFlightTurns lists channel's unsettled deliveries: every live thread
+// whose row still records a task, regardless of the task's state at the controller.
 func (f *Facade) InFlightTurns(ctx context.Context, channel string) ([]InFlightTurn, error) {
 	if f == nil || f.Agent == nil || f.Routes == nil {
 		return nil, nil
@@ -584,8 +583,8 @@ func (f *Facade) InFlightTurns(ctx context.Context, channel string) ([]InFlightT
 	return turns, nil
 }
 
-// InFlightTurn returns the turn a previous process left running on msg's
-// thread, when the binding records one. It lets a reply into the thread
+// InFlightTurn returns the unsettled delivery on msg's thread, when the
+// binding records one. It lets a reply into the thread
 // deliver the result before it is handled, for a turn the resubscription at
 // start could not reach (no token for its user at the time, the controller
 // unreachable).
@@ -613,12 +612,11 @@ func inFlightTurn(key store.Key, entry store.Entry) InFlightTurn {
 	}
 }
 
-// ResumeTurn resubscribes to taskID on msg's thread and streams what is left
-// of it — for a task that finished meanwhile, its result — as OutboundDeltas
-// under msg's identity. The record of the in-flight turn goes when the task
-// quiesces, and at once when the controller no longer knows the task or the
-// session (nothing is left to deliver); any other failure keeps it for a
-// later attempt.
+// ResumeTurn resubscribes to taskID on msg's thread and streams its remaining
+// result as OutboundDeltas under msg's identity. The delivery record stays until
+// CompleteDelivery acknowledges rendering or a persisted pending prompt. A task
+// the controller no longer knows has no result to deliver, so its record is cleared;
+// other subscription failures keep the record for a later attempt.
 func (f *Facade) ResumeTurn(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error) {
 	ctx, key, sessionID, err := f.taskCaller(ctx, msg, taskID)
 	if err != nil {
