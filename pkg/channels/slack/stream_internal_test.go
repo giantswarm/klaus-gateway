@@ -856,6 +856,19 @@ func TestEffectiveToolName(t *testing.T) {
 				"isError": false, "content": []any{}, "tool": map[string]any{"name": "x_kubernetes_get", "server": "kubernetes"},
 			})},
 		}, "x_kubernetes_get"},
+		{"legacy result metadata", &channels.ToolActivity{
+			Name: musterCallToolMetaTool, Response: map[string]any{
+				"_meta": map[string]any{legacyMusterDispatchedToolMetaKey: map[string]any{"name": "x_legacy_read"}},
+			},
+		}, "x_legacy_read"},
+		{"canonical metadata takes precedence", &channels.ToolActivity{
+			Name: musterCallToolMetaTool, Response: map[string]any{
+				"_meta": map[string]any{
+					musterDispatchedToolMetaKey:       map[string]any{"name": "x_current_read"},
+					legacyMusterDispatchedToolMetaKey: map[string]any{"name": "x_legacy_read"},
+				},
+			},
+		}, "x_current_read"},
 		{"result _meta", &channels.ToolActivity{
 			Name: musterCallToolMetaTool, Response: map[string]any{
 				"content": []any{map[string]any{"type": "text", "text": "not json"}},
