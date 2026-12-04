@@ -9,7 +9,7 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next: a Slack thread's turn is held through a lock on Valkey
+## 4.22.0 - a Slack thread's turn is held through a lock on Valkey
 
 On the `valkey` routing store, a Slack thread's turn now takes a lock under
 `klaus-gateway:lock:` (the routing prefix with `route:` swapped for `lock`), held for 5 s and
@@ -30,7 +30,7 @@ exactly-once Slack delivery. Keep pod clocks synchronized and the Valkey lock ke
 The shared `secret` account-link store and the remaining prompt-state work are required
 before lifting the chart's replica limit.
 
-## Next: Slack events are deduplicated in the routing store
+## 4.22.0 - Slack events are deduplicated in the routing store
 
 The Slack adapter now keeps the event ids and message timestamps it deduplicates on in the
 routing store instead of in process memory, so a gateway process sharing a `valkey` store with
@@ -43,7 +43,7 @@ On `bolt` the keys go into a new `dedup` bucket. Deduplication is best effort du
 outages and crashes; acceptance does not guarantee a command executed after acknowledgement.
 Nothing needs to be done; the chart still runs the Slack adapter as one replica.
 
-## Next — a Slack thread starts a fresh Session after its Session was deleted
+## 4.22.0 - a Slack thread starts a fresh Session after its Session was deleted
 
 When the gateway resets a thread's Session (the recovery from a corrupt history) or finds it
 deleted from another surface, the thread's next turn now starts a fresh Session. Before, kagent
@@ -56,7 +56,7 @@ keeps its request id and its Session.
 - A thread whose Session an older gateway reset, or found deleted, has no such record: its
   starts of that agent stay refused. The person starts a new thread.
 
-## Next — a Slack thread starts the public agent after agent-manager's upgrade
+## 4.22.0 - a Slack thread starts the public agent after agent-manager's upgrade
 
 When an agent-manager older than v4.2.0-rc.2 answers a public agent's start in a Slack thread
 with a Session of the organization's own agent of that name, the gateway still refuses it and
