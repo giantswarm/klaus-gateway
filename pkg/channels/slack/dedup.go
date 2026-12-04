@@ -10,14 +10,19 @@ import (
 )
 
 const (
-	// inboundTimeout bounds preparation before Slack is acknowledged.
-	inboundTimeout = 2500 * time.Millisecond
-	// dedupFinishTimeout leaves the outcome write within Slack's 3 s acknowledgement budget.
+	// inboundTimeout bounds preparation before Slack is acknowledged. With
+	// dedupFinishTimeout it leaves half a second of Slack's 3 s
+	// acknowledgement budget to the network and the response.
+	inboundTimeout = 2000 * time.Millisecond
+	// dedupFinishTimeout bounds the write of a delivery's outcome after
+	// preparation.
 	dedupFinishTimeout = 500 * time.Millisecond
 	// reservationTTL bounds how long a crashed delivery blocks its retry.
 	reservationTTL = 2 * inboundTimeout
 	// acceptedTTL covers Slack's default two-hour delivery window.
-	acceptedTTL       = 2 * time.Hour
+	acceptedTTL = 2 * time.Hour
+	// dedupStoreTimeout bounds one call to the dedup store, so a slow store
+	// lets the delivery through within inboundTimeout instead of failing it.
 	dedupStoreTimeout = 500 * time.Millisecond
 	// dedupPollInterval bounds reads while another delivery holds a reservation.
 	dedupPollInterval = 100 * time.Millisecond
