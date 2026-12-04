@@ -65,14 +65,14 @@ func newSuspendTestAdapter(t *testing.T) (*Adapter, *suspendAPIRecorder) {
 // A prompt that expired is dead: its buttons lead nowhere, and the thread
 // nobody answered gets no next turn to correct the session, so the expiry
 // pass hands that thread back as idle and drops the task from its row.
-func TestExpireHeld_ReleasesTheSessionOfAnExpiredPrompt(t *testing.T) {
+func TestReconcileHeldState_ReleasesTheSessionOfAnExpiredPrompt(t *testing.T) {
 	a, rec := newSuspendTestAdapter(t)
 
 	storeTask(t, a, "1.0", &interruptedTask{TaskID: "old", Channel: "C-old"})
 	backdateTask(t, a, "C-old", "1.0", time.Now().Add(-heldTTL-time.Minute))
 	storeTask(t, a, "2.0", &interruptedTask{TaskID: "new", Channel: "C-new"})
 
-	a.expireHeld(t.Context(), time.Now())
+	a.reconcileHeldState(t.Context(), time.Now())
 
 	require.Equal(t, []statusCall{{channelID: "C-old", threadTS: "1.0", status: string(sessionActive)}}, rec.snapshot(),
 		"only the expired thread is released; the thread that just paused stays suspended")
@@ -80,7 +80,7 @@ func TestExpireHeld_ReleasesTheSessionOfAnExpiredPrompt(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, h.Interrupted)
 
-	a.expireHeld(t.Context(), time.Now())
+	a.reconcileHeldState(t.Context(), time.Now())
 	require.Len(t, rec.snapshot(), 1, "a task already dropped is not released again")
 }
 

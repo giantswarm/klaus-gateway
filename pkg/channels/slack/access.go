@@ -101,12 +101,16 @@ func (p *recordAccess) Grant(ctx context.Context, channelID, threadID, userID st
 		if !found {
 			return false
 		}
-		if !slices.Contains(e.Granted, userID) {
-			e.Granted = append(e.Granted, userID)
-		}
+		grantThreadAccess(e, userID)
 		return true
 	})
 	if err != nil {
 		slog.Warn("slack: write grant failed", "thread", threadID, "user", userID, "error", err)
+	}
+}
+
+func grantThreadAccess(e *store.Entry, userID string) {
+	if !slices.Contains(e.Granted, userID) {
+		e.Granted = append(e.Granted, userID)
 	}
 }

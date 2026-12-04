@@ -598,16 +598,28 @@ so on a persistent store (`routing.store: valkey` or `bolt`) a restart changes n
 agent, same initiator, same grants, and the same messages held for the thread — those parked
 while their sender signs in or while the initiator decides on a newcomer, those queued in the
 thread's inbox, and the prompt a paused task waits on. The adapter keeps that held state in the
-row's `held` field. Account-link and Allow queues are mirrored from process memory and restored
-at startup. Interrupted tasks, workspace prompts, collaborator workspace-access queues and the
-inbox are read and changed directly in the row through compare-and-set. A sign-in, an
-Allow or an Approve after a restart replays or resumes as it would have before it, a sign-in
-completed while the gateway was down replays at start, and the queued messages run at start, in
-order (see [Message flow](#message-flow)); a `mute` drops the thread's parked and queued
-messages from the row, and a replay of a message written before the thread's mute runs nothing
+row's `held` field, and only there: every part of it is read and changed in the row through
+compare-and-set, by whichever gateway process a message, a click or a sign-in reaches. A
+sign-in or an Allow moves the person's parked messages into the thread's inbox in one write,
+so of two processes serving it one does; the inbox runs them in order under the thread's turn
+lock. A sign-in, an Allow or an Approve after a restart replays or resumes as it would have
+before it, a sign-in completed while no process moved the messages (during a shutdown) replays
+at start, and the queued messages run at start, in order (see [Message flow](#message-flow));
+a `mute` drops the thread's parked and queued messages from the row in the write that mutes it,
+and a replay of a message written before the thread's mute runs nothing
 (see the muted-thread entry under [Threads and conversations](#threads-and-conversations)).
 Parked and queued messages and a paused prompt still expire after 24 hours. A parked or queued
 message is stored without its sender's token and without attachment bytes it can download again.
+Link callbacks retry transient store failures within the adapter's recovery window. The
+10-minute held-state pass also releases input from linked senders and restarts queued inboxes,
+so work left by a stopped process does not require another message or a restart.
+
+Account linking connects a Slack user to their sign-in identity. **Allow** grants that user
+permission to instruct the agent in one thread. These are application controls, separate from
+an OAuth authorization grant and from MCP URL elicitation. The internal `ReleaseReason`
+records `account_link` or `thread_access` for replay failure reporting; it is not a protocol
+field. A2A tasks waiting for input retain their task ID when resumed; the kagent HITL extension
+also retains the prompt request ID to identify the particular interruption being answered.
 The gateway never reads Slack history — no
 `conversations.replies`, no re-parsing the opening message or the slash command's root — to
 recover any of it; the routing-store row is the only carrier. On `routing.store: memory` a

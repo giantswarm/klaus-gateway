@@ -221,7 +221,7 @@ func TestDispatch_ParkedMessageLeavesNoTurnRecord(t *testing.T) {
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", a.DefaultAgent))
 
 	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", SenderID: "U1", Text: "hello"}
-	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
+	require.ErrorIs(t, a.dispatch(t.Context(), msg, "D1"), errInputMoved, "the parked message left the inbox")
 	require.Empty(t, h.findAll("record", channels.RecordTurnComplete))
 	_, outcome, _ := rec.last()
 	require.Empty(t, outcome)

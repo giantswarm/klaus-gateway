@@ -29,65 +29,118 @@ func TestInterruptedTask_ExpiredReadsAsNone(t *testing.T) {
 	require.True(t, a.hasInterruptedTask(t.Context(), "", "t-new"))
 }
 
-func TestParkUntilAllowed_SweepsExpiredEntries(t *testing.T) {
-	a := &Adapter{}
-	a.parkUntilAllowed("t1", "U-old", &pendingAccessReq{msg: channels.InboundMessage{Text: "old"}})
-	a.pendingAccessMu.Lock()
-	a.pendingAccess[slackThreadKey("", "t1")]["U-old"][0].storedAt = time.Now().Add(-heldTTL - time.Minute)
-	a.pendingAccessMu.Unlock()
-
-	a.parkUntilAllowed("t2", "U-new", &pendingAccessReq{msg: channels.InboundMessage{Text: "new"}})
-
-	require.Empty(t, a.takePendingAccess("", "t1", "U-old"), "expired parked request must be swept")
-	require.Len(t, a.takePendingAccess("", "t2", "U-new"), 1)
+// parkAccess parks a newcomer's message in thread t1 of C1 and returns what
+// parkUntilAllowed reported.
+func parkAccess(t *testing.T, a *Adapter, user, id, text string) (first, dropped bool) {
+	t.Helper()
+	parking, err := a.parkUntilAllowed(t.Context(), channels.InboundMessage{ThreadID: "t1", MessageID: id, Text: text}, "C1", user)
+	require.NoError(t, err)
+	return parking.PromptNeeded, parking.Dropped
 }
 
-// parkUntilAllowed reports new only for the first parked request per (thread,
-// user), so a burst replayed after sign-in posts the consent prompt once.
-func TestParkUntilAllowed_ReportsNewOnlyOnce(t *testing.T) {
-	a := &Adapter{}
-	first, _ := a.parkUntilAllowed("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: "m1"}})
+// backdateParked moves every message parked in thread t1 of C1 to at.
+func backdateParked(t *testing.T, a *Adapter, at time.Time) {
+	t.Helper()
+	require.NoError(t, a.updateHeld(t.Context(), "C1", "t1", func(_ store.Entry, _ bool, h *heldState) bool {
+		for _, parked := range []parkedBySender{h.AwaitingLink, h.AwaitingAccess} {
+			for _, held := range parked {
+				for i := range held {
+					held[i].StoredAt = at
+				}
+			}
+		}
+		return true
+	}))
+}
+
+// The expiry pass drops parked messages older than heldTTL from the row and
+// leaves the fresh ones.
+func TestReconcileHeldState_DropsExpiredParkedMessages(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	parkAccess(t, a, "U-old", "1.1", "old")
+	_, err := a.parkForAccountLink(t.Context(), channels.InboundMessage{ThreadID: "t1", MessageID: "1.2", Text: "old"}, "C1", "U-link")
+	require.NoError(t, err)
+	backdateParked(t, a, time.Now().Add(-heldTTL-time.Minute))
+	parkAccess(t, a, "U-new", "1.3", "new")
+
+	a.reconcileHeldState(t.Context(), time.Now())
+
+	h, err := a.readHeld(t.Context(), "C1", "t1")
+	require.NoError(t, err)
+	require.Empty(t, h.AwaitingLink, "an expired message parked for sign-in is dropped")
+	require.NotContains(t, h.AwaitingAccess, "U-old", "an expired message parked for consent is dropped")
+	require.Len(t, h.AwaitingAccess["U-new"], 1)
+}
+
+// A sender with fresh parked input has one consent prompt per thread.
+func TestParkUntilAllowed_PromptsOncePerSender(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	first, _ := parkAccess(t, a, "U1", "1.1", "m1")
 	require.True(t, first, "first parked request for a (thread, user) is new")
 
-	second, _ := a.parkUntilAllowed("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: "m2"}})
+	second, _ := parkAccess(t, a, "U1", "1.2", "m2")
 	require.False(t, second, "a repeat before approval must not re-prompt")
 
-	other, _ := a.parkUntilAllowed("t1", "U2", &pendingAccessReq{msg: channels.InboundMessage{Text: "m3"}})
+	other, _ := parkAccess(t, a, "U2", "1.3", "m3")
 	require.True(t, other, "a different user in the same thread is prompted independently")
+
+	backdateParked(t, a, time.Now().Add(-heldTTL-time.Minute))
+	again, _ := parkAccess(t, a, "U1", "1.4", "m4")
+	require.True(t, again, "a newcomer whose parked messages expired is prompted again")
 }
 
-// The pending-access queue keeps every message a newcomer sends before the
-// grant, in order, bounded by maxParkedMessages (oldest dropped).
+// The row keeps every message a newcomer sends before the grant, in order,
+// bounded by maxParkedMessages (oldest dropped), and once each.
 func TestParkUntilAllowed_QueueOrderAndCap(t *testing.T) {
-	a := &Adapter{}
+	a, _ := newTestAdapter(t)
 	for i := 1; i <= maxParkedMessages+2; i++ {
-		_, dropped := a.parkUntilAllowed("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: fmt.Sprintf("m%d", i)}})
+		_, dropped := parkAccess(t, a, "U1", fmt.Sprintf("1.%d", i), fmt.Sprintf("m%d", i))
 		require.Equal(t, i > maxParkedMessages, dropped, "an eviction is reported exactly when the cap overflows (message %d)", i)
 	}
+	_, dropped := parkAccess(t, a, "U1", "1.7", "m7")
+	require.False(t, dropped, "a message parked again is not parked twice")
 
-	got := a.takePendingAccess("", "t1", "U1")
-	require.Len(t, got, maxParkedMessages, "the queue is capped")
+	got, err := a.takeMessagesAwaitingThreadAccess(t.Context(), "C1", "t1", "U1", "")
+	require.NoError(t, err)
 	var texts []string
-	for _, r := range got {
-		texts = append(texts, r.msg.Text)
+	for _, m := range got {
+		texts = append(texts, m.Msg.Text)
 	}
 	require.Equal(t, []string{"m3", "m4", "m5", "m6", "m7"}, texts, "oldest dropped past the cap, order preserved")
-	require.Empty(t, a.takePendingAccess("", "t1", "U1"), "take clears the queue")
+	again, err := a.takeMessagesAwaitingThreadAccess(t.Context(), "C1", "t1", "U1", "")
+	require.NoError(t, err)
+	require.Empty(t, again, "take clears the queue")
 }
 
-// takePendingLogin drops entries older than heldTTL, so a sign-in completed
-// long after the message was parked does not replay a stale question.
-func TestTakePendingLogin_DropsExpiredEntries(t *testing.T) {
-	a := &Adapter{}
-	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T1", Text: "stale"}})
-	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T1", Text: "fresh"}})
-	a.pendingLoginMu.Lock()
-	a.pendingLogin["U1"][slackThreadKey("", "T1")][0].storedAt = time.Now().Add(-heldTTL - time.Minute)
-	a.pendingLoginMu.Unlock()
+// Parking a message the inbox handed to dispatch takes it out of the inbox in
+// the same write, so the row never holds it twice.
+func TestParkUntilAllowed_TakesTheMessageOutOfTheInbox(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "t1", MessageID: "1.1", SenderID: "U1", Text: "m1"}
+	require.NoError(t, a.updateHeld(t.Context(), "C1", "t1", func(_ store.Entry, _ bool, h *heldState) bool {
+		h.Inbox = []queuedMessage{{heldMessage: heldMessageOf(msg, "C1", time.Now())}}
+		return true
+	}))
+	_, err := a.parkUntilAllowed(t.Context(), msg, "C1", "U1")
+	require.NoError(t, err)
+	h, err := a.readHeld(t.Context(), "C1", "t1")
+	require.NoError(t, err)
+	require.Empty(t, h.Inbox)
+	require.Len(t, h.AwaitingAccess["U1"], 1)
+}
 
-	got := a.takePendingLogin("U1")
-	require.Len(t, got[slackThreadKey("", "T1")], 1)
-	require.Equal(t, "fresh", got[slackThreadKey("", "T1")][0].msg.Text, "the expired entry is dropped, the fresh one survives")
+// A take drops entries older than heldTTL, so a decision made long after the
+// message was parked does not run a stale question.
+func TestTakeMessagesAwaitingThreadAccess_DropsExpiredEntries(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	parkAccess(t, a, "U1", "1.1", "stale")
+	backdateParked(t, a, time.Now().Add(-heldTTL-time.Minute))
+	parkAccess(t, a, "U1", "1.2", "fresh")
+
+	got, err := a.takeMessagesAwaitingThreadAccess(t.Context(), "C1", "t1", "U1", "")
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "fresh", got[0].Msg.Text, "the expired entry is dropped, the fresh one survives")
 }
 
 // inboxHarness is a started adapter on a memory recorder whose thread

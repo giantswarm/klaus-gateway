@@ -124,7 +124,7 @@ func (a *Adapter) queueWorkspaceAccessMessages(ctx context.Context, msg channels
 			return hadParked
 		}
 		held = append(held, heldMessageOf(msg, slackChannel, now))
-		h.prependHeld(held)
+		h.prependHeld(held, "")
 		queued = true
 		return true
 	})

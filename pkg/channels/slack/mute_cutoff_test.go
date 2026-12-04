@@ -7,44 +7,37 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
-	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 func TestMuteCleanupKeepsInputNewerThanTheCommand(t *testing.T) {
-	adapter, _ := newTestAdapter(t)
-	key := slackThreadKey("C1", "100.000")
-	message := func(timestamp, user string) channels.InboundMessage {
-		return channels.InboundMessage{Channel: ChannelName, ChannelID: key.ChannelID, ThreadID: key.ThreadID, MessageID: timestamp, SenderID: user}
+	message := func(timestamp, user string) heldMessage {
+		return heldMessageOf(channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "100.000", MessageID: timestamp, SenderID: user}, "C1", time.Now())
 	}
-	adapter.pendingLogin = map[string]map[store.Key][]*pendingLoginReq{
-		"U1": {key: {{msg: message("100.001", "U1")}, {msg: message("100.003", "U1")}}},
+	held := heldState{
+		AwaitingLink:            parkedBySender{"U1": {message("100.001", "U1"), message("100.003", "U1")}},
+		AwaitingAccess:          parkedBySender{"U2": {message("100.001", "U2"), message("100.003", "U2")}},
+		AwaitingWorkspaceAccess: parkedBySender{"U4": {message("100.001", "U4"), message("100.003", "U4")}},
+		AwaitingWorkspace:       &workspacePrompt{Messages: []heldMessage{message("100.001", "U5"), message("100.003", "U5")}},
+		Inbox: []queuedMessage{
+			{heldMessage: message("100.000", "U3")},
+			{heldMessage: message("100.001", "U3")},
+			{heldMessage: message("100.003", "U3")},
+		},
 	}
-	adapter.pendingAccess = map[store.Key]map[string][]*pendingAccessReq{
-		key: {"U2": {{msg: message("100.001", "U2")}, {msg: message("100.003", "U2")}}},
-	}
-	held := heldState{Inbox: []queuedMessage{
-		{heldMessage: heldMessageOf(message("100.000", "U3"), "C1", time.Now())},
-		{heldMessage: heldMessageOf(message("100.001", "U3"), "C1", time.Now())},
-		{heldMessage: heldMessageOf(message("100.003", "U3"), "C1", time.Now())},
-	}}
-	raw, err := held.marshal()
-	require.NoError(t, err)
-	require.NoError(t, adapter.gw.UpdateThreadRecord(t.Context(), key.Channel, key.ChannelID, key.ThreadID, func(entry *store.Entry, _ bool) bool {
-		entry.Held = raw
-		return true
-	}))
-	require.True(t, adapter.claimInbox(key.ChannelID, key.ThreadID))
-	adapter.setInboxRunning(key, "100.000")
-	require.Equal(t, []string{"U1", "U2", "U3"}, adapter.dropBeforeMute(t.Context(), key.ChannelID, key.ThreadID, "100.002"))
-	entry, found, err := adapter.gw.ThreadRecord(t.Context(), key.Channel, key.ChannelID, key.ThreadID)
-	require.NoError(t, err)
-	require.True(t, found)
-	remaining := adapter.heldOf(key.ThreadID, entry.Held)
-	require.Len(t, remaining.AwaitingLink["U1"], 1)
-	require.Equal(t, "100.003", remaining.AwaitingLink["U1"][0].Msg.MessageID)
-	require.Len(t, remaining.AwaitingAccess["U2"], 1)
-	require.Equal(t, "100.003", remaining.AwaitingAccess["U2"][0].Msg.MessageID)
-	require.Len(t, remaining.Inbox, 2)
-	require.Equal(t, "100.000", remaining.Inbox[0].Msg.MessageID)
-	require.Equal(t, "100.003", remaining.Inbox[1].Msg.MessageID)
+
+	require.Equal(t, []string{"U1", "U2", "U3", "U4", "U5"}, held.dropBeforeMute("100.002", "100.000"))
+
+	require.Len(t, held.AwaitingLink["U1"], 1)
+	require.Equal(t, "100.003", held.AwaitingLink["U1"][0].Msg.MessageID)
+	require.Len(t, held.AwaitingAccess["U2"], 1)
+	require.Equal(t, "100.003", held.AwaitingAccess["U2"][0].Msg.MessageID)
+	require.Len(t, held.Inbox, 2)
+	require.Equal(t, "100.000", held.Inbox[0].Msg.MessageID, "the running message stays")
+	require.Equal(t, "100.003", held.Inbox[1].Msg.MessageID)
+	require.Len(t, held.AwaitingWorkspaceAccess["U4"], 1)
+	require.Equal(t, "100.003", held.AwaitingWorkspaceAccess["U4"][0].Msg.MessageID)
+	require.Len(t, held.AwaitingWorkspace.Messages, 1)
+	require.Equal(t, "100.003", held.AwaitingWorkspace.Messages[0].Msg.MessageID)
+	held.dropBeforeMute("100.004", "")
+	require.Nil(t, held.AwaitingWorkspace)
 }

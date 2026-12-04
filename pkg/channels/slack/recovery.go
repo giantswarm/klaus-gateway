@@ -98,14 +98,12 @@ const (
 	recoverRetry                       // failed for a reason that may clear
 )
 
-// Open starts restoration, delivery recovery and event consumption. Call once
+// Open starts the queued inboxes, delivery recovery and event consumption. Call once
 // after Start and configuration, before serving event handlers.
 func (a *Adapter) Open() {
-	restored := make(chan struct{})
-	a.heldRestored.Store(&restored)
-	a.background(a.restoreHeld)
+	a.background(a.kickQueuedInboxes)
 	a.background(a.recoverDeliveriesOnStartup)
-	a.background(a.expireHeldEvery)
+	a.background(a.reconcileHeldStateEvery)
 	if a.Locker != nil {
 		a.background(a.scanDeliveryRecovery)
 	}
@@ -211,12 +209,6 @@ func (a *Adapter) recoveryToken(ctx context.Context, slackUser string) (string, 
 func (a *Adapter) deliverRecordedTurn(ctx context.Context, turn channels.TurnDeliveryRecord) recoverOutcome {
 	ctx, done := a.registerTurn(ctx, turn.Msg.ChannelID, turn.Msg.ThreadID)
 	defer done()
-	if a.waitHeldRestored(ctx) != nil {
-		if channels.PreserveDeliveryRecord(ctx) {
-			return recoverRetry
-		}
-		return recoverSkip
-	}
 	lookupContext, cancelLookup := context.WithTimeout(ctx, recoverLookupTimeout)
 	current, found, lookupErr := a.gw.TurnDeliveryRecord(lookupContext, turn.Msg)
 	cancelLookup()
