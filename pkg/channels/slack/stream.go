@@ -745,10 +745,12 @@ func unwrapCallTool(tool *channels.ToolActivity) (name string, args map[string]a
 	return name, args, true
 }
 
-// musterDispatchedToolMetaKey is the _meta key under which muster (≥ 5.36.0)
+// musterDispatchedToolMetaKey is the _meta key under which muster
 // names the tool a call_tool call ran: {name, server, serverTool}. The same
 // object is the call_tool envelope's last field, "tool".
-const musterDispatchedToolMetaKey = "muster.giantswarm.io/tool"
+const musterDispatchedToolMetaKey = "io.giantswarm.muster/tool"
+
+const legacyMusterDispatchedToolMetaKey = "muster.giantswarm.io/tool"
 
 // effectiveToolName resolves the muster tool a result belongs to: the stream's
 // tool name directly, or, for a result of the call_tool meta-tool, the tool
@@ -775,6 +777,11 @@ func dispatchedToolName(resp map[string]any, depth int) string {
 	if meta, ok := resp["_meta"].(map[string]any); ok {
 		if name := toolObjectName(meta[musterDispatchedToolMetaKey]); name != "" {
 			return name
+		}
+		if _, present := meta[musterDispatchedToolMetaKey]; !present {
+			if name := toolObjectName(meta[legacyMusterDispatchedToolMetaKey]); name != "" {
+				return name
+			}
 		}
 	}
 	if name := toolObjectName(resp["tool"]); name != "" {
