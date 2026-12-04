@@ -45,7 +45,7 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	for _, channel := range []string{"C1", "C2"} {
 		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, SenderID: "U1", Text: "input-" + channel}
 		storeTask(t, adapter, thread, &interruptedTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
-		adapter.openWorkspaceChoice(thread, &workspaceChoice{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}})
+		require.NoError(t, adapter.openWorkspaceChoice(t.Context(), thread, &workspaceChoice{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}}))
 		adapter.parkPendingLogin("U1", &pendingLoginReq{msg: message, slackChannel: channel})
 		adapter.parkUntilAllowed(thread, "U2", &pendingAccessReq{msg: message, slackChannel: channel})
 		adapter.parkUntilWorkspaceReader(message, channel, "U1")
@@ -70,11 +70,15 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	require.Len(t, adapter.takePendingLogin("U1"), 2)
 	require.Len(t, adapter.takeWorkspaceConnectHeld("C1", thread, "U1"), 1)
 	require.Len(t, adapter.takeWorkspaceConnectHeld("C2", thread, "U1"), 1)
-	first := adapter.peekWorkspaceChoice("C1", thread)
+	first, err := adapter.peekWorkspaceChoice(t.Context(), "C1", thread)
+	require.NoError(t, err)
 	require.NotNil(t, first)
-	_, taken := adapter.takeWorkspaceChoice(thread, first)
+	_, taken, err := adapter.takeWorkspaceChoice(t.Context(), thread, first)
+	require.NoError(t, err)
 	require.True(t, taken)
-	require.NotNil(t, adapter.peekWorkspaceChoice("C2", thread))
+	second, err := adapter.peekWorkspaceChoice(t.Context(), "C2", thread)
+	require.NoError(t, err)
+	require.NotNil(t, second)
 }
 
 func TestThreadIdentity_PromptAnchorsAndSessionConnectsAreIndependent(t *testing.T) {

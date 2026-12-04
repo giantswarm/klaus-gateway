@@ -139,3 +139,56 @@ func backdateTask(t testing.TB, a *Adapter, slackChannel, threadID string, at ti
 		return true
 	}))
 }
+
+// A workspace choice opened by one process is claimed by a click on another,
+// once: a second click, on the first process, finds it being chosen. A choice
+// claimed by a process that died opens again once workspaceChoosingTimeout
+// has passed.
+func TestWorkspaceChoice_ClaimedOnceAcrossReplicas(t *testing.T) {
+	routes := memory.New()
+	a := newHeldAdapter(t, routes)
+	b := newHeldAdapter(t, routes)
+	ctx := t.Context()
+	opened := time.Now()
+	p := &workspaceChoice{Initiator: "U1", SlackChannel: "C1", StoredAt: opened, Messages: []heldMessage{parkedMessage("U1", "100.1"), parkedMessage("U1", "100.2")}}
+	require.NoError(t, a.openWorkspaceChoice(ctx, "T1", p))
+
+	open, err := b.peekWorkspaceChoice(ctx, "C1", "T1")
+	require.NoError(t, err)
+	first, ok, err := b.claimWorkspaceChoice(ctx, "T1", open)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "100.1", first.Msg.MessageID)
+
+	_, ok, err = a.claimWorkspaceChoice(ctx, "T1", p)
+	require.NoError(t, err)
+	require.False(t, ok, "the choice is being made on the other process")
+
+	require.NoError(t, a.updateHeld(ctx, "C1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
+		h.AwaitingWorkspace.ChoosingSince = time.Now().Add(-workspaceChoosingTimeout - time.Minute)
+		return true
+	}))
+	_, ok, err = a.claimWorkspaceChoice(ctx, "T1", p)
+	require.NoError(t, err)
+	require.True(t, ok, "an abandoned claim does not hold the choice forever")
+}
+
+// The messages held behind a workspace choice go to the thread's inbox once
+// the choice is made, in their order, and the choice closes; another choice
+// is left alone.
+func TestHeldState_QueueWorkspaceChoice(t *testing.T) {
+	p := &workspaceChoice{StoredAt: time.Now(), Messages: []heldMessage{parkedMessage("U1", "100.2"), parkedMessage("U2", "100.3")}}
+	other := &workspaceChoice{StoredAt: p.StoredAt.Add(time.Second)}
+	h := heldState{AwaitingWorkspace: p, Inbox: []queuedMessage{{heldMessage: parkedMessage("U3", "100.1")}}}
+
+	require.False(t, h.queueWorkspaceChoice(other))
+	require.NotNil(t, h.AwaitingWorkspace)
+
+	require.True(t, h.queueWorkspaceChoice(p))
+	require.Nil(t, h.AwaitingWorkspace)
+	ids := []string{}
+	for _, m := range h.Inbox {
+		ids = append(ids, m.Msg.MessageID)
+	}
+	require.Equal(t, []string{"100.1", "100.2", "100.3"}, ids)
+}

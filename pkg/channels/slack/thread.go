@@ -28,8 +28,6 @@ type threadState struct {
 	slot *turnSlot
 	// idleWaiters are deferred replays, run when the slot frees.
 	idleWaiters []func()
-	// workspace is the open workspace prompt and the messages it holds.
-	workspace *workspaceChoice
 	// workspaceConnect holds, by collaborator, the messages that wait for them
 	// to connect a provider the thread's workspace needs.
 	workspaceConnect map[string][]heldMessage
@@ -38,7 +36,7 @@ type threadState struct {
 // empty reports whether the thread carries no live turn state; an empty entry
 // is dropped from the threads map.
 func (st *threadState) empty() bool {
-	return st.slot == nil && len(st.idleWaiters) == 0 && st.workspace == nil && len(st.workspaceConnect) == 0
+	return st.slot == nil && len(st.idleWaiters) == 0 && len(st.workspaceConnect) == 0
 }
 
 // turnSlot is the state that lives exactly as long as one turn holds the

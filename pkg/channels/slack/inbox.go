@@ -294,7 +294,7 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 			continue
 		}
 		if ctx.Err() != nil {
-			if a.heldSnapshot(slackChannel, threadID).isParked(next.Msg.MessageID) {
+			if a.parkedNow(ctx, slackChannel, threadID, next.Msg.MessageID) {
 				a.settleQueued(ctx, slackChannel, threadID, next.Msg.MessageID)
 			}
 			return
@@ -398,6 +398,16 @@ func (a *Adapter) settleQueued(ctx context.Context, slackChannel, threadID, ts s
 			return false
 		}
 	}
+}
+
+// parkedNow reports whether the message at ts is parked, in this process's
+// memory or in the thread's row.
+func (a *Adapter) parkedNow(ctx context.Context, slackChannel, threadID, ts string) bool {
+	if a.heldSnapshot(slackChannel, threadID).isParked(ts) {
+		return true
+	}
+	h, err := a.readHeld(context.WithoutCancel(ctx), slackChannel, threadID)
+	return err == nil && h.isParked(ts)
 }
 
 // isParked reports whether h keeps the message at ts parked: for a sign-in, a

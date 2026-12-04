@@ -57,6 +57,12 @@ type heldTask struct {
 	StoredAt time.Time       `json:"stored_at"`
 }
 
+// queue appends m to h's inbox, as a message that waits for the thread's
+// turn.
+func (h *heldState) queue(m heldMessage) {
+	h.Inbox = append(h.Inbox, queuedMessage{heldMessage: m})
+}
+
 // interrupted is h's interrupted task, nil when there is none or it is older
 // than heldTTL.
 func (h heldState) interrupted(now time.Time) *interruptedTask {
@@ -195,11 +201,6 @@ func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 
 	a.threadsMu.Lock()
 	if st := a.threads[slackThreadKey(slackChannel, threadID)]; st != nil {
-		if st.workspace != nil {
-			p := *st.workspace
-			p.Messages = slices.Clone(p.Messages)
-			h.AwaitingWorkspace = &p
-		}
 		for user, held := range st.workspaceConnect {
 			if h.AwaitingWorkspaceReader == nil {
 				h.AwaitingWorkspaceReader = make(map[string][]heldMessage)
@@ -249,8 +250,8 @@ func (a *Adapter) waitHeldRestored(ctx context.Context) error {
 }
 
 // writeHeld writes what the adapter holds for threadID into the thread's row
-// now, with the row's inbox and interrupted task as they are; persistHeld
-// runs it in the background.
+// now, with the row's inbox, interrupted task and workspace choice as they
+// are; persistHeld runs it in the background.
 func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) error {
 	return a.writeHeldKeeping(ctx, slackChannel, threadID, nil)
 }
@@ -259,9 +260,9 @@ func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) 
 // messages keep keeps: nil keeps them all.
 func (a *Adapter) writeHeldKeeping(ctx context.Context, slackChannel, threadID string, keep func(queuedMessage) bool) error {
 	return a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		inbox, interrupted := h.Inbox, h.Interrupted
+		inbox, interrupted, workspace := h.Inbox, h.Interrupted, h.AwaitingWorkspace
 		*h = a.heldSnapshot(slackChannel, threadID)
-		h.Inbox, h.Interrupted = inbox, interrupted
+		h.Inbox, h.Interrupted, h.AwaitingWorkspace = inbox, interrupted, workspace
 		if keep != nil {
 			h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool { return !keep(m) })
 		}
@@ -363,15 +364,6 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			a.pendingAccess[slackThreadKey(slackChannel, threadID)][user] = lastN(append(queue, a.pendingAccess[slackThreadKey(slackChannel, threadID)][user]...), maxParkedPerSender)
 		}
 		a.pendingAccessMu.Unlock()
-
-		if h.AwaitingWorkspace != nil && h.AwaitingWorkspace.SlackChannel == slackChannel && fresh(h.AwaitingWorkspace.StoredAt) && len(h.AwaitingWorkspace.Messages) > 0 {
-			p := h.AwaitingWorkspace
-			a.withThread(row.Key.ChannelID, threadID, func(st *threadState) {
-				if st.workspace == nil {
-					st.workspace = p
-				}
-			})
-		}
 
 		for user, held := range h.AwaitingWorkspaceReader {
 			held = slices.DeleteFunc(slices.Clone(held), func(m heldMessage) bool { return !belongs(m) })
