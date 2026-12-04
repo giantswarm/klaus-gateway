@@ -9,6 +9,12 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## 4.22.0 - Muster metadata keys
+
+The gateway accepts both `io.giantswarm.muster/tool` and the legacy
+`muster.giantswarm.io/tool` key when identifying a dispatched tool. Upgrade the
+gateway before deploying a Muster release that emits the canonical prefix.
+
 ## 4.22.0 - a Slack thread's turn is held through a lock on Valkey
 
 On the `valkey` routing store, a Slack thread's turn now takes a lock under
