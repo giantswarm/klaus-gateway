@@ -830,7 +830,11 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 			event, streamErr, more = next()
 		}
 		if PreserveTurnRecord(ctx) {
-			slog.Info("a2a: task record preserved for delivery recovery", "record", "task_delivery_preserved",
+			recordName := "task_delivery_preserved"
+			if taskID != "" && !terminal {
+				recordName = "task_left_running"
+			}
+			slog.Info("a2a: task record preserved for delivery recovery", "record", recordName,
 				"session", sessionID, "task", taskID, "channel", key.Channel, "thread", key.ThreadID, "cause", context.Cause(ctx))
 			return
 		}

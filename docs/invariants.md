@@ -155,6 +155,10 @@ or `helm/`. Add a line when a review finds a new one.
   adapter's memory keeps the row's `inbox`, and an inbox write keeps the rest of the row's `held`
   as it is: the inbox is written before Slack is answered, also before the start-up restore has
   read the row back (#528).
+- **Mute cleanup keeps messages newer than the mute command.** The confirmation can be
+  followed immediately by a new mention while cleanup still runs. Sign-in, consent and inbox
+  queues compare each message timestamp with the command's timestamp; newer input survives,
+  and the current inbox turn keeps its slot (#668).
 - **Delivery deduplication records acceptance, not execution.** The `event_id` and the
   message's (channel, ts) are reserved as `store.DedupRecord` entries for 5 s. Successful
   preparation before acknowledgement sets `Accepted` and retains the keys for two hours,

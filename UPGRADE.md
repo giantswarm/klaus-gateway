@@ -21,8 +21,9 @@ The Valkey user needs `EVAL`, `EVALSHA`, `SET`,
 `GET`, `DEL` and `PEXPIREAT` on those keys. The chart still runs
 the Slack adapter as one replica. The new `lock_lost` outcome of `klaus_gateway_turn_total`
 counts turns a process gave up after losing the lock.
-The lifecycle log record is `task_delivery_preserved` when shutdown or lock loss keeps a
-task's delivery journal, including a task that has already completed.
+The lifecycle log record remains `task_left_running` for a running task preserved through
+shutdown or lock loss. A terminal task whose delivery journal is preserved uses
+`task_delivery_preserved`.
 
 This coordinates delivery through one Valkey primary; it does not provide fencing or
 exactly-once Slack delivery. Keep pod clocks synchronized and the Valkey lock keys intact.
