@@ -24,7 +24,7 @@ func TestPersistence_InFlightTask(t *testing.T) {
 	k := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
 	require.NoError(t, storetest.Put(ctx, s1, k, store.Entry{
 		AgentRef: "sre", AgentInstanceID: "inst-1", TaskID: "task-7",
-		Resume:    map[string]string{"slack_user": "U1", "message_ts": "1700.0001"},
+		Recovery:  map[string]string{"slack_user": "U1", "message_ts": "1700.0001"},
 		CreatedAt: time.Now(), LastSeen: time.Now(),
 	}))
 	require.NoError(t, s1.Close())
@@ -39,5 +39,5 @@ func TestPersistence_InFlightTask(t *testing.T) {
 	require.Equal(t, "sre", got.AgentRef)
 	require.Equal(t, "inst-1", got.AgentInstanceID)
 	require.Equal(t, "task-7", got.TaskID)
-	require.Equal(t, map[string]string{"slack_user": "U1", "message_ts": "1700.0001"}, got.Resume)
+	require.Equal(t, map[string]string{"slack_user": "U1", "message_ts": "1700.0001"}, got.Recovery)
 }

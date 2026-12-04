@@ -131,6 +131,7 @@ const (
 // (flushing the queue first) and returns nil. The caller is responsible for
 // posting the approval prompt and registering the pending task.
 type batchedWriter struct {
+	taskID   string
 	client   *slackAPIClient
 	channel  string
 	threadTS string // thread root — the reply and the turn's prompts hang off it
@@ -232,13 +233,13 @@ type batchedWriter struct {
 	// previous process delivered of the turn this writer continues; skipText
 	// is how much answer text is still to be dropped, trimLead whether the
 	// whitespace the cut left in front is still to go, and leadTrimmed (under
-	// mu) how much of it went. onDelivered, when set, receives the delivery
+	// mu) how much of it went. onDeliveryProgress, when set, receives the delivery
 	// record after every flush.
-	carried     store.Delivered
-	skipText    int
-	trimLead    bool
-	leadTrimmed int
-	onDelivered func(ctx context.Context, d store.Delivered)
+	carried            store.DeliveryProgress
+	skipText           int
+	trimLead           bool
+	leadTrimmed        int
+	onDeliveryProgress func(ctx context.Context, d store.DeliveryProgress)
 	// ran is set by run(): a second cycle over the same writer opens a stream
 	// of its own instead of reopening the one the previous cycle closed.
 	ran bool
@@ -315,6 +316,9 @@ func (w *batchedWriter) run(ctx context.Context, ch <-chan channels.OutboundDelt
 					return ctx.Err()
 				}
 				return w.finish(ctx)
+			}
+			if d.TaskID != "" {
+				w.taskID = d.TaskID
 			}
 			if d.Usage != nil {
 				// kagent reports usage on each LLM call's artifact; add them for
@@ -637,7 +641,7 @@ const (
 // A transport failure on the exit call is retried a few times here, because
 // the working indicator does not clear itself.
 func (w *batchedWriter) setSessionStatus(ctx context.Context, status sessionStatus) {
-	if w.adapter == nil || w.adapter.sessionStatusUnsupported.Load() {
+	if w.adapter == nil || w.adapter.sessionStatusUnsupported.Load() || errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
 		return
 	}
 	// The title and the initiator ride on the call that can CREATE the session
@@ -651,6 +655,9 @@ func (w *batchedWriter) setSessionStatus(ctx context.Context, status sessionStat
 	base := context.WithoutCancel(ctx)
 	var err error
 	for attempt := 1; ; attempt++ {
+		if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+			return
+		}
 		cctx, cancel := context.WithTimeout(base, sessionStatusTimeout)
 		err = w.client.setSessionStatus(cctx, w.channel, w.threadTS, status, title, initiator)
 		cancel()
@@ -1024,6 +1031,9 @@ func (w *batchedWriter) closeStream(ctx context.Context) error {
 // message would keep animating and everything queued since the last append
 // would be lost. It runs on a context outliving the cancellation.
 func (w *batchedWriter) endStream(ctx context.Context) {
+	if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+		return
+	}
 	if w.streamTS == "" && !w.hasQueuedContent() {
 		return
 	}
@@ -1044,6 +1054,9 @@ func (w *batchedWriter) endStream(ctx context.Context) {
 // what pressing Stop mid-chunk used to do. An enclosing deadline that is nearer
 // still wins, so the closing pass keeps its own budget.
 func streamCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+		return context.WithCancel(ctx)
+	}
 	timeout := streamCallTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		if left := time.Until(deadline); left < timeout {

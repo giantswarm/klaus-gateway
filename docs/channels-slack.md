@@ -828,7 +828,7 @@ Turns are serialized per thread, and a message for the thread's conversation wai
 turn in the thread's **inbox**, a queue in the thread's row. The message is written there
 before Slack is answered: one store write after the inactive-thread gate's read, in both
 transports (the Events API's `200`, the Socket Mode envelope's acknowledgement). It leaves the
-inbox in the same store transaction that records its A2A task and resume data. Deduplication
+inbox in the same store transaction that records its A2A task and recovery data. Deduplication
 first reserves the event's `event_id` and the message's channel and timestamp in the routing
 store, suppressing redeliveries and the `app_mention` and `message` twins across processes.
 Accepted keys are retained for two hours to cover Slack's default delivery window. The
@@ -980,9 +980,13 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   The thread gets a one-line notice — `The gateway restarted while *<agent>* was working. The
   agent keeps going: its result is in the Dev Portal, and it is posted here when it is done.` — the
   working reaction is cleared, the reply's stream is closed where it stands, and the task is
-  **left running** at the controller. The new gateway process resubscribes to it on start (A2A
-  `SubscribeToTask` on the thread's Session, under the same user's freshly minted
-  token) and streams what is left into the thread, with the working reaction back on the
+  **left running** at the controller. On Valkey the process releases the thread's turn lock, and
+  any process that finds the turn recorded with no holder (every 15 s, or the thread's next reply)
+  takes the lock and delivers it. The new gateway process reads it with A2A `GetTask`,
+  delivers a finished or waiting task's snapshot, or uses `SubscribeToTask` while it works.
+  If it completes between the read and the subscription, the gateway reads it again.
+  Those calls use the same user's freshly minted token and deliver what is left into the thread,
+  with the working reaction back on the
   original message while it does. The answer text arrives whole when the task completes (the
   resubscription does not replay what streamed before it), so the process continues the
   reply where its predecessor left it rather than repeating it: the thread's row records, as
@@ -1001,6 +1005,20 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   a note that a reply in the thread brings the result — the restart notice's promise does not
   stand — and the thread's next reply delivers it, ahead of that reply's own answer; a task
   the controller no longer has gets a short note instead.
+
+The Valkey lock serializes the gateway's local delivery attempts; it is not an MCP or A2A
+protocol feature. Recovery refreshes the stored task and delivery cursor while holding the
+lock, and a completed task stays recorded until the adapter acknowledges delivery after its
+final flush. A lock error leaves queued input pending. Recovery has no fixed completion bound:
+the 15 s scan follows lock expiry, and store, token or controller failures require retries.
+The lock has no fencing token, and Slack calls and cursor writes are separate operations.
+Clock drift, loss of lock keys during Valkey failover, process pauses and a crash between a
+Slack write and its cursor update can still cause duplicate output. The chart's one-replica
+limit remains until shared prompt state and the shared account-link store are ready.
+Recovery mints credentials only after refreshing the stored resume identity. If that person
+is signed out, their task and later input stay pending; another person's bearer is not substituted.
+Remote cancellation requires a recorded A2A Task ID. During the earlier startup window,
+`stop` reports that cancellation could not be confirmed and can be retried.
 
 The recovery rides on the thread's routing-store binding, which records the task in flight
 while a turn runs, and with it what of the reply has landed (`delivered`: the answer text's

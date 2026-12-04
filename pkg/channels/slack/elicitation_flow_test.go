@@ -139,7 +139,7 @@ func TestURLElicitation_GenericPromptResumesOnDone(t *testing.T) {
 	resume := sent.resumes()[0]
 	require.Equal(t, channels.DecisionApprove, resume.Decision.Type, "Done accepts the elicitation; muster decides the outcome")
 	require.Equal(t, "elicit-1", resume.Decision.RequestID)
-	require.Equal(t, "U1", resume.Subject)
+	require.Equal(t, "U1", resume.SenderID)
 	require.Eventually(t, func() bool { return strings.Contains(capturedBody(), "Done. The agent continues.") },
 		flowWait, 20*time.Millisecond, "the prompt is replaced")
 	time.Sleep(200 * time.Millisecond)
@@ -277,7 +277,7 @@ func TestURLElicitation_ReturnNeedsThePromptsOwnValue(t *testing.T) {
 
 	getReturn(t, adapter, back)
 	require.Eventually(t, func() bool { return len(sent.resumes()) == 1 }, flowWait, 20*time.Millisecond, "muster's return resumes the prompt")
-	require.Equal(t, "U1", sent.resumes()[0].Subject, "as the person the prompt was posted for")
+	require.Equal(t, "U1", sent.resumes()[0].SenderID, "as the person the prompt was posted for")
 }
 
 // A link off muster's origin gets no return, so no return resumes its

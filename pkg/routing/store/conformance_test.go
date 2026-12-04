@@ -104,8 +104,8 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		now := time.Now().UTC().Truncate(time.Second)
 		in := store.Entry{
 			AgentRef: "kagent/sre-agent", AgentInstanceID: "i-1", TaskID: "task-7",
-			Resume: map[string]string{"slack_user": "U1"},
-			Delivered: store.Delivered{
+			Recovery: map[string]string{"slack_user": "U1"},
+			DeliveryProgress: store.DeliveryProgress{
 				TextLen: 42, StreamTS: "1700000000.000200", StreamLen: 30,
 			},
 			Initiator: "U1", Granted: []string{"U2", "U3"},
@@ -118,8 +118,8 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.Equal(t, in.AgentRef, got.AgentRef)
 		require.Equal(t, in.AgentInstanceID, got.AgentInstanceID)
 		require.Equal(t, in.TaskID, got.TaskID)
-		require.Equal(t, in.Resume, got.Resume)
-		require.Equal(t, in.Delivered, got.Delivered)
+		require.Equal(t, in.Recovery, got.Recovery)
+		require.Equal(t, in.DeliveryProgress, got.DeliveryProgress)
 		require.Equal(t, in.Initiator, got.Initiator)
 		require.Equal(t, in.Granted, got.Granted)
 

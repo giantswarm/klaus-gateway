@@ -114,7 +114,7 @@ func TestMCPSignIn_ConsentResumesThePausedTask(t *testing.T) {
 	resume := sent.resumes()[0]
 	require.Equal(t, channels.DecisionApprove, resume.Decision.Type, "the consent accepts")
 	require.Equal(t, "sign-in-1", resume.Decision.RequestID, "the answer names the request it answers")
-	require.Equal(t, "U1", resume.Subject)
+	require.Equal(t, "U1", resume.SenderID)
 	require.Equal(t, "Done, continue", resume.Text)
 	require.Eventually(t, func() bool { return strings.Contains(capturedBody(), "Done. The agent continues.") },
 		flowWait, 20*time.Millisecond, "the prompt says the agent continues once signed in")

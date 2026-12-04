@@ -47,6 +47,7 @@ func TestUsage_CarriesAcrossApprovalPause(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "deleted")
 	}, flowWait, 50*time.Millisecond, "approved turn completes")
+	waitThreadIdle(t, a, "800.000")
 
 	sendEvent(t, srv, dmThreadEvent("U1", "usage", "802.000", "800.000"))
 	require.Eventually(t, func() bool {

@@ -9,6 +9,27 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next: a Slack thread's turn is held through a lock on Valkey
+
+On the `valkey` routing store, a Slack thread's turn now takes a lock under
+`klaus-gateway:lock:` (the routing prefix with `route:` swapped for `lock`), held for 5 s and
+extended while the turn runs. A process that finds the thread held by another one treats it as
+busy; a lock error also leaves queued input pending. A `stop` or `mute` on another process
+requests cancellation through the controller. Recovery scans every 15 s and can resume a
+recorded task after its lock expires; token, store and controller failures delay recovery.
+The Valkey user needs `EVAL`, `EVALSHA`, `SET`,
+`GET`, `DEL` and `PEXPIREAT` on those keys. The chart still runs
+the Slack adapter as one replica. The new `lock_lost` outcome of `klaus_gateway_turn_total`
+counts turns a process gave up after losing the lock.
+The lifecycle log record remains `task_left_running` for a running task preserved through
+shutdown or lock loss. A waiting or terminal task whose delivery journal is preserved uses
+`task_delivery_preserved`.
+
+This coordinates delivery through one Valkey primary; it does not provide fencing or
+exactly-once Slack delivery. Keep pod clocks synchronized and the Valkey lock keys intact.
+The shared `secret` account-link store and the remaining prompt-state work are required
+before lifting the chart's replica limit.
+
 ## Next: Slack events are deduplicated in the routing store
 
 The Slack adapter now keeps the event ids and message timestamps it deduplicates on in the

@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -179,7 +180,7 @@ func (a *Adapter) maybeAnnounceResume(ctx context.Context, msg channels.InboundM
 	// Session binding (a conversation from before the cut-over, or one
 	// whose session was deleted), so surface the conclusive outcome at info.
 	a.Logger.Info("slack: session resume check", "record", "resume_check",
-		"thread", msg.ThreadID, "channel_id", msg.ChannelID, "subject", msg.Subject, "exists", exists)
+		"thread", msg.ThreadID, "channel_id", msg.ChannelID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "exists", exists)
 
 	a.resumeMu.Lock()
 	if a.resumeChecked == nil {

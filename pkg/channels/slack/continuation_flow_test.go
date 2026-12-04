@@ -65,7 +65,7 @@ func toolStep(name string) channels.OutboundDelta {
 func seedInFlightRow(ctx context.Context, rec *slackadapter.MemoryRecorder) {
 	_ = rec.UpdateThreadRecord(ctx, "slack", "D1", "555.000", func(e *store.Entry, _ bool) bool {
 		e.AgentRef, e.AgentInstanceID, e.TaskID = "test-agent", "inst-1", "task-9"
-		e.Resume = map[string]string{"slack_user": "U1", "message_ts": "555.000"}
+		e.Recovery = map[string]string{"slack_user": "U1", "message_ts": "555.000"}
 		return true
 	})
 }
@@ -100,17 +100,17 @@ func TestRestart_ContinuedTurnPostsOnlyWhatFollows(t *testing.T) {
 	row, ok, err := shared.ThreadRecord(t.Context(), "slack", "D1", "555.000")
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, store.Delivered{TextLen: len(opening)}, row.Delivered,
+	require.Equal(t, store.DeliveryProgress{TextLen: len(opening)}, row.DeliveryProgress,
 		"the row records what the first process delivered")
 
-	turn := channels.InFlightTurn{
-		Msg:       channels.InboundMessage{Channel: "slack", ChannelID: "D1", ThreadID: "555.000", AgentRef: row.AgentRef, Resume: row.Resume},
-		TaskID:    row.TaskID,
-		Delivered: row.Delivered,
+	turn := channels.TurnDeliveryRecord{
+		Msg:              channels.InboundMessage{Channel: "slack", ChannelID: "D1", ThreadID: "555.000", AgentRef: row.AgentRef, Recovery: row.Recovery},
+		TaskID:           row.TaskID,
+		DeliveryProgress: row.DeliveryProgress,
 	}
 	gw2 := &stubGateway{records: shared, resumes: &stubResumes{
 		durable: true,
-		turns:   []channels.InFlightTurn{turn},
+		turns:   []channels.TurnDeliveryRecord{turn},
 		deltas:  map[string][]channels.OutboundDelta{"task-9": {toolStep("team"), {Content: opening + tail}, {Done: true}}},
 	}}
 	a2, _ := newEventsAdapter(t, gw2, api.URL)
@@ -133,7 +133,7 @@ func TestRestart_ContinuedTurnPostsOnlyWhatFollows(t *testing.T) {
 
 	row, _, err = shared.ThreadRecord(t.Context(), "slack", "D1", "555.000")
 	require.NoError(t, err)
-	require.Equal(t, len(opening+tail), row.Delivered.TextLen, "the record now covers the whole answer")
+	require.Equal(t, len(opening+tail), row.DeliveryProgress.TextLen, "the record now covers the whole answer")
 }
 
 // The whole answer had landed before the restart: the continued turn has
@@ -143,10 +143,10 @@ func TestRecoverTurns_NothingLeftToPostSaysSo(t *testing.T) {
 	fake := newFakeSlackAPI()
 	const answer = "All three clusters run the same chart version."
 	turn := leftoverTurn("task-9")
-	turn.Delivered = store.Delivered{TextLen: len(answer)}
+	turn.DeliveryProgress = store.DeliveryProgress{TextLen: len(answer)}
 	gw := &stubGateway{resumes: &stubResumes{
 		durable: true,
-		turns:   []channels.InFlightTurn{turn},
+		turns:   []channels.TurnDeliveryRecord{turn},
 		deltas:  map[string][]channels.OutboundDelta{"task-9": {{Content: answer}, {Done: true}}},
 	}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)

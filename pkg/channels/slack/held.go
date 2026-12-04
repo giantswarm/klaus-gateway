@@ -163,6 +163,17 @@ func (a *Adapter) persistHeld(slackChannel, threadID string) {
 	})
 }
 
+func (a *Adapter) waitHeldRestored(ctx context.Context) error {
+	if restored := a.heldRestored.Load(); restored != nil {
+		select {
+		case <-*restored:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 // writeHeld writes what the adapter holds for threadID into the thread's row
 // now, with the row's inbox as it is; persistHeld runs it in the background.
 func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) error {

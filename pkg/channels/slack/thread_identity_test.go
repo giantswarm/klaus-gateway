@@ -14,13 +14,13 @@ import (
 func TestThreadIdentity_IndependentTurnsAndStops(t *testing.T) {
 	adapter, _ := newTestAdapter(t)
 	const thread = "100.000"
-	require.True(t, adapter.acquireThread("C1", thread))
-	require.True(t, adapter.acquireThread("C2", thread))
+	require.True(t, adapter.acquireThread(t.Context(), "C1", thread))
+	require.True(t, adapter.acquireThread(t.Context(), "C2", thread))
 	first, finishFirst := adapter.registerTurn(t.Context(), "C1", thread)
 	defer finishFirst()
 	second, finishSecond := adapter.registerTurn(t.Context(), "C2", thread)
 	defer finishSecond()
-	require.True(t, adapter.stopThread("C1", thread))
+	require.True(t, adapter.stopThread(t.Context(), "C1", thread))
 	require.Error(t, first.Err())
 	require.NoError(t, second.Err())
 	ready := make(chan struct{})
@@ -43,7 +43,7 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	adapter, _ := newTestAdapter(t)
 	const thread = "100.000"
 	for _, channel := range []string{"C1", "C2"} {
-		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, Subject: "U1", Text: "input-" + channel}
+		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, SenderID: "U1", Text: "input-" + channel}
 		adapter.storePendingTask(thread, &pendingTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
 		adapter.storeWorkspacePrompt(thread, &workspacePrompt{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}})
 		adapter.parkPendingLogin("U1", &pendingLoginReq{msg: message, slackChannel: channel})
@@ -127,7 +127,7 @@ func TestThreadIdentity_UsageTitlesAndToolLogsAreIndependent(t *testing.T) {
 func TestThreadIdentity_RestorationDiscardsForeignState(t *testing.T) {
 	adapter, _ := newTestAdapter(t)
 	const thread = "100.000"
-	message := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, Subject: "U1", Text: "foreign input"}
+	message := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, SenderID: "U1", Text: "foreign input"}
 	held := heldMessageOf(message, "C2", time.Now())
 	state := heldState{
 		Login:            map[string][]heldMessage{"U1": {held}},
