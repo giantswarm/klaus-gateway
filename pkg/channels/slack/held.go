@@ -216,12 +216,28 @@ func (a *Adapter) readHeld(ctx context.Context, slackChannel, threadID string) (
 	return held, nil
 }
 
-// updateHeld changes threadID's held state in one write of its row. change
-// reads the row e and changes h only, reporting whether it changed it; it may
-// run more than once (store.Store.Update), so whatever it reports to its
-// caller is reset at its start. The row is written only when the encoded held
-// state differs from the row's.
+// updateHeld preserves the row's lifetime when its held state is unchanged.
 func (a *Adapter) updateHeld(ctx context.Context, slackChannel, threadID string, change func(e store.Entry, found bool, h *heldState) bool) error {
+	return a.updateThreadState(ctx, slackChannel, threadID, func(entry *store.Entry, found bool, held *heldState) (threadStateChange, error) {
+		if !change(*entry, found, held) {
+			return threadStateUnchanged, nil
+		}
+		return threadHeldChanged, nil
+	})
+}
+
+type threadStateChange uint8
+
+const (
+	threadStateUnchanged threadStateChange = iota
+	threadHeldChanged
+	threadRecordChanged
+)
+
+// updateThreadState commits held input and related row fields together. change
+// performs no I/O and resets its results on every compare-and-set attempt.
+// A record change must commit even when the held encoding is unchanged.
+func (a *Adapter) updateThreadState(ctx context.Context, slackChannel, threadID string, change func(*store.Entry, bool, *heldState) (threadStateChange, error)) error {
 	if a.gw == nil {
 		return errNoThreadRecords
 	}
@@ -230,18 +246,23 @@ func (a *Adapter) updateHeld(ctx context.Context, slackChannel, threadID string,
 		stateErr = nil
 		h, err := unmarshalHeld(e.Held)
 		if err != nil {
-			stateErr = fmt.Errorf("decode held thread state: %w", err)
+			stateErr = errors.Join(errHeldUnavailable, fmt.Errorf("decode held thread state: %w", err))
 			return false
 		}
-		if !change(*e, found, &h) {
+		changed, err := change(e, found, &h)
+		if err != nil {
+			stateErr = err
+			return false
+		}
+		if changed == threadStateUnchanged {
 			return false
 		}
 		held, err := h.marshal()
 		if err != nil {
-			stateErr = fmt.Errorf("encode held thread state: %w", err)
+			stateErr = errors.Join(errHeldUnavailable, fmt.Errorf("encode held thread state: %w", err))
 			return false
 		}
-		if bytes.Equal(held, e.Held) {
+		if changed == threadHeldChanged && bytes.Equal(held, e.Held) {
 			return false
 		}
 		e.Held = held
@@ -251,7 +272,7 @@ func (a *Adapter) updateHeld(ctx context.Context, slackChannel, threadID string,
 		return errors.Join(errHeldUnavailable, err)
 	}
 	if stateErr != nil {
-		return errors.Join(errHeldUnavailable, stateErr)
+		return stateErr
 	}
 	return nil
 }
@@ -305,24 +326,28 @@ func (a *Adapter) kickQueuedInboxes(ctx context.Context) {
 
 func (a *Adapter) resumeThreadInboxes(ctx context.Context, rows []store.KeyEntry) {
 	queued := 0
-	linked := map[string]bool{}
+	tokenAvailableBySender := map[string]bool{}
 	for _, row := range rows {
 		if len(row.Entry.Held) == 0 {
 			continue
 		}
 		h := a.heldOf(row.Key.ThreadID, row.Entry.Held)
+		queuedForThread := len(h.Inbox) > 0
 		for user := range h.AwaitingLink {
-			if _, known := linked[user]; !known && a.OBO != nil {
+			if _, known := tokenAvailableBySender[user]; !known && a.OBO != nil {
 				_, err := a.OBO.TokenFor(ctx, user)
-				linked[user] = err == nil
+				tokenAvailableBySender[user] = err == nil
 			}
-			if linked[user] {
-				if err := a.releaseLinkedMessages(ctx, row.Key, user); err != nil {
+			if tokenAvailableBySender[user] {
+				released, err := a.releaseLinkedMessages(ctx, row.Key, user)
+				if err != nil {
 					a.Logger.Warn("slack: signed-in input waits for reconciliation", "thread", row.Key.ThreadID, "error", err)
+				} else {
+					queuedForThread = queuedForThread || released
 				}
 			}
 		}
-		if len(h.Inbox) > 0 {
+		if queuedForThread {
 			queued++
 			a.kickInbox(row.Key.ChannelID, row.Key.ThreadID)
 		}
@@ -340,18 +365,16 @@ func lastN[T any](s []T, n int) []T {
 	return s
 }
 
-// heldExpiryInterval is how often each process drops what expired from the
-// rows' held state.
-const heldExpiryInterval = 10 * time.Minute
+// heldReconcileInterval is the scan interval for expiry and missed releases.
+const heldReconcileInterval = 10 * time.Minute
 
-// expireHeldEvery drops, every heldExpiryInterval, the interrupted tasks the
-// rows keep past heldTTL. It runs within the adapter's lifecycle (Start):
-// without one, nothing would end it.
-func (a *Adapter) expireHeldEvery(ctx context.Context) {
+// reconcileHeldStateEvery expires held state and resumes eligible input within
+// the adapter lifecycle.
+func (a *Adapter) reconcileHeldStateEvery(ctx context.Context) {
 	if ctx.Done() == nil {
 		return
 	}
-	ticker := time.NewTicker(heldExpiryInterval)
+	ticker := time.NewTicker(heldReconcileInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -359,21 +382,18 @@ func (a *Adapter) expireHeldEvery(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		a.expireHeld(ctx, time.Now())
+		a.reconcileHeldState(ctx, time.Now())
 	}
 }
 
-// expireHeld drops what the rows keep past heldTTL: the parked messages,
-// silently, and the interrupted tasks. A thread nobody answered gets no next
-// turn to correct its session's "waiting for you", so the process whose write
-// drops the task hands the session back as idle; of processes racing on a
-// row, one does.
-func (a *Adapter) expireHeld(ctx context.Context, now time.Time) {
+// reconcileHeldState expires input and interrupted tasks, releases account-linked
+// input, and resumes inboxes. Expired tasks return their sessions to idle.
+func (a *Adapter) reconcileHeldState(ctx context.Context, now time.Time) {
 	lctx, cancel := context.WithTimeout(ctx, recoverListTimeout)
 	rows, err := a.gw.ThreadRecords(lctx, ChannelName)
 	cancel()
 	if err != nil {
-		a.Logger.Warn("slack: held state expiry unavailable", "error", err)
+		a.Logger.Warn("slack: held state reconciliation unavailable", "error", err)
 		return
 	}
 	for _, row := range rows {

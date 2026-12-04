@@ -60,12 +60,12 @@ func TestHeldReplicas_SignInOnAnotherReplicaRunsParkedMessagesOnce(t *testing.T)
 // newcomer's messages runs them, once, though the initiator clicks on both.
 func TestHeldReplicas_AllowOnAnotherReplicaRunsParkedMessagesOnce(t *testing.T) {
 	a, b, sends, responseURL := parkedReplicaPair(t)
-	first, _, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "can I ask too?"), "C001", "U_NEW")
+	parking, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "can I ask too?"), "C001", "U_NEW")
 	require.NoError(t, err)
-	require.True(t, first)
-	first, _, err = b.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.2", "hello?"), "C001", "U_NEW")
+	require.True(t, parking.PromptNeeded)
+	parking, err = b.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.2", "hello?"), "C001", "U_NEW")
 	require.NoError(t, err)
-	require.False(t, first, "the second replica does not prompt the initiator again")
+	require.False(t, parking.PromptNeeded, "the second replica does not prompt the initiator again")
 
 	var clicks sync.WaitGroup
 	for _, replica := range []*Adapter{a, b} {
@@ -83,7 +83,7 @@ func TestHeldReplicas_AllowOnAnotherReplicaRunsParkedMessagesOnce(t *testing.T) 
 // A Deny on another process drops what the first one parked.
 func TestHeldReplicas_DenyOnAnotherReplicaDropsParkedMessages(t *testing.T) {
 	a, b, sends, responseURL := parkedReplicaPair(t)
-	_, _, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "can I ask too?"), "C001", "U_NEW")
+	_, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "can I ask too?"), "C001", "U_NEW")
 	require.NoError(t, err)
 
 	b.handleAccessDecision(t.Context(), "C001", "T001", "U_NEW", "U_LINKED", responseURL, false)
@@ -99,11 +99,11 @@ func TestHeldReplicas_DenyOnAnotherReplicaDropsParkedMessages(t *testing.T) {
 // the first one parked before the mute, and keeps what came after it.
 func TestHeldReplicas_MuteOnAnotherReplicaDropsWhatWasParkedBefore(t *testing.T) {
 	a, b, _, _ := parkedReplicaPair(t)
-	_, _, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "before"), "C001", "U_NEW")
+	_, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "before"), "C001", "U_NEW")
 	require.NoError(t, err)
 	_, err = a.parkForAccountLink(t.Context(), replicaMessage("U_LINKED", "1.2", "before"), "C001", "U_LINKED")
 	require.NoError(t, err)
-	_, _, err = a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.9", "after"), "C001", "U_NEW")
+	_, err = a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.9", "after"), "C001", "U_NEW")
 	require.NoError(t, err)
 
 	var notes []string

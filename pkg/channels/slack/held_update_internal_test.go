@@ -2,6 +2,7 @@ package slack
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -76,6 +77,80 @@ func TestUpdateHeld_UnchangedStateWritesNothing(t *testing.T) {
 	after, _, err := routes.Get(ctx, slackThreadKey("C1", "T1"))
 	require.NoError(t, err)
 	require.Equal(t, before.LastSeen, after.LastSeen)
+}
+
+func TestApproveThreadAccess_PersistsPermissionWithoutHeldInput(t *testing.T) {
+	for name, newStore := range heldStores(t) {
+		t.Run(name, func(t *testing.T) {
+			adapter := newHeldAdapter(t, newStore(t))
+
+			queued, err := adapter.approveThreadAccess(t.Context(), "C1", "T1", "U2", "U1")
+
+			require.NoError(t, err)
+			require.False(t, queued)
+			require.True(t, adapter.accessPolicy().Allowed(t.Context(), "C1", "T1", "U2"))
+			entry, found, err := adapter.gw.ThreadRecord(t.Context(), ChannelName, "C1", "T1")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Empty(t, entry.Held)
+		})
+	}
+}
+
+func TestApproveThreadAccess_RetryRechecksInitiator(t *testing.T) {
+	routes := storetest.NewConflictOnceStore(memory.New())
+	adapter := newHeldAdapter(t, routes)
+	_, err := adapter.parkUntilAllowed(t.Context(), parkedMessage("U2", "100.1").Msg, "C1", "U2")
+	require.NoError(t, err)
+	routes.Arm(func(entry *store.Entry, _ bool) bool {
+		entry.Initiator = "U3"
+		return true
+	})
+
+	queued, err := adapter.approveThreadAccess(t.Context(), "C1", "T1", "U2", "U1")
+
+	require.ErrorIs(t, err, errAccessDecisionExpired)
+	require.NotErrorIs(t, err, errHeldUnavailable)
+	require.False(t, queued)
+	require.False(t, adapter.accessPolicy().Allowed(t.Context(), "C1", "T1", "U2"))
+	held, err := adapter.readHeld(t.Context(), "C1", "T1")
+	require.NoError(t, err)
+	require.Len(t, held.AwaitingAccess["U2"], 1)
+	require.Empty(t, held.Inbox)
+}
+
+func TestUpdateThreadState_FailedMutationPreservesWholeRow(t *testing.T) {
+	for name, newStore := range heldStores(t) {
+		for _, failure := range []string{"mutation", "encoding"} {
+			t.Run(name+"/"+failure, func(t *testing.T) {
+				adapter := newHeldAdapter(t, newStore(t))
+				before, _, err := adapter.gw.ThreadRecord(t.Context(), ChannelName, "C1", "T1")
+				require.NoError(t, err)
+				mutationErr := errors.New("mutation refused")
+
+				err = adapter.updateThreadState(t.Context(), "C1", "T1", func(entry *store.Entry, _ bool, held *heldState) (threadStateChange, error) {
+					grantThreadAccess(entry, "U2")
+					entry.MutedAt = "100.2"
+					if failure == "mutation" {
+						return threadStateUnchanged, mutationErr
+					}
+					held.Interrupted = &heldTask{Task: interruptedTask{Prompt: &channels.HitlPrompt{Args: map[string]any{"unencodable": make(chan struct{})}}}}
+					return threadRecordChanged, nil
+				})
+
+				if failure == "mutation" {
+					require.ErrorIs(t, err, mutationErr)
+					require.NotErrorIs(t, err, errHeldUnavailable)
+				} else {
+					require.ErrorIs(t, err, errHeldUnavailable)
+				}
+				after, found, err := adapter.gw.ThreadRecord(t.Context(), ChannelName, "C1", "T1")
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, before, after)
+			})
+		}
+	}
 }
 
 // A write that loses its compare-and-set to another process's runs again on
@@ -302,18 +377,18 @@ func TestDefaultWorkspace_DenialReportsEveryHeldMessage(t *testing.T) {
 	require.Contains(t, server.ephemeralTexts[1], "The agent's default workspace could not be used.")
 }
 
-func TestExpireHeld_KeepsTaskWhileThreadIsRunning(t *testing.T) {
+func TestReconcileHeldState_KeepsTaskWhileThreadIsRunning(t *testing.T) {
 	a := newHeldAdapter(t, memory.New())
 	a.bgStopped = true
 	storeTask(t, a, "T1", &interruptedTask{TaskID: "task-1", Channel: "C1", ChannelID: "C1"})
 	backdateTask(t, a, "C1", "T1", time.Now().Add(-heldTTL-time.Minute))
 	require.True(t, a.acquireThread(t.Context(), "C1", "T1"))
-	a.expireHeld(t.Context(), time.Now())
+	a.reconcileHeldState(t.Context(), time.Now())
 	held, err := a.readHeld(t.Context(), "C1", "T1")
 	require.NoError(t, err)
 	require.NotNil(t, held.Interrupted)
 	a.releaseThread("C1", "T1")
-	a.expireHeld(t.Context(), time.Now())
+	a.reconcileHeldState(t.Context(), time.Now())
 	held, err = a.readHeld(t.Context(), "C1", "T1")
 	require.NoError(t, err)
 	require.Nil(t, held.Interrupted)

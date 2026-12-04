@@ -33,9 +33,9 @@ func TestInterruptedTask_ExpiredReadsAsNone(t *testing.T) {
 // parkUntilAllowed reported.
 func parkAccess(t *testing.T, a *Adapter, user, id, text string) (first, dropped bool) {
 	t.Helper()
-	first, dropped, err := a.parkUntilAllowed(t.Context(), channels.InboundMessage{ThreadID: "t1", MessageID: id, Text: text}, "C1", user)
+	parking, err := a.parkUntilAllowed(t.Context(), channels.InboundMessage{ThreadID: "t1", MessageID: id, Text: text}, "C1", user)
 	require.NoError(t, err)
-	return first, dropped
+	return parking.PromptNeeded, parking.Dropped
 }
 
 // backdateParked moves every message parked in thread t1 of C1 to at.
@@ -55,7 +55,7 @@ func backdateParked(t *testing.T, a *Adapter, at time.Time) {
 
 // The expiry pass drops parked messages older than heldTTL from the row and
 // leaves the fresh ones.
-func TestExpireHeld_DropsExpiredParkedMessages(t *testing.T) {
+func TestReconcileHeldState_DropsExpiredParkedMessages(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	parkAccess(t, a, "U-old", "1.1", "old")
 	_, err := a.parkForAccountLink(t.Context(), channels.InboundMessage{ThreadID: "t1", MessageID: "1.2", Text: "old"}, "C1", "U-link")
@@ -63,7 +63,7 @@ func TestExpireHeld_DropsExpiredParkedMessages(t *testing.T) {
 	backdateParked(t, a, time.Now().Add(-heldTTL-time.Minute))
 	parkAccess(t, a, "U-new", "1.3", "new")
 
-	a.expireHeld(t.Context(), time.Now())
+	a.reconcileHeldState(t.Context(), time.Now())
 
 	h, err := a.readHeld(t.Context(), "C1", "t1")
 	require.NoError(t, err)
@@ -72,9 +72,8 @@ func TestExpireHeld_DropsExpiredParkedMessages(t *testing.T) {
 	require.Len(t, h.AwaitingAccess["U-new"], 1)
 }
 
-// parkUntilAllowed reports first only while the newcomer has no fresh message
-// parked, so a burst posts the consent prompt once.
-func TestParkUntilAllowed_ReportsFirstOnlyOnce(t *testing.T) {
+// A sender with fresh parked input has one consent prompt per thread.
+func TestParkUntilAllowed_PromptsOncePerSender(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	first, _ := parkAccess(t, a, "U1", "1.1", "m1")
 	require.True(t, first, "first parked request for a (thread, user) is new")
@@ -101,14 +100,14 @@ func TestParkUntilAllowed_QueueOrderAndCap(t *testing.T) {
 	_, dropped := parkAccess(t, a, "U1", "1.7", "m7")
 	require.False(t, dropped, "a message parked again is not parked twice")
 
-	got, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1", "")
+	got, err := a.takeMessagesAwaitingThreadAccess(t.Context(), "C1", "t1", "U1", "")
 	require.NoError(t, err)
 	var texts []string
 	for _, m := range got {
 		texts = append(texts, m.Msg.Text)
 	}
 	require.Equal(t, []string{"m3", "m4", "m5", "m6", "m7"}, texts, "oldest dropped past the cap, order preserved")
-	again, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1", "")
+	again, err := a.takeMessagesAwaitingThreadAccess(t.Context(), "C1", "t1", "U1", "")
 	require.NoError(t, err)
 	require.Empty(t, again, "take clears the queue")
 }
@@ -122,7 +121,7 @@ func TestParkUntilAllowed_TakesTheMessageOutOfTheInbox(t *testing.T) {
 		h.Inbox = []queuedMessage{{heldMessage: heldMessageOf(msg, "C1", time.Now())}}
 		return true
 	}))
-	_, _, err := a.parkUntilAllowed(t.Context(), msg, "C1", "U1")
+	_, err := a.parkUntilAllowed(t.Context(), msg, "C1", "U1")
 	require.NoError(t, err)
 	h, err := a.readHeld(t.Context(), "C1", "t1")
 	require.NoError(t, err)
@@ -132,13 +131,13 @@ func TestParkUntilAllowed_TakesTheMessageOutOfTheInbox(t *testing.T) {
 
 // A take drops entries older than heldTTL, so a decision made long after the
 // message was parked does not run a stale question.
-func TestTakeAccessMessages_DropsExpiredEntries(t *testing.T) {
+func TestTakeMessagesAwaitingThreadAccess_DropsExpiredEntries(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	parkAccess(t, a, "U1", "1.1", "stale")
 	backdateParked(t, a, time.Now().Add(-heldTTL-time.Minute))
 	parkAccess(t, a, "U1", "1.2", "fresh")
 
-	got, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1", "")
+	got, err := a.takeMessagesAwaitingThreadAccess(t.Context(), "C1", "t1", "U1", "")
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, "fresh", got[0].Msg.Text, "the expired entry is dropped, the fresh one survives")

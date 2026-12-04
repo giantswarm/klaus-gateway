@@ -84,10 +84,9 @@ func isInboxContext(ctx context.Context) bool {
 	return queued
 }
 
-// currentInboxInput prevents a stale reader from parking input another
-// drainer has already consumed.
-func currentInboxInput(ctx context.Context, held *heldState, messageID string) bool {
-	return !isInboxContext(ctx) || slices.ContainsFunc(held.Inbox, func(message queuedMessage) bool {
+// isStaleInboxInput detects queued input that has already left the inbox.
+func isStaleInboxInput(ctx context.Context, held *heldState, messageID string) bool {
+	return isInboxContext(ctx) && !slices.ContainsFunc(held.Inbox, func(message queuedMessage) bool {
 		return message.Msg.MessageID == messageID
 	})
 }

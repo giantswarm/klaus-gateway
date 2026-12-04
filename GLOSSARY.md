@@ -22,3 +22,19 @@ _Avoid_: Task completion
 **Sender**:
 The person identified by a stable channel user ID. Their display email is attribution; their authenticated identity comes from the token's claims.
 _Avoid_: Subject for a channel user ID
+
+**Account linking**:
+The association of a Slack user with their sign-in identity. A linked account does not by itself grant permission to instruct an agent in another person's thread.
+_Avoid_: Thread access, elicitation completion
+
+**Thread access**:
+Permission to instruct the agent in one thread, held by its initiator and the senders they approve. It is an application permission, separate from an OAuth authorization grant.
+_Avoid_: OAuth grant, workspace access
+
+**Parked message**:
+A sender's message awaiting account linking, thread access, a workspace choice, or workspace access before it can run.
+_Avoid_: Paused task, pending authorization
+
+**Thread inbox**:
+The messages queued for a thread's next available turn, including released parked messages. Being queued does not establish that the sender is authorized when the message runs.
+_Avoid_: A2A task queue

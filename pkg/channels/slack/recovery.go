@@ -103,7 +103,7 @@ const (
 func (a *Adapter) Open() {
 	a.background(a.kickQueuedInboxes)
 	a.background(a.recoverDeliveriesOnStartup)
-	a.background(a.expireHeldEvery)
+	a.background(a.reconcileHeldStateEvery)
 	if a.Locker != nil {
 		a.background(a.scanDeliveryRecovery)
 	}

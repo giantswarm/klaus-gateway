@@ -49,9 +49,12 @@ func (g *interceptedThreadGateway) UpdateThreadRecord(ctx context.Context, chann
 func TestParkedMessages_AllowBeforeParkingReleasesInput(t *testing.T) {
 	a, b, sends, _ := parkedReplicaPair(t)
 	b.accessPolicy().Grant(t.Context(), "C001", "T001", "U_NEW")
-	first, _, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "already allowed"), "C001", "U_NEW")
+	parking, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "already allowed"), "C001", "U_NEW")
 	require.NoError(t, err)
-	require.False(t, first, "current permission avoids another consent prompt")
+	require.False(t, parking.PromptNeeded, "current permission avoids another consent prompt")
+	require.True(t, parking.Queued)
+	require.Zero(t, sends(), "persistence leaves scheduling to its caller")
+	a.kickInbox("C001", "T001")
 	require.Eventually(t, func() bool { return sends() == 1 }, flowWait, 10*time.Millisecond)
 }
 
@@ -59,7 +62,7 @@ func TestParkedMessages_AccessDecisionRechecksInitiator(t *testing.T) {
 	for _, allow := range []bool{false, true} {
 		t.Run(map[bool]string{false: "decline", true: "allow"}[allow], func(t *testing.T) {
 			a, b, sends, responseURL := parkedReplicaPair(t)
-			_, _, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "new conversation"), "C001", "U_NEW")
+			_, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "new conversation"), "C001", "U_NEW")
 			require.NoError(t, err)
 			b.gw = &interceptedThreadGateway{Gateway: b.gw, afterRead: func() {
 				require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "C001", "T001", func(entry *store.Entry, _ bool) bool {
@@ -127,7 +130,7 @@ func TestParkedMessages_PeriodicPassReleasesMissedCallback(t *testing.T) {
 	_, err := a.parkForAccountLink(t.Context(), replicaMessage("U_LINKED", "1.1", "missed callback"), "C001", "U_LINKED")
 	require.NoError(t, err)
 
-	b.expireHeld(t.Context(), time.Now())
+	b.reconcileHeldState(t.Context(), time.Now())
 
 	require.Eventually(t, func() bool { return sends() == 1 }, flowWait, 10*time.Millisecond)
 }

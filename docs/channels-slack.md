@@ -618,7 +618,8 @@ Account linking connects a Slack user to their sign-in identity. **Allow** grant
 permission to instruct the agent in one thread. These are application controls, separate from
 an OAuth authorization grant and from MCP URL elicitation. The internal `ReleaseReason`
 records `account_link` or `thread_access` for replay failure reporting; it is not a protocol
-field. A2A tasks waiting for input retain their task ID and prompt request ID when resumed.
+field. A2A tasks waiting for input retain their task ID when resumed; the kagent HITL extension
+also retains the prompt request ID to identify the particular interruption being answered.
 The gateway never reads Slack history — no
 `conversations.replies`, no re-parsing the opening message or the slash command's root — to
 recover any of it; the routing-store row is the only carrier. On `routing.store: memory` a

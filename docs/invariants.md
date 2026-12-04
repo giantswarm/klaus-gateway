@@ -171,6 +171,11 @@ or `helm/`. Add a line when a review finds a new one.
   next message; only one may dispatch it. A stale reader cannot park input that has already
   left the inbox. Thread access is checked again when parking, and an access decision checks
   the current initiator inside the same write as its grant or deletion (#679).
+- **Persistence reports committed transitions before delivery is scheduled.** Thread access
+  approval and account-link release return whether input was queued; their callers wake the
+  inbox only after the row commits. Held input, thread permissions and mute state share one
+  transaction helper. An update confined to unchanged held input does not refresh the row's
+  lifetime (#679).
 - **Mute cleanup keeps messages newer than the mute command.** A new mention can be parked or
   queued before the mute's write lands. Sign-in, consent and inbox queues compare each message
   timestamp with the command's timestamp; newer input survives, and the inbox message the

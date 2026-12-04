@@ -2079,7 +2079,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 				return nil
 			}
 		}
-		first, dropped, err := a.parkUntilAllowed(ctx, msg, slackChannel, slackUser)
+		parking, err := a.parkUntilAllowed(ctx, msg, slackChannel, slackUser)
 		if err != nil {
 			a.Logger.Warn("slack: newcomer's message not parked", "user", slackUser, "thread", msg.ThreadID, "error", err)
 			if perr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, msg.ThreadID, storeUnavailableNotice); perr != nil {
@@ -2087,11 +2087,14 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 			}
 			return nil
 		}
-		if dropped {
+		if parking.Dropped {
 			a.notifyParkedDrop(ctx, slackChannel, msg.ThreadID, slackUser)
 		}
-		if first {
+		if parking.PromptNeeded {
 			a.postAccessPrompt(ctx, slackChannel, msg.ThreadID, initiator, slackUser)
+		}
+		if parking.Queued {
+			a.kickInbox(slackChannel, msg.ThreadID)
 		}
 		return errInputMoved
 	}

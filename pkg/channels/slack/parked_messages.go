@@ -12,75 +12,71 @@ import (
 )
 
 // parkUntilAllowed atomically parks input or queues it if permission exists.
-// first reserves the consent prompt; dropped reports eviction past the cap.
-func (a *Adapter) parkUntilAllowed(ctx context.Context, msg channels.InboundMessage, slackChannel, userID string) (first, dropped bool, err error) {
+// Its result describes only the committed compare-and-set attempt.
+func (a *Adapter) parkUntilAllowed(ctx context.Context, msg channels.InboundMessage, slackChannel, userID string) (threadAccessParkingResult, error) {
 	now := time.Now()
-	queued := false
-	err = a.updateHeld(ctx, slackChannel, msg.ThreadID, func(entry store.Entry, _ bool, h *heldState) bool {
-		first, dropped, queued = false, false, false
-		if !currentInboxInput(ctx, h, msg.MessageID) {
+	var result threadAccessParkingResult
+	err := a.updateHeld(ctx, slackChannel, msg.ThreadID, func(entry store.Entry, _ bool, h *heldState) bool {
+		result = threadAccessParkingResult{}
+		if isStaleInboxInput(ctx, h, msg.MessageID) {
 			return false
 		}
 		if entry.Initiator == userID || slices.Contains(entry.Granted, userID) {
 			messages := append(h.AwaitingAccess.take(userID, now), heldMessageOf(msg, slackChannel, now))
 			h.prependHeld(messages, releasedAfterThreadAccess)
-			queued = true
+			result.Queued = true
 			return true
 		}
-		first = !h.AwaitingAccess.fresh(userID, now)
-		dropped = h.AwaitingAccess.park(userID, heldMessageOf(msg, slackChannel, now))
+		result.PromptNeeded = !h.AwaitingAccess.fresh(userID, now)
+		result.Dropped = h.AwaitingAccess.park(userID, heldMessageOf(msg, slackChannel, now))
 		h.unqueue(msg.MessageID)
 		return true
 	})
-	if err == nil && queued {
-		a.kickInbox(slackChannel, msg.ThreadID)
+	if err != nil {
+		return threadAccessParkingResult{}, err
 	}
-	return first, dropped, err
+	return result, nil
+}
+
+type threadAccessParkingResult struct {
+	PromptNeeded bool
+	Dropped      bool
+	Queued       bool
 }
 
 var errAccessDecisionExpired = errors.New("slack: thread access decision expired")
 
-// takeAccessMessages removes input only while initiator still owns the thread.
-func (a *Adapter) takeAccessMessages(ctx context.Context, slackChannel, threadID, userID, initiator string) ([]heldMessage, error) {
+// takeMessagesAwaitingThreadAccess removes input only while initiator still owns the thread.
+func (a *Adapter) takeMessagesAwaitingThreadAccess(ctx context.Context, slackChannel, threadID, userID, initiator string) ([]heldMessage, error) {
 	now := time.Now()
 	var held []heldMessage
-	var decisionErr error
-	err := a.updateHeld(ctx, slackChannel, threadID, func(entry store.Entry, found bool, h *heldState) bool {
-		held, decisionErr = nil, nil
+	err := a.updateThreadState(ctx, slackChannel, threadID, func(entry *store.Entry, found bool, h *heldState) (threadStateChange, error) {
+		held = nil
 		if !found || entry.Initiator != initiator {
-			decisionErr = errAccessDecisionExpired
-			return false
+			return threadStateUnchanged, errAccessDecisionExpired
 		}
 		if len(h.AwaitingAccess[userID]) == 0 {
-			return false
+			return threadStateUnchanged, nil
 		}
 		held = h.AwaitingAccess.take(userID, now)
-		return true
+		return threadHeldChanged, nil
 	})
-	return held, errors.Join(err, decisionErr)
+	if err != nil {
+		return nil, err
+	}
+	return held, nil
 }
 
-// queueAllowedMessages commits permission and released input together, provided
+// approveThreadAccess commits permission and released input together, provided
 // initiator still owns the thread.
-func (a *Adapter) queueAllowedMessages(ctx context.Context, slackChannel, threadID, userID, initiator string) (queued bool, err error) {
-	if a.gw == nil {
-		return false, errNoThreadRecords
-	}
+func (a *Adapter) approveThreadAccess(ctx context.Context, slackChannel, threadID, userID, initiator string) (queued bool, err error) {
 	now := time.Now()
-	var stateErr error
-	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
-		queued, stateErr = false, nil
+	err = a.updateThreadState(ctx, slackChannel, threadID, func(e *store.Entry, found bool, h *heldState) (threadStateChange, error) {
+		queued = false
 		if !found || e.Initiator != initiator {
-			stateErr = errAccessDecisionExpired
-			return false
-		}
-		h, err := unmarshalHeld(e.Held)
-		if err != nil {
-			stateErr = fmt.Errorf("decode held thread state: %w", err)
-			return false
+			return threadStateUnchanged, errAccessDecisionExpired
 		}
 		grantThreadAccess(e, userID)
-		hadParked := len(h.AwaitingAccess[userID]) > 0
 		held := slices.DeleteFunc(h.AwaitingAccess.take(userID, now), func(message heldMessage) bool {
 			return message.SlackChannel != slackChannel
 		})
@@ -88,27 +84,10 @@ func (a *Adapter) queueAllowedMessages(ctx context.Context, slackChannel, thread
 			h.prependHeld(held, releasedAfterThreadAccess)
 			queued = true
 		}
-		if hadParked {
-			raw, err := h.marshal()
-			if err != nil {
-				stateErr = fmt.Errorf("encode held thread state: %w", err)
-				return false
-			}
-			e.Held = raw
-		}
-		return true
+		return threadRecordChanged, nil
 	})
 	if err != nil {
-		return false, errors.Join(errHeldUnavailable, err)
-	}
-	if stateErr != nil {
-		if errors.Is(stateErr, errAccessDecisionExpired) {
-			return false, stateErr
-		}
-		return false, errors.Join(errHeldUnavailable, stateErr)
-	}
-	if queued {
-		a.kickInbox(slackChannel, threadID)
+		return false, err
 	}
 	return queued, nil
 }
@@ -119,7 +98,7 @@ func (a *Adapter) parkForAccountLink(ctx context.Context, msg channels.InboundMe
 	now := time.Now()
 	err = a.updateHeld(ctx, slackChannel, msg.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		dropped = false
-		if !currentInboxInput(ctx, h, msg.MessageID) {
+		if isStaleInboxInput(ctx, h, msg.MessageID) {
 			return false
 		}
 		dropped = h.AwaitingLink.park(slackUser, heldMessageOf(msg, slackChannel, now))
@@ -200,18 +179,22 @@ func (a *Adapter) queueLinkedMessages(ctx context.Context, slackUser string) {
 // key until they signed in into its inbox, in one write, and runs the inbox.
 func (a *Adapter) queueLinkedMessagesIn(ctx context.Context, key store.Key, slackUser string) {
 	for again := recoverBackoff(); ; {
-		if err := a.releaseLinkedMessages(ctx, key, slackUser); err == nil {
+		queued, err := a.releaseLinkedMessages(ctx, key, slackUser)
+		if err == nil {
+			if queued {
+				a.Logger.Info("slack: messages parked for sign-in queued", "user", slackUser, "thread", key.ThreadID)
+				a.kickInbox(key.ChannelID, key.ThreadID)
+			}
 			return
-		} else {
-			a.Logger.Warn("slack: messages parked for sign-in not queued", "user", slackUser, "thread", key.ThreadID, "error", err)
 		}
+		a.Logger.Warn("slack: messages parked for sign-in not queued", "user", slackUser, "thread", key.ThreadID, "error", err)
 		if !again(ctx) {
 			return
 		}
 	}
 }
 
-func (a *Adapter) releaseLinkedMessages(ctx context.Context, key store.Key, slackUser string) error {
+func (a *Adapter) releaseLinkedMessages(ctx context.Context, key store.Key, slackUser string) (bool, error) {
 	now := time.Now()
 	queued := false
 	err := a.updateHeld(ctx, key.ChannelID, key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
@@ -229,11 +212,7 @@ func (a *Adapter) releaseLinkedMessages(ctx context.Context, key store.Key, slac
 		return true
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	if queued {
-		a.Logger.Info("slack: messages parked for sign-in queued", "user", slackUser, "thread", key.ThreadID)
-		a.kickInbox(key.ChannelID, key.ThreadID)
-	}
-	return nil
+	return queued, nil
 }

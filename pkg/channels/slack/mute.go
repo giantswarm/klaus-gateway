@@ -75,26 +75,20 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	muted, already, mutedAt := false, false, ""
 	denied, questionOpen := false, false
 	var dropped []string
-	var stateErr error
-	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
-		muted, already, mutedAt, dropped, stateErr = false, false, "", nil, nil
+	err = a.updateThreadState(ctx, slackChannel, threadID, func(e *store.Entry, found bool, h *heldState) (threadStateChange, error) {
+		muted, already, mutedAt, dropped = false, false, "", nil
 		denied, questionOpen = false, false
 		if found && e.Initiator != "" && e.Initiator != slackUser && !slices.Contains(e.Granted, slackUser) {
 			denied = true
-			return false
-		}
-		h, err := unmarshalHeld(e.Held)
-		if err != nil {
-			stateErr = err
-			return false
+			return threadStateUnchanged, nil
 		}
 		if task := h.interrupted(time.Now()); e.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
 			questionOpen = true
-			return false
+			return threadStateUnchanged, nil
 		}
 		switch {
 		case !found || e.Initiator == "":
-			return false
+			return threadStateUnchanged, nil
 		case e.MutedAt != "":
 			already, mutedAt = true, e.MutedAt
 		default:
@@ -105,22 +99,17 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 		if e.TaskID != "" && e.Recovery[recoveryKeyMessage] != "" {
 			runningMessage = e.Recovery[recoveryKeyMessage]
 		}
-		if dropped = h.dropBeforeMute(ts, runningMessage); len(dropped) == 0 {
-			return muted
+		dropped = h.dropBeforeMute(ts, runningMessage)
+		if muted {
+			return threadRecordChanged, nil
 		}
-		raw, err := h.marshal()
-		if err != nil {
-			dropped, stateErr = nil, err
-			return false
+		if len(dropped) > 0 {
+			return threadHeldChanged, nil
 		}
-		e.Held = raw
-		return true
+		return threadStateUnchanged, nil
 	})
-	if stateErr != nil {
-		a.Logger.Warn("slack: held thread state unreadable; the mute dropped no parked message", "thread", threadID, "error", stateErr)
-	}
 	switch {
-	case err != nil || stateErr != nil:
+	case err != nil:
 		a.Logger.Warn("slack: write mute failed", "thread", threadID, "error", err)
 		ephemeral(storeUnavailableNotice)
 		return true

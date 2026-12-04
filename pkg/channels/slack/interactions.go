@@ -408,7 +408,7 @@ func classifyAction(actionID string) (hitlAction, bool) {
 // handleAccessDecision resolves the initiator's Yes/No on a newcomer's request
 // to instruct the agent. On Yes the newcomer is granted (additively) and their
 // parked messages move into the thread's inbox, in one write
-// (queueAllowedMessages); on No they are dropped. The
+// (approveThreadAccess); on No they are dropped. The
 // ephemeral prompt is updated in place via the interaction response_url.
 //
 // Only the thread initiator may decide. The prompt is ephemeral to the
@@ -438,7 +438,7 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 	}
 
 	if !allow {
-		parked, err := a.takeAccessMessages(ctx, slackChannel, threadID, newcomerID, clickerID)
+		parked, err := a.takeMessagesAwaitingThreadAccess(ctx, slackChannel, threadID, newcomerID, clickerID)
 		if err != nil {
 			a.respondAccessDecisionError(ctx, responseURL, threadID, newcomerID, err)
 			return
@@ -465,9 +465,13 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 	// turn lock, after a turn in flight. With nothing parked (expired, or taken
 	// by another click) the grant still stands, so their next message routes
 	// without a prompt.
-	if _, err := a.queueAllowedMessages(ctx, slackChannel, threadID, newcomerID, clickerID); err != nil {
+	queued, err := a.approveThreadAccess(ctx, slackChannel, threadID, newcomerID, clickerID)
+	if err != nil {
 		a.respondAccessDecisionError(ctx, responseURL, threadID, newcomerID, err)
 		return
+	}
+	if queued {
+		a.kickInbox(slackChannel, threadID)
 	}
 	allowed := fmt.Sprintf("<@%s> allowed.", newcomerID)
 	if a.Workspaces.Enabled() && a.gw != nil {

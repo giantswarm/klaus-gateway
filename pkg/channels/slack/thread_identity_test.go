@@ -47,7 +47,7 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 		require.NoError(t, adapter.openWorkspacePrompt(t.Context(), thread, &workspacePrompt{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}}))
 		_, err := adapter.parkForAccountLink(t.Context(), message, channel, "U1")
 		require.NoError(t, err)
-		_, _, err = adapter.parkUntilAllowed(t.Context(), message, channel, "U2")
+		_, err = adapter.parkUntilAllowed(t.Context(), message, channel, "U2")
 		require.NoError(t, err)
 		_, err = adapter.parkForWorkspaceAccess(t.Context(), message, channel, "U1")
 		require.NoError(t, err)
@@ -67,7 +67,7 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	require.Equal(t, "task-C1", takeTask(t, adapter, "C1", thread).TaskID)
 	require.True(t, adapter.hasInterruptedTask(t.Context(), "C2", thread))
 	for _, channel := range []string{"C1", "C2"} {
-		access, err := adapter.takeAccessMessages(t.Context(), channel, thread, "U2", "")
+		access, err := adapter.takeMessagesAwaitingThreadAccess(t.Context(), channel, thread, "U2", "")
 		require.NoError(t, err)
 		require.Len(t, access, 1)
 		held, err := adapter.takeWorkspaceAccessMessages(t.Context(), channel, thread, "U1")
