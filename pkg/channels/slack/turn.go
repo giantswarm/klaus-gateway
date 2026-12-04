@@ -53,11 +53,11 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// it works in a workspace the sender cannot read; the taken task stays for
 	// its owner to resume. A Session the controller refuses to share is
 	// refused when the turn asks for its share.
-	if a.refuseCollaboratorWorkspace(ctx, msg, slackChannel, slackUser) {
+	if handled, workspaceErr := a.refuseCollaboratorWorkspace(ctx, msg, slackChannel, slackUser); handled {
 		if task != nil {
 			_ = a.storeInterruptedTask(ctx, msg.ThreadID, task)
 		}
-		return nil
+		return workspaceErr
 	}
 
 	a.resolveSenderEmail(ctx, &msg)

@@ -86,8 +86,7 @@ type interruptedTask struct {
 // entry on demand and dropping it when fn leaves it empty, so the map stays
 // bounded by live threads and read-only calls on untracked threads never
 // touch it. fn must not call other thread methods: threadsMu is not
-// reentrant. storeInterruptedTask open-codes this lock to also sweep expired
-// entries map-wide.
+// reentrant.
 func (a *Adapter) withThread(slackChannel, threadID string, fn func(st *threadState)) {
 	a.threadsMu.Lock()
 	defer a.threadsMu.Unlock()

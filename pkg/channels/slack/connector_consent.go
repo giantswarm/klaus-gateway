@@ -324,7 +324,13 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion
 // resumeSignInTask resumes a task paused on a runtime's sign-in with accept,
 // if it is still paused on it.
 func (a *Adapter) resumeSignInTask(ctx context.Context, entry connectorCompletion) {
-	if a.interruptedOnURLElicitation(ctx, entry.channel, entry.threadTS, entry.signInTask) == nil {
+	task, err := a.interruptedOnURLElicitation(ctx, entry.channel, entry.threadTS, entry.signInTask)
+	if err != nil {
+		a.Logger.Warn("slack: URL elicitation state unavailable, accept not sent", "thread", entry.threadTS, "error", err)
+		a.postResumeFailureNote(ctx, a.apiClient(), entry.channel, entry.threadTS, err)
+		return
+	}
+	if task == nil {
 		a.Logger.Info("slack: Done for a task no longer paused on it", "user", entry.slackUser, "thread", entry.threadTS, "task", entry.signInTask)
 		return
 	}

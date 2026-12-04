@@ -28,16 +28,11 @@ import (
 // default, through the same choice the initiator's click makes, with no
 // prompt posted. The `/swarmgeist` picker chooses another.
 
-// workspaceChoice is a thread's open workspace choice: whose choice it is, the
+// workspacePrompt is a thread's open workspace choice: whose choice it is, the
 // message it was posted in, and the messages held until the choice, the first
 // of them the one that started the thread. StoredAt runs heldTTL, across a
 // restart too.
-//
-// ChoosingSince is set from the initiator's click until the first message
-// has run: the prompt stays open meanwhile, so what arrives before the
-// Session is bound waits behind it instead of being asked again. A choice
-// whose process died stays claimed for workspaceChoosingTimeout at most.
-type workspaceChoice struct {
+type workspacePrompt struct {
 	Initiator    string        `json:"initiator"`
 	SlackChannel string        `json:"slack_channel"`
 	PromptTS     string        `json:"prompt_ts,omitempty"`
@@ -48,36 +43,25 @@ type workspaceChoice struct {
 	Retry string `json:"retry,omitempty"`
 	// Default is the agent's default workspace this prompt chooses without
 	// being posted; "" for a prompt the initiator answers.
-	Default       string    `json:"default,omitempty"`
-	ChoosingSince time.Time `json:"choosing_since,omitzero"`
+	Default string `json:"default,omitempty"`
 }
 
-// workspaceChoosingTimeout bounds a claimed choice: the workspace check and
-// the first message's turn.
-const workspaceChoosingTimeout = workspaceAuthorizeTimeout + maxTurnDuration
-
-// choosing reports whether a click claimed p and may still be making the
-// choice.
-func (p *workspaceChoice) choosing(now time.Time) bool {
-	return !p.ChoosingSince.IsZero() && now.Sub(p.ChoosingSince) <= workspaceChoosingTimeout
-}
-
-func (p *workspaceChoice) expired(now time.Time) bool {
-	return !p.choosing(now) && now.Sub(p.StoredAt) > heldTTL
+func (p *workspacePrompt) expired(now time.Time) bool {
+	return now.Sub(p.StoredAt) > heldTTL
 }
 
 // is reports whether p is the choice opened as other: a choice is known by
 // the time it was opened.
-func (p *workspaceChoice) is(other *workspaceChoice) bool {
+func (p *workspacePrompt) is(other *workspacePrompt) bool {
 	return p != nil && other != nil && p.StoredAt.Equal(other.StoredAt)
 }
 
-// park appends m to p; past maxParkedPerSender the oldest messages but the
+// park appends m to p; past maxParkedMessages the oldest messages but the
 // first go, and dropped says so.
-func (p *workspaceChoice) park(m heldMessage) (dropped bool) {
+func (p *workspacePrompt) park(m heldMessage) (dropped bool) {
 	p.Messages = append(p.Messages, m)
-	if len(p.Messages) > maxParkedPerSender {
-		p.Messages = append(p.Messages[:1], lastN(p.Messages[1:], maxParkedPerSender-1)...)
+	if len(p.Messages) > maxParkedMessages {
+		p.Messages = append(p.Messages[:1], lastN(p.Messages[1:], maxParkedMessages-1)...)
 		return true
 	}
 	return false
@@ -104,15 +88,15 @@ const workspaceOptionsMax = 100
 // holds msg behind that server's Connect prompt instead, as a Session start's
 // challenge does; once connected, the replay lists again. The caller holds
 // the thread's slot.
-func (a *Adapter) parkUntilWorkspaceChosen(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser, initiator string) bool {
+func (a *Adapter) parkUntilWorkspaceChosen(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser, initiator string) (bool, error) {
 	if !a.Workspaces.Enabled() || msg.Workspace != nil || msg.TaskID != "" {
-		return false
+		return false, nil
 	}
 	now := time.Now()
 	open, parked, dropped, err := a.parkBehindWorkspaceChoice(ctx, msg, slackChannel, now)
 	if err != nil {
-		a.Logger.Warn("slack: read of the thread's workspace choice failed, the message runs without it", "thread", msg.ThreadID, "error", err)
-		return false
+		a.Logger.Warn("slack: workspace state unavailable, the message stays queued", "thread", msg.ThreadID, "error", err)
+		return true, err
 	}
 	if parked {
 		if dropped {
@@ -121,26 +105,30 @@ func (a *Adapter) parkUntilWorkspaceChosen(ctx context.Context, msg channels.Inb
 		// A mention of the initiator retries the workspace that waited on a
 		// provider they connect, as their sign-in retries a held message. It
 		// runs beside this message's slot, which the start waits for.
-		if slackUser == open.Initiator && !open.choosing(now) && open.Retry != "" {
+		if slackUser == open.Initiator && open.Retry != "" {
 			retry := open.Retry
 			a.Logger.Info("slack: workspace retried on a mention", "thread", msg.ThreadID, "user", slackUser, "workspace", retry)
 			a.background(func(ctx context.Context) { a.chooseWorkspace(ctx, msg.ThreadID, open, retry) })
 		}
-		return true
+		if slackUser != open.Initiator || open.PromptTS != "" || open.Default != "" || open.Retry != "" {
+			return true, errInputMoved
+		}
 	}
-	if slackUser != initiator {
-		return false
-	}
-	row, ok, err := a.gw.ThreadRecord(ctx, ChannelName, slackChannel, msg.ThreadID)
-	if err != nil {
-		a.Logger.Warn("slack: read thread record failed, workspace not asked", "thread", msg.ThreadID, "error", err)
-		return false
-	}
-	if ok && (row.AgentInstanceID != "" || row.Workspace != nil) {
-		return false
-	}
-	if def := a.agentDefaultWorkspace(ctx, msg); def != "" {
-		return a.chooseDefaultWorkspace(ctx, msg, slackChannel, initiator, def, now)
+	if !parked {
+		if slackUser != initiator {
+			return false, nil
+		}
+		row, ok, err := a.gw.ThreadRecord(ctx, ChannelName, slackChannel, msg.ThreadID)
+		if err != nil {
+			a.Logger.Warn("slack: read thread record failed, workspace not asked", "thread", msg.ThreadID, "error", err)
+			return true, errors.Join(errHeldUnavailable, err)
+		}
+		if ok && (row.AgentInstanceID != "" || row.Workspace != nil) {
+			return false, nil
+		}
+		if def := a.agentDefaultWorkspace(ctx, msg); def != "" {
+			return a.chooseDefaultWorkspace(ctx, msg, slackChannel, initiator, def, now)
+		}
 	}
 
 	lctx, cancel := context.WithTimeout(ctx, workspaceListTimeout)
@@ -148,29 +136,49 @@ func (a *Adapter) parkUntilWorkspaceChosen(ctx context.Context, msg channels.Inb
 	cancel()
 	if challenge := workspaceChallenge(err); challenge != nil {
 		a.promptSessionConnect(ctx, msg, slackChannel, slackUser, initiator, false, &pkga2a.ConnectRequiredError{SignIn: challenge})
-		return true
+		if parked {
+			return true, errInputMoved
+		}
+		return true, nil
 	}
 	if err != nil {
 		a.Logger.Warn("slack: workspaces not listed, the Session starts without one", "thread", msg.ThreadID, "user", slackUser, "error", err)
 		if _, perr := a.apiClient().postNote(ctx, slackChannel, workspacesUnavailableNote, msg.ThreadID); perr != nil {
 			a.Logger.Warn("slack: post workspaces-unavailable note failed", "thread", msg.ThreadID, "error", perr)
 		}
-		return false
+		if parked {
+			_, queueErr := a.queueWorkspaceMessages(ctx, msg.ThreadID, open, &store.WorkspaceChoice{None: true})
+			if queueErr != nil {
+				return true, queueErr
+			}
+			return true, errInputMoved
+		}
+		return false, nil
 	}
 	offered := offeredWorkspaces(list)
 	if len(offered) == 0 {
-		return false
+		if parked {
+			_, queueErr := a.queueWorkspaceMessages(ctx, msg.ThreadID, open, &store.WorkspaceChoice{None: true})
+			if queueErr != nil {
+				return true, queueErr
+			}
+			return true, errInputMoved
+		}
+		return false, nil
 	}
 
-	p := &workspaceChoice{
-		Initiator:    initiator,
-		SlackChannel: slackChannel,
-		Messages:     []heldMessage{heldMessageOf(msg, slackChannel, now)},
-		StoredAt:     now,
-	}
-	if err := a.openWorkspaceChoice(ctx, msg.ThreadID, p); err != nil {
-		a.Logger.Warn("slack: workspace choice not written, the Session starts without one", "thread", msg.ThreadID, "error", err)
-		return false
+	p := open
+	if p == nil {
+		p = &workspacePrompt{
+			Initiator:    initiator,
+			SlackChannel: slackChannel,
+			Messages:     []heldMessage{heldMessageOf(msg, slackChannel, now)},
+			StoredAt:     now,
+		}
+		if err := a.openWorkspacePrompt(ctx, msg.ThreadID, p); err != nil {
+			a.Logger.Warn("slack: workspace prompt not written, the message stays queued", "thread", msg.ThreadID, "error", err)
+			return true, err
+		}
 	}
 	text, blocks := workspacePromptBlocks(msg.ThreadID, initiator, offered, now)
 	ts, err := a.apiClient().postBlocks(ctx, slackChannel, msg.ThreadID, text, blocks)
@@ -178,16 +186,16 @@ func (a *Adapter) parkUntilWorkspaceChosen(ctx context.Context, msg channels.Inb
 		// A prompt nobody sees would hold the message for a day: the Session
 		// starts without a workspace instead.
 		a.Logger.Warn("slack: post workspace prompt failed, the Session starts without one", "thread", msg.ThreadID, "error", err)
-		if _, _, terr := a.takeWorkspaceChoice(ctx, msg.ThreadID, p); terr != nil {
-			a.Logger.Warn("slack: unposted workspace choice not closed", "thread", msg.ThreadID, "error", terr)
+		if _, queueErr := a.queueWorkspaceMessages(ctx, msg.ThreadID, p, &store.WorkspaceChoice{None: true}); queueErr != nil {
+			return true, queueErr
 		}
-		return false
+		return true, errInputMoved
 	}
-	if err := a.notePromptPosted(ctx, msg.ThreadID, p, ts); err != nil {
+	if err := a.noteWorkspacePromptTS(ctx, msg.ThreadID, p, ts); err != nil {
 		a.Logger.Warn("slack: workspace prompt message not recorded; a choice leaves the prompt as posted", "thread", msg.ThreadID, "error", err)
 	}
 	a.Logger.Info("slack: workspace asked", "thread", msg.ThreadID, "user", initiator, "offered", len(offered))
-	return true
+	return true, errInputMoved
 }
 
 // agentDefaultWorkspace is the default workspace of the agent msg is for, as
@@ -217,14 +225,10 @@ func (a *Adapter) defaultWorkspaceOf(ctx context.Context, agentRef string) strin
 	return ""
 }
 
-// chooseDefaultWorkspace holds msg behind a prompt nobody sees and chooses the
-// agent's default workspace def on it, as the initiator's click would. The
-// choice runs beside the caller's slot, which the start waits for. Retry
-// starts as def, so a mention of the initiator chooses it again should the
-// choice not finish, across a restart too. It reports whether msg was held;
-// a choice the row does not take leaves msg to start without a workspace.
-func (a *Adapter) chooseDefaultWorkspace(ctx context.Context, msg channels.InboundMessage, slackChannel, initiator, def string, now time.Time) bool {
-	p := &workspaceChoice{
+// chooseDefaultWorkspace persists msg before selecting the default workspace.
+// Retry allows the initiator's next message to resume an interrupted selection.
+func (a *Adapter) chooseDefaultWorkspace(ctx context.Context, msg channels.InboundMessage, slackChannel, initiator, def string, now time.Time) (bool, error) {
+	p := &workspacePrompt{
 		Initiator:    initiator,
 		SlackChannel: slackChannel,
 		Messages:     []heldMessage{heldMessageOf(msg, slackChannel, now)},
@@ -232,19 +236,19 @@ func (a *Adapter) chooseDefaultWorkspace(ctx context.Context, msg channels.Inbou
 		Retry:        def,
 		Default:      def,
 	}
-	if err := a.openWorkspaceChoice(ctx, msg.ThreadID, p); err != nil {
-		a.Logger.Warn("slack: default workspace choice not written, the Session starts without one", "thread", msg.ThreadID, "error", err)
-		return false
+	if err := a.openWorkspacePrompt(ctx, msg.ThreadID, p); err != nil {
+		a.Logger.Warn("slack: default workspace prompt not written, the message stays queued", "thread", msg.ThreadID, "error", err)
+		return true, err
 	}
 	a.Logger.Info("slack: the agent's default workspace chosen", "thread", msg.ThreadID, "user", initiator, "agent", msg.AgentRef, "workspace", def)
 	a.background(func(ctx context.Context) { a.chooseWorkspace(ctx, msg.ThreadID, p, def) })
-	return true
+	return true, errInputMoved
 }
 
 // parkBehindWorkspaceChoice appends msg to the thread's open choice in its
 // row. parked is false when none is open; an expired one is dropped on the
 // way. open is the choice as the write left it.
-func (a *Adapter) parkBehindWorkspaceChoice(ctx context.Context, msg channels.InboundMessage, slackChannel string, now time.Time) (open *workspaceChoice, parked, dropped bool, err error) {
+func (a *Adapter) parkBehindWorkspaceChoice(ctx context.Context, msg channels.InboundMessage, slackChannel string, now time.Time) (open *workspacePrompt, parked, dropped bool, err error) {
 	err = a.updateHeld(ctx, slackChannel, msg.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		open, parked, dropped = nil, false, false
 		p := h.AwaitingWorkspace
@@ -256,6 +260,7 @@ func (a *Adapter) parkBehindWorkspaceChoice(ctx context.Context, msg channels.In
 			return true
 		}
 		parked, dropped = true, p.park(heldMessageOf(msg, slackChannel, now))
+		h.unqueue(msg.MessageID)
 		choice := *p
 		open = &choice
 		return true
@@ -263,22 +268,25 @@ func (a *Adapter) parkBehindWorkspaceChoice(ctx context.Context, msg channels.In
 	return open, parked, dropped, err
 }
 
-// openWorkspaceChoice opens p on threadID in its row, replacing any choice
+// openWorkspacePrompt opens p on threadID in its row, replacing any choice
 // there.
-func (a *Adapter) openWorkspaceChoice(ctx context.Context, threadID string, p *workspaceChoice) error {
+func (a *Adapter) openWorkspacePrompt(ctx context.Context, threadID string, p *workspacePrompt) error {
 	return a.updateHeld(ctx, p.SlackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		choice := *p
 		choice.Messages = slices.Clone(p.Messages)
 		h.AwaitingWorkspace = &choice
+		for _, message := range choice.Messages {
+			h.unqueue(message.Msg.MessageID)
+		}
 		return true
 	})
 }
 
-// notePromptPosted records the message p's prompt was posted in, while p is
+// noteWorkspacePromptTS records the message p's prompt was posted in, while p is
 // still the thread's open choice.
-func (a *Adapter) notePromptPosted(ctx context.Context, threadID string, p *workspaceChoice, ts string) error {
+func (a *Adapter) noteWorkspacePromptTS(ctx context.Context, threadID string, p *workspacePrompt, ts string) error {
 	return a.updateHeld(ctx, p.SlackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		if !h.AwaitingWorkspace.is(p) {
+		if !h.AwaitingWorkspace.is(p) || len(h.AwaitingWorkspace.Messages) == 0 {
 			return false
 		}
 		h.AwaitingWorkspace.PromptTS = ts
@@ -286,9 +294,9 @@ func (a *Adapter) notePromptPosted(ctx context.Context, threadID string, p *work
 	})
 }
 
-// peekWorkspaceChoice is the thread's open choice, nil when none is open or
+// peekWorkspacePrompt is the thread's open choice, nil when none is open or
 // it expired.
-func (a *Adapter) peekWorkspaceChoice(ctx context.Context, slackChannel, threadID string) (*workspaceChoice, error) {
+func (a *Adapter) peekWorkspacePrompt(ctx context.Context, slackChannel, threadID string) (*workspacePrompt, error) {
 	h, err := a.readHeld(ctx, slackChannel, threadID)
 	if err != nil || h.AwaitingWorkspace == nil || h.AwaitingWorkspace.expired(time.Now()) {
 		return nil, err
@@ -296,9 +304,9 @@ func (a *Adapter) peekWorkspaceChoice(ctx context.Context, slackChannel, threadI
 	return h.AwaitingWorkspace, nil
 }
 
-// takeWorkspaceChoice closes p on threadID and returns the messages it still
+// takeWorkspacePrompt closes p on threadID and returns the messages it still
 // holds; ok is false when p was not open.
-func (a *Adapter) takeWorkspaceChoice(ctx context.Context, threadID string, p *workspaceChoice) (held []heldMessage, ok bool, err error) {
+func (a *Adapter) takeWorkspacePrompt(ctx context.Context, threadID string, p *workspacePrompt) (held []heldMessage, ok bool, err error) {
 	err = a.updateHeld(ctx, p.SlackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		held, ok = nil, false
 		if !h.AwaitingWorkspace.is(p) {
@@ -310,64 +318,44 @@ func (a *Adapter) takeWorkspaceChoice(ctx context.Context, threadID string, p *w
 	return held, ok, err
 }
 
-// queueWorkspaceChoice closes p on threadID and queues the messages it still
+// queueWorkspaceMessages closes p on threadID and queues the messages it still
 // holds into the thread's inbox, in their order, then runs the inbox.
-func (a *Adapter) queueWorkspaceChoice(ctx context.Context, threadID string, p *workspaceChoice) error {
+func (a *Adapter) queueWorkspaceMessages(ctx context.Context, threadID string, p *workspacePrompt, choice *store.WorkspaceChoice) (bool, error) {
 	queued := false
 	err := a.updateHeld(ctx, p.SlackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		queued = h.queueWorkspaceChoice(p)
+		if !h.AwaitingWorkspace.is(p) || len(h.AwaitingWorkspace.Messages) == 0 {
+			queued = false
+			return false
+		}
+		h.AwaitingWorkspace.Messages[0].Msg.Workspace = choice
+		queued = h.queueWorkspaceMessages(p)
 		return h.AwaitingWorkspace == nil
 	})
 	if err == nil && queued {
 		a.kickInbox(p.SlackChannel, threadID)
 	}
-	return err
+	return queued && err == nil, err
 }
 
-// queueWorkspaceChoice closes p on h and queues the messages it holds into
+// queueWorkspaceMessages closes p on h and queues the messages it holds into
 // h's inbox, in their order; it reports whether it queued any. A choice that
 // is not p is left alone.
-func (h *heldState) queueWorkspaceChoice(p *workspaceChoice) (queued bool) {
+func (h *heldState) queueWorkspaceMessages(p *workspacePrompt) (queued bool) {
 	if !h.AwaitingWorkspace.is(p) {
 		return false
 	}
-	for _, m := range h.AwaitingWorkspace.Messages {
-		h.queue(m)
-	}
+	h.prependHeld(h.AwaitingWorkspace.Messages)
 	queued, h.AwaitingWorkspace = len(h.AwaitingWorkspace.Messages) > 0, nil
 	return queued
 }
 
-// claimWorkspaceChoice starts the initiator's choice on p and hands over the
-// message that started the thread; ok is false when p is not open or another
-// click is choosing already: of two clicks racing on one prompt, on any
-// process, one claims it.
-func (a *Adapter) claimWorkspaceChoice(ctx context.Context, threadID string, p *workspaceChoice) (first heldMessage, ok bool, err error) {
-	now := time.Now()
-	err = a.updateHeld(ctx, p.SlackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		first, ok = heldMessage{}, false
-		open := h.AwaitingWorkspace
-		if !open.is(p) || open.choosing(now) || len(open.Messages) == 0 {
-			return false
-		}
-		open.ChoosingSince, ok = now, true
-		first, open.Messages = open.Messages[0], slices.Clone(open.Messages[1:])
-		return true
-	})
-	return first, ok, err
-}
-
-// unclaimWorkspaceChoice gives first back to p after a choice that could not
-// start the Session, so the initiator can pick again; retry is the workspace
-// their next mention tries again, "" for none.
-func (a *Adapter) unclaimWorkspaceChoice(ctx context.Context, threadID string, p *workspaceChoice, first heldMessage, retry string) error {
+func (a *Adapter) setWorkspaceRetry(ctx context.Context, threadID string, p *workspacePrompt, retry string) error {
 	return a.updateHeld(ctx, p.SlackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		open := h.AwaitingWorkspace
 		if !open.is(p) {
 			return false
 		}
-		open.ChoosingSince, open.Retry = time.Time{}, retry
-		open.Messages = append([]heldMessage{first}, open.Messages...)
+		open.Retry = retry
 		return true
 	})
 }
@@ -486,12 +474,11 @@ func syncAge(at, now time.Time) string {
 // select, or none (workspace ""). Only the initiator's click counts. A
 // workspace is authorized as them first; a refusal leaves the prompt open and
 // starts nothing. The choice closes the prompt, which then names it, and the
-// held messages go to the agent in order, the first carrying the choice and
-// the grant its Session starts with.
+// held messages enter the inbox in order. Dispatch obtains a fresh grant.
 func (a *Adapter) handleWorkspaceChoice(ctx context.Context, payload interactionPayload, threadID, workspace string) {
 	slackChannel, clicker := payload.Channel.ID, payload.User.ID
 	client := a.apiClient()
-	p, err := a.peekWorkspaceChoice(ctx, slackChannel, threadID)
+	p, err := a.peekWorkspacePrompt(ctx, slackChannel, threadID)
 	if err != nil {
 		a.Logger.Warn("slack: read of the thread's workspace choice failed, the click starts nothing", "thread", threadID, "error", err)
 		if perr := client.postEphemeralText(ctx, slackChannel, clicker, threadID, answerStoreUnavailableNotice); perr != nil {
@@ -528,46 +515,64 @@ func (a *Adapter) handleWorkspaceChoice(ctx context.Context, payload interaction
 // The agent's default (p.Default) is chosen the same way, but a denial other
 // than a provider to connect closes its unposted prompt: the initiator starts
 // again from the picker.
-func (a *Adapter) chooseWorkspace(ctx context.Context, threadID string, p *workspaceChoice, workspace string) {
+func (a *Adapter) chooseWorkspace(ctx context.Context, threadID string, p *workspacePrompt, workspace string) {
 	client := a.apiClient()
 	initiator := p.Initiator
-	first, ok, err := a.claimWorkspaceChoice(ctx, threadID, p)
+	for !a.acquireThread(ctx, p.SlackChannel, threadID) {
+		if err := a.waitThreadIdle(ctx, p.SlackChannel, threadID); err != nil {
+			return
+		}
+	}
+	defer a.releaseThread(p.SlackChannel, threadID)
+	ctx, done := a.registerTurn(ctx, p.SlackChannel, threadID)
+	defer done()
+	open, err := a.peekWorkspacePrompt(ctx, p.SlackChannel, threadID)
 	if err != nil {
-		a.Logger.Warn("slack: workspace choice not claimed, the click starts nothing", "thread", threadID, "error", err)
+		a.Logger.Warn("slack: workspace prompt not read, the click starts nothing", "thread", threadID, "error", err)
 		if perr := client.postEphemeralText(ctx, p.SlackChannel, initiator, threadID, answerStoreUnavailableNotice); perr != nil {
 			a.Logger.Warn("slack: post store-unavailable notice failed", "thread", threadID, "error", perr)
 		}
 		return
 	}
-	if !ok {
+	if !open.is(p) || len(open.Messages) == 0 {
 		return
 	}
+	p = open
 
 	isDefault := workspace != "" && workspace == p.Default
 	choice := &store.WorkspaceChoice{None: true}
-	var grant workspaces.Grant
 	if workspace != "" {
 		notes := chooserWorkspaceNotes
 		if isDefault {
 			notes = defaultWorkspaceNotes
 		}
-		var denial *workspaceDenial
-		grant, denial = a.authorizeWorkspace(ctx, initiator, workspace, notes)
+		grant, denial := a.authorizeWorkspace(ctx, initiator, workspace, notes)
 		if grant.IsZero() {
 			a.Logger.Info("slack: workspace choice started nothing", "thread", threadID, "user", initiator, "workspace", workspace, "default", isDefault)
 			if isDefault && len(denial.connect) == 0 {
-				if _, _, err := a.takeWorkspaceChoice(ctx, threadID, p); err != nil {
+				held, taken, err := a.takeWorkspacePrompt(ctx, threadID, p)
+				if err != nil {
 					a.Logger.Warn("slack: refused default workspace choice not closed", "thread", threadID, "error", err)
+					return
 				}
-				a.answerDefaultWorkspaceDenial(ctx, p.SlackChannel, threadID, initiator, first.Msg.Text, denial)
+				if !taken {
+					return
+				}
+				for _, message := range held {
+					answer := denial
+					if message.Msg.SenderID != initiator {
+						answer = &workspaceDenial{text: "The agent's default workspace could not be used."}
+					}
+					a.answerDefaultWorkspaceDenial(ctx, p.SlackChannel, threadID, message.Msg.SenderID, message.Msg.Text, answer)
+				}
 				return
 			}
 			retry := ""
 			if len(denial.connect) > 0 {
 				retry = workspace
 			}
-			if err := a.unclaimWorkspaceChoice(ctx, threadID, p, first, retry); err != nil {
-				a.Logger.Warn("slack: refused workspace choice not reopened; the first message is lost", "thread", threadID, "error", err)
+			if err := a.setWorkspaceRetry(ctx, threadID, p, retry); err != nil {
+				a.Logger.Warn("slack: workspace retry not recorded", "thread", threadID, "error", err)
 			}
 			connectTail := workspaceConnectTail
 			if isDefault {
@@ -577,6 +582,18 @@ func (a *Adapter) chooseWorkspace(ctx context.Context, threadID string, p *works
 			return
 		}
 		choice = &store.WorkspaceChoice{Name: workspace}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	queued, err := a.queueWorkspaceMessages(ctx, threadID, p, choice)
+	if err != nil {
+		a.Logger.Warn("slack: messages held behind the workspace prompt not queued", "thread", threadID, "error", err)
+		_ = client.postEphemeralText(ctx, p.SlackChannel, initiator, threadID, answerStoreUnavailableNotice)
+		return
+	}
+	if !queued {
+		return
 	}
 	a.Logger.Info("slack: workspace chosen", "record", "workspace_chosen", "thread", threadID, "user", initiator, "workspace", choice.String())
 
@@ -595,26 +612,6 @@ func (a *Adapter) chooseWorkspace(ctx context.Context, threadID string, p *works
 		}
 	}
 
-	// replayDispatch waits for the thread's slot and runs the turn to its end;
-	// this is the click's own goroutine. The first message starts the Session
-	// in the choice, carrying the grant no row keeps, while the choice still
-	// holds what arrives meanwhile; the rest then go to the thread's inbox and
-	// find the Session bound, in the order they came.
-	msg := first.Msg
-	msg.Workspace, msg.WorkspaceGrant = choice, grant
-	a.replayHeld(ctx, threadID, msg, first.SlackChannel)
-	if err := a.queueWorkspaceChoice(ctx, threadID, p); err != nil {
-		a.Logger.Warn("slack: messages held behind the workspace choice not queued", "thread", threadID, "error", err)
-	}
-}
-
-// replayHeld runs a message the workspace prompt held, saying so in the thread
-// when it fails.
-func (a *Adapter) replayHeld(ctx context.Context, threadID string, msg channels.InboundMessage, slackChannel string) {
-	if err := a.replayDispatch(ctx, msg, slackChannel); err != nil && !errors.Is(err, context.Canceled) {
-		a.Logger.Log(ctx, failureLogLevel(err), "slack: replay after workspace choice failed", "thread", threadID, "failure_class", channels.ClassifyFailure(err), "error", err)
-		a.postReplayFailureNote(ctx, slackChannel, threadID, err)
-	}
 }
 
 // workspaceDenial is why a workspace choice starts nothing: the answer for the

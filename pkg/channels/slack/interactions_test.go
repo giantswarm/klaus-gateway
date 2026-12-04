@@ -1281,7 +1281,7 @@ func TestThreadReplyDroppedWhenNotInThread(t *testing.T) {
 // oldest), and isolates threads from one another.
 func TestParkPendingLogin_OrderedAndCappedPerThread(t *testing.T) {
 	a := &Adapter{}
-	for i := 1; i <= maxParkedPerSender+2; i++ {
+	for i := 1; i <= maxParkedMessages+2; i++ {
 		a.parkPendingLogin("U1", &pendingLoginReq{
 			msg: channels.InboundMessage{ThreadID: "T1", Text: fmt.Sprintf("m%d", i)},
 		})
@@ -1289,7 +1289,7 @@ func TestParkPendingLogin_OrderedAndCappedPerThread(t *testing.T) {
 	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T2", Text: "other"}})
 
 	got := a.takePendingLogin("U1")
-	require.Len(t, got[slackThreadKey("", "T1")], maxParkedPerSender, "each thread's queue is capped")
+	require.Len(t, got[slackThreadKey("", "T1")], maxParkedMessages, "each thread's queue is capped")
 	var texts []string
 	for _, r := range got[slackThreadKey("", "T1")] {
 		texts = append(texts, r.msg.Text)

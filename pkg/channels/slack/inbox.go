@@ -172,7 +172,7 @@ func (a *Adapter) tellSender(ctx context.Context, msg channels.InboundMessage, s
 // logDispatchError logs what dispatch refused or failed on.
 func (a *Adapter) logDispatchError(slackChannel, threadID string, err error) {
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, errInputMoved):
 	case channels.ClassifyRefusal(err) != channels.TurnNotRefused:
 		a.Logger.Info("slack: turn refused", "channel", slackChannel, "thread", threadID, "refusal", channels.ClassifyRefusal(err), "error", err)
 	case !errors.Is(err, context.Canceled):
@@ -266,13 +266,16 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 		}
 		err = a.dispatch(ctx, next.Msg, next.SlackChannel)
 		a.setInboxRunning(key, "")
-		if errors.Is(err, errTurnRecoveryPending) {
+		if errors.Is(err, errTurnRecoveryPending) || errors.Is(err, errHeldUnavailable) {
 			if retry == nil {
 				retry = recoverBackoff()
 			}
 			if !retry(ctx) {
 				return
 			}
+			continue
+		}
+		if errors.Is(err, errInputMoved) {
 			continue
 		}
 		if errors.Is(err, errThreadBusy) {
@@ -414,7 +417,7 @@ func (a *Adapter) parkedNow(ctx context.Context, slackChannel, threadID, ts stri
 // consent, a workspace prompt.
 func (h heldState) isParked(ts string) bool {
 	is := func(m heldMessage) bool { return m.Msg.MessageID == ts }
-	for _, byUser := range []map[string][]heldMessage{h.AwaitingLink, h.AwaitingAccess, h.AwaitingWorkspaceReader} {
+	for _, byUser := range []map[string][]heldMessage{h.AwaitingLink, h.AwaitingAccess, h.AwaitingWorkspaceAccess} {
 		for _, held := range byUser {
 			if slices.ContainsFunc(held, is) {
 				return true

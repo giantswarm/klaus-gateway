@@ -337,10 +337,14 @@ a choice widget, a form), and the message's text part is the agent's hint. The c
 answer is a `HitlDecision`; the gateway turns it into the matching response — one approval per
 requested tool (all approved or all rejected together, the reason on a rejection), or the
 positional `ask_user_response` under the request's correlation id, or a
-`url_elicitation_response` with `accept` (the person is done at the link) or `decline` — by reading the paused task
+`url_elicitation_response` with `accept` (the person consents to the interaction) or `decline`, by reading the paused task
 (`GetTask`) and building the payload against the request it is paused on. The decision travels
 as the HITL payload of a message that **carries the paused task's id**, so the task resumes in
 place and nothing is left waiting at `input-required` or `auth-required`.
+
+For URL elicitation, `accept` does not prove that the browser interaction completed. The
+MCP server checks its own state when the original request is retried and may request input
+again, as defined by [MCP URL mode elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#url-mode-elicitation-requests).
 
 Another client can answer the same task first (Backstage shows the same request). The decision
 therefore names the request it answers (`HitlDecision.RequestID`, taken from the prompt: the

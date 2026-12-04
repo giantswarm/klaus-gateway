@@ -606,9 +606,7 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 		return nil
 	}
 
-	// takeInterruptedTask clears the entry atomically — if the user also typed a
-	// reply, or clicked on another process, the first one wins and the other
-	// starts a fresh task.
+	// Taking the interrupted task is atomic across processes.
 	task, err := a.takeInterruptedTask(ctx, slackChannel, threadID, pending.TaskID)
 	if err != nil {
 		a.Logger.Warn("slack: take of the thread's interrupted task failed, the click is not answered", "thread", threadID, "error", err)

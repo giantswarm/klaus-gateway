@@ -57,16 +57,16 @@ func TestParkUntilAllowed_ReportsNewOnlyOnce(t *testing.T) {
 }
 
 // The pending-access queue keeps every message a newcomer sends before the
-// grant, in order, bounded by maxParkedPerSender (oldest dropped).
+// grant, in order, bounded by maxParkedMessages (oldest dropped).
 func TestParkUntilAllowed_QueueOrderAndCap(t *testing.T) {
 	a := &Adapter{}
-	for i := 1; i <= maxParkedPerSender+2; i++ {
+	for i := 1; i <= maxParkedMessages+2; i++ {
 		_, dropped := a.parkUntilAllowed("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: fmt.Sprintf("m%d", i)}})
-		require.Equal(t, i > maxParkedPerSender, dropped, "an eviction is reported exactly when the cap overflows (message %d)", i)
+		require.Equal(t, i > maxParkedMessages, dropped, "an eviction is reported exactly when the cap overflows (message %d)", i)
 	}
 
 	got := a.takePendingAccess("", "t1", "U1")
-	require.Len(t, got, maxParkedPerSender, "the queue is capped")
+	require.Len(t, got, maxParkedMessages, "the queue is capped")
 	var texts []string
 	for _, r := range got {
 		texts = append(texts, r.msg.Text)

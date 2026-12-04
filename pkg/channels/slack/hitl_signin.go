@@ -123,26 +123,31 @@ func signInDecision(text string) *channels.HitlDecision {
 }
 
 // interruptedOnURLElicitation returns the thread's interrupted task when it is
-// still the URL elicitation taskID named, nil otherwise: the task resumed
-// meanwhile, the thread was interrupted again on another prompt, or its row
-// could not be read.
-func (a *Adapter) interruptedOnURLElicitation(ctx context.Context, slackChannel string, threadID, taskID string) *interruptedTask {
+// still the URL elicitation taskID named, nil when another prompt or no task
+// is waiting. A read failure leaves the prompt's status unknown.
+func (a *Adapter) interruptedOnURLElicitation(ctx context.Context, slackChannel string, threadID, taskID string) (*interruptedTask, error) {
 	task, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
 	if err != nil {
-		a.Logger.Warn("slack: read of the thread's interrupted task failed", "thread", threadID, "error", err)
-		return nil
+		return nil, err
 	}
 	if task == nil || task.TaskID != taskID || !task.Prompt.IsSignIn() {
-		return nil
+		return nil, nil
 	}
-	return task
+	return task, nil
 }
 
 // handleSignInDecline resumes a task paused on a sign-in with decline, for
 // the "Not now" click of its prompt.
 func (a *Adapter) handleSignInDecline(ctx context.Context, slackChannel, slackUser, value, responseURL string) {
 	v := decodeHitlValue(value)
-	task := a.interruptedOnURLElicitation(ctx, slackChannel, v.Thread, v.Task)
+	task, err := a.interruptedOnURLElicitation(ctx, slackChannel, v.Thread, v.Task)
+	if err != nil {
+		a.Logger.Warn("slack: URL elicitation state unavailable, decline not sent", "thread", v.Thread, "error", err)
+		if noticeErr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, v.Thread, answerStoreUnavailableNotice); noticeErr != nil {
+			a.Logger.Warn("slack: post store-unavailable notice failed", "thread", v.Thread, "error", noticeErr)
+		}
+		return
+	}
 	if task == nil {
 		if err := respondURL(ctx, responseURL, v.Thread, promptAnsweredNotice); err != nil {
 			a.Logger.Warn("slack: update sign-in prompt (answered) failed", "thread", v.Thread, "error", err)

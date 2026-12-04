@@ -153,15 +153,17 @@ or `helm/`. Add a line when a review finds a new one.
   Session is refused.
 - **A thread's mute is the row's `muted_at`, its own field, not part of `held`.** The
   inactive-thread gate reads it from the one row it already reads, so the gate path still costs
-  one store read; `held` is rewritten from the adapter's memory on every change of a parked
-  queue, and a mute kept there would be lost on the next one (#410).
+  one store read. Account-link and access queues are mirrored from process memory;
+  their writes preserve the other held sections and the mute (#410).
 - **The row is the only copy of most of `held`.** The inbox, the interrupted task, the workspace
   choice and a collaborator's parked messages are read from and written to the row, one
   compare-and-set per change, by whichever process a message or a click reaches (#528, #648).
   Only the messages parked for a link or an Allow are still rewritten from the adapter's memory,
   and that rewrite keeps the rest of the row's `held` as it is. A workspace choice is known by the
-  time it was opened, and a click claims it with `choosing_since`, so of two clicks one chooses; a
-  claim whose process died lapses after the workspace check and one turn (#648).
+  time it was opened. Workspace selection uses the thread's turn lock and moves all its
+  messages into the inbox in one compare-and-set. Only the workspace name is stored;
+  dispatch obtains a fresh grant before starting its Session. A collaborator passing the
+  workspace check moves their messages and the triggering input into the inbox atomically (#677).
 - **Mute cleanup keeps messages newer than the mute command.** The confirmation can be
   followed immediately by a new mention while cleanup still runs. Sign-in, consent and inbox
   queues compare each message timestamp with the command's timestamp; newer input survives,

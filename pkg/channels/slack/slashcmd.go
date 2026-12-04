@@ -729,7 +729,7 @@ func (a *Adapter) handleAskAgentSubmission(ctx context.Context, payload interact
 		Workspace:      workspace,
 		WorkspaceGrant: grant,
 	}
-	if err := a.dispatchFrom(ctx, msg, pm.Channel, source); err != nil && !errors.Is(err, context.Canceled) {
+	if err := a.dispatchFrom(ctx, msg, pm.Channel, source); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errInputMoved) {
 		a.Logger.Error("slack: ask-agent dispatch error", "thread", threadTS, "error", err)
 	}
 }

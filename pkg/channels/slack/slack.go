@@ -447,10 +447,9 @@ type pendingLoginReq struct {
 	storedAt time.Time // set by parkPendingLogin; drives the TTL sweep
 }
 
-// maxParkedPerSender bounds one sender's parked messages in one thread so a
-// chatty burst does not replay an unbounded string of turns. When exceeded the
-// oldest message is dropped, keeping the most recent ones in order.
-const maxParkedPerSender = 5
+// maxParkedMessages bounds a parked queue: per sender and thread for access
+// and account linking, or per thread for workspace selection.
+const maxParkedMessages = 5
 
 // heldTTL bounds how long anything a thread holds is kept: a parked message,
 // a queued one, an interrupted task, a workspace choice. An entry this old is
@@ -1567,7 +1566,7 @@ func (a *Adapter) threadGate(ctx context.Context, channelID, threadID string) (a
 
 // parkUntilAllowed appends a newcomer's message to their parked queue for the
 // thread while the initiator is asked to approve them. Bounded per (thread,
-// user) by maxParkedPerSender (oldest dropped past the cap). first is true when
+// user) by maxParkedMessages (oldest dropped past the cap). first is true when
 // this is the first parked request for the (thread, user), so the caller posts
 // the consent prompt once rather than on every parked message (e.g. a burst
 // replayed after sign-in); dropped is true when the cap evicted a message, so
@@ -1587,8 +1586,8 @@ func (a *Adapter) parkUntilAllowed(threadID, userID string, req *pendingAccessRe
 	existed := len(byUser[userID]) > 0
 	req.storedAt = time.Now()
 	queue := append(byUser[userID], req)
-	if len(queue) > maxParkedPerSender {
-		queue = queue[len(queue)-maxParkedPerSender:]
+	if len(queue) > maxParkedMessages {
+		queue = queue[len(queue)-maxParkedMessages:]
 		dropped = true
 	}
 	byUser[userID] = queue
@@ -1642,7 +1641,7 @@ func (a *Adapter) takePendingAccess(slackChannel string, threadID, userID string
 
 // parkPendingLogin appends a message to the user's parked queue for its thread
 // so it can be replayed once the link completes. Bounded per thread by
-// maxParkedPerSender (oldest dropped past the cap); dropped reports an
+// maxParkedMessages (oldest dropped past the cap); dropped reports an
 // eviction so the caller can surface the loss. Abandoned entries are swept
 // opportunistically.
 func (a *Adapter) parkPendingLogin(slackUser string, req *pendingLoginReq) (dropped bool) {
@@ -1658,8 +1657,8 @@ func (a *Adapter) parkPendingLogin(slackUser string, req *pendingLoginReq) (drop
 	}
 	req.storedAt = time.Now()
 	queue := append(byThread[slackThreadKey(req.slackChannel, req.msg.ThreadID)], req)
-	if len(queue) > maxParkedPerSender {
-		queue = queue[len(queue)-maxParkedPerSender:]
+	if len(queue) > maxParkedMessages {
+		queue = queue[len(queue)-maxParkedMessages:]
 		dropped = true
 	}
 	byThread[slackThreadKey(req.slackChannel, req.msg.ThreadID)] = queue
@@ -1693,7 +1692,7 @@ func (a *Adapter) notifyParkedDrop(ctx context.Context, slackChannel, threadID, 
 	if !markOnce(&a.parkedDropNoticedMu, &a.parkedDropNoticed, key, parkedDropNoticeTTL) {
 		return
 	}
-	text := fmt.Sprintf(parkedDropNotice, maxParkedPerSender)
+	text := fmt.Sprintf(parkedDropNotice, maxParkedMessages)
 	if err := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, threadID, text); err != nil {
 		a.Logger.Warn("slack: post parked-drop notice failed", "user", slackUser, "thread", threadID, "error", err)
 	}
@@ -2146,6 +2145,8 @@ func (a *Adapter) postReplayFailureNote(ctx context.Context, slackChannel, threa
 // requeueing the message.
 var errThreadBusy = errors.New("slack: thread busy")
 
+var errInputMoved = errors.New("slack: input moved within thread state")
+
 // replayContextKey marks a dispatch reached through replayDispatch, so the
 // pre-stream failure note is left to the replay caller's postReplayFailureNote
 // rather than doubled by dispatch's own postDispatchFailureNote.
@@ -2173,7 +2174,10 @@ func (a *Adapter) replayDispatch(ctx context.Context, msg channels.InboundMessag
 			return nil
 		}
 		err := a.dispatch(ctx, msg, slackChannel)
-		if errors.Is(err, errTurnRecoveryPending) {
+		if errors.Is(err, errInputMoved) {
+			return nil
+		}
+		if errors.Is(err, errTurnRecoveryPending) || errors.Is(err, errHeldUnavailable) {
 			if !again(ctx) {
 				return err
 			}
@@ -2398,8 +2402,27 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 
 	// A thread whose Session is about to start without a workspace choice
 	// asks its initiator for one first; the message waits with the prompt.
-	if a.parkUntilWorkspaceChosen(ctx, msg, slackChannel, slackUser, initiator) {
-		return nil
+	if handled, workspaceErr := a.parkUntilWorkspaceChosen(ctx, msg, slackChannel, slackUser, initiator); handled {
+		return workspaceErr
+	}
+	if msg.Workspace.Chosen() && msg.WorkspaceGrant.IsZero() {
+		grant, denial := a.authorizeWorkspace(ctx, slackUser, msg.Workspace.Name, chooserWorkspaceNotes)
+		if grant.IsZero() {
+			prompt := &workspacePrompt{
+				Initiator: slackUser, SlackChannel: slackChannel, StoredAt: time.Now(),
+				Messages: []heldMessage{heldMessageOf(msg, slackChannel, time.Now())},
+			}
+			prompt.Messages[0].Msg.Workspace = nil
+			if len(denial.connect) > 0 {
+				prompt.Retry = msg.Workspace.Name
+			}
+			if err := a.openWorkspacePrompt(ctx, msg.ThreadID, prompt); err != nil {
+				return err
+			}
+			a.answerWorkspaceDenial(ctx, slackChannel, msg.ThreadID, slackUser, msg.Workspace.Name, denial, workspaceConnectTail)
+			return errInputMoved
+		}
+		msg.WorkspaceGrant = grant
 	}
 
 	// An attachment-only reply into a thread with a paused confirmation cannot
@@ -2427,7 +2450,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 		if perr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, msg.ThreadID, storeUnavailableNotice); perr != nil {
 			a.Logger.Warn("slack: post store-unavailable notice failed", "user", slackUser, "error", perr)
 		}
-		return nil
+		return err
 	}
 	if task != nil {
 		msg.TaskID = task.TaskID

@@ -18,23 +18,21 @@ import (
 // it. The parked messages are named after what lets them through: the
 // sender's account link (AwaitingLink), the initiator's Allow (AwaitingAccess),
 // a workspace choice (AwaitingWorkspace), and a collaborator's pass of the
-// workspace check (AwaitingWorkspaceReader); the sections keyed by sender keep
+// workspace check (AwaitingWorkspaceAccess); the sections keyed by sender keep
 // each sender's messages in arrival order. Interrupted is the A2A task stopped
 // at input-required or auth-required on a prompt. Every entry keeps the time
 // it was stored, so heldTTL runs on across a restart.
 //
-// The process's maps stay the working copy; the row is written after every
-// change to them and read back once at start (restoreHeld). The thread's
-// inbox (Inbox, inbox.go) is the exception: the row is its only copy, written
-// before Slack is answered, and every write of the rest keeps it.
+// Account-link and access queues are mirrored from process memory. All other
+// sections are changed directly in the row through updateHeld.
 type heldState struct {
 	AwaitingLink   parkedBySender `json:"login,omitempty"`
 	AwaitingAccess parkedBySender `json:"access,omitempty"`
 	Interrupted    *heldTask      `json:"pending,omitempty"`
 	// AwaitingWorkspace keeps its messages in arrival order, the thread's first one
 	// first.
-	AwaitingWorkspace       *workspaceChoice `json:"workspace,omitempty"`
-	AwaitingWorkspaceReader parkedBySender   `json:"workspace_connect,omitempty"`
+	AwaitingWorkspace       *workspacePrompt `json:"workspace,omitempty"`
+	AwaitingWorkspaceAccess parkedBySender   `json:"workspace_connect,omitempty"`
 	// Inbox keeps the messages that wait for the thread's turn, in arrival
 	// order.
 	Inbox []queuedMessage `json:"inbox,omitempty"`
@@ -44,19 +42,17 @@ type heldState struct {
 // in arrival order.
 type parkedBySender map[string][]heldMessage
 
-// park appends m to sender's messages; past maxParkedPerSender the oldest go
-// and dropped says so. first says whether sender had none parked.
-func (p *parkedBySender) park(sender string, m heldMessage) (first, dropped bool) {
+// park appends m to sender's messages and reports whether the cap dropped input.
+func (p *parkedBySender) park(sender string, m heldMessage) (dropped bool) {
 	if *p == nil {
 		*p = make(parkedBySender)
 	}
 	held := append((*p)[sender], m)
-	first = len(held) == 1
-	if len(held) > maxParkedPerSender {
-		held, dropped = lastN(held, maxParkedPerSender), true
+	if len(held) > maxParkedMessages {
+		held, dropped = lastN(held, maxParkedMessages), true
 	}
 	(*p)[sender] = held
-	return first, dropped
+	return dropped
 }
 
 // take removes sender's messages and returns those not older than heldTTL,
@@ -80,10 +76,31 @@ type heldTask struct {
 	StoredAt time.Time       `json:"stored_at"`
 }
 
-// queue appends m to h's inbox, as a message that waits for the thread's
-// turn.
-func (h *heldState) queue(m heldMessage) {
-	h.Inbox = append(h.Inbox, queuedMessage{heldMessage: m})
+// prependHeld moves released messages ahead of waiting input. Existing inbox
+// metadata is preserved, and a message already in the inbox appears once.
+func (h *heldState) prependHeld(messages []heldMessage) {
+	queued := make([]queuedMessage, 0, len(messages)+len(h.Inbox))
+	seen := make(map[string]bool, len(messages))
+	for _, message := range messages {
+		if seen[message.Msg.MessageID] {
+			continue
+		}
+		seen[message.Msg.MessageID] = true
+		entry := queuedMessage{heldMessage: message}
+		if index := slices.IndexFunc(h.Inbox, func(existing queuedMessage) bool { return existing.Msg.MessageID == message.Msg.MessageID }); index >= 0 {
+			entry = h.Inbox[index]
+			if message.Msg.Workspace != nil {
+				entry.Msg.Workspace = message.Msg.Workspace
+			}
+		}
+		queued = append(queued, entry)
+	}
+	for _, message := range h.Inbox {
+		if !seen[message.Msg.MessageID] {
+			queued = append(queued, message)
+		}
+	}
+	h.Inbox = queued
 }
 
 // interrupted is h's interrupted task, nil when there is none or it is older
@@ -98,11 +115,11 @@ func (h heldState) interrupted(now time.Time) *interruptedTask {
 }
 
 func (h heldState) empty() bool {
-	return len(h.AwaitingLink) == 0 && len(h.AwaitingAccess) == 0 && h.Interrupted == nil && h.AwaitingWorkspace == nil && len(h.AwaitingWorkspaceReader) == 0 && len(h.Inbox) == 0
+	return len(h.AwaitingLink) == 0 && len(h.AwaitingAccess) == 0 && h.Interrupted == nil && h.AwaitingWorkspace == nil && len(h.AwaitingWorkspaceAccess) == 0 && len(h.Inbox) == 0
 }
 
-// heldOf decodes a row's held state; one that does not decode reads as empty,
-// and the next write of the row replaces it.
+// heldOf decodes held state for inspection; unreadable state is treated as empty.
+// Mutations use unmarshalHeld and preserve unreadable rows.
 func (a *Adapter) heldOf(threadID string, raw json.RawMessage) heldState {
 	h, err := unmarshalHeld(raw)
 	if err != nil {
@@ -128,6 +145,8 @@ func unmarshalHeld(raw json.RawMessage) (heldState, error) {
 // without a gateway, which keeps no rows.
 var errNoThreadRecords = errors.New("slack: no thread records")
 
+var errHeldUnavailable = errors.New("slack: held thread state unavailable")
+
 // readHeld reads threadID's held state from its row; an adapter without a
 // gateway holds nothing.
 func (a *Adapter) readHeld(ctx context.Context, slackChannel, threadID string) (heldState, error) {
@@ -135,10 +154,17 @@ func (a *Adapter) readHeld(ctx context.Context, slackChannel, threadID string) (
 		return heldState{}, nil
 	}
 	e, found, err := a.gw.ThreadRecord(ctx, ChannelName, slackChannel, threadID)
-	if err != nil || !found {
-		return heldState{}, err
+	if err != nil {
+		return heldState{}, errors.Join(errHeldUnavailable, err)
 	}
-	return a.heldOf(threadID, e.Held), nil
+	if !found {
+		return heldState{}, nil
+	}
+	held, err := unmarshalHeld(e.Held)
+	if err != nil {
+		return heldState{}, errors.Join(errHeldUnavailable, err)
+	}
+	return held, nil
 }
 
 // updateHeld changes threadID's held state in one write of its row. change
@@ -150,16 +176,20 @@ func (a *Adapter) updateHeld(ctx context.Context, slackChannel, threadID string,
 	if a.gw == nil {
 		return errNoThreadRecords
 	}
-	var encodeErr error
+	var stateErr error
 	err := a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
-		encodeErr = nil
-		h := a.heldOf(threadID, e.Held)
+		stateErr = nil
+		h, err := unmarshalHeld(e.Held)
+		if err != nil {
+			stateErr = fmt.Errorf("decode held thread state: %w", err)
+			return false
+		}
 		if !change(*e, found, &h) {
 			return false
 		}
 		held, err := h.marshal()
 		if err != nil {
-			encodeErr = fmt.Errorf("encode held thread state: %w", err)
+			stateErr = fmt.Errorf("encode held thread state: %w", err)
 			return false
 		}
 		if bytes.Equal(held, e.Held) {
@@ -169,9 +199,12 @@ func (a *Adapter) updateHeld(ctx context.Context, slackChannel, threadID string,
 		return true
 	})
 	if err != nil {
-		return err
+		return errors.Join(errHeldUnavailable, err)
 	}
-	return encodeErr
+	if stateErr != nil {
+		return errors.Join(errHeldUnavailable, stateErr)
+	}
+	return nil
 }
 
 // marshal encodes h for the row; nil when it holds nothing, so the row drops
@@ -221,6 +254,7 @@ func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 		}
 	}
 	a.pendingAccessMu.Unlock()
+
 	return h
 }
 
@@ -275,7 +309,7 @@ func (a *Adapter) writeHeldKeeping(ctx context.Context, slackChannel, threadID s
 	return a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		row := *h
 		*h = a.heldSnapshot(slackChannel, threadID)
-		h.Inbox, h.Interrupted, h.AwaitingWorkspace, h.AwaitingWorkspaceReader = row.Inbox, row.Interrupted, row.AwaitingWorkspace, row.AwaitingWorkspaceReader
+		h.Inbox, h.Interrupted, h.AwaitingWorkspace, h.AwaitingWorkspaceAccess = row.Inbox, row.Interrupted, row.AwaitingWorkspace, row.AwaitingWorkspaceAccess
 		if keep != nil {
 			h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool { return !keep(m) })
 		}
@@ -286,7 +320,7 @@ func (a *Adapter) writeHeldKeeping(ctx context.Context, slackChannel, threadID s
 // restoreHeld reads back what a previous process held for each live thread:
 // the parked messages and the paused prompts, minus what heldTTL expired
 // meanwhile. A message parked here since the start is kept after the restored
-// ones, within maxParkedPerSender. A user whose sign-in completed while
+// ones, within maxParkedMessages. A user whose sign-in completed while
 // nobody held their messages (on the previous process, or on this one before
 // the read) is linked already: their messages replay now. Inboxes wait for
 // restoration before draining so they see the thread's pending prompts.
@@ -352,7 +386,7 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			if a.pendingLogin[user] == nil {
 				a.pendingLogin[user] = make(map[store.Key][]*pendingLoginReq)
 			}
-			a.pendingLogin[user][slackThreadKey(slackChannel, threadID)] = lastN(append(queue, a.pendingLogin[user][slackThreadKey(slackChannel, threadID)]...), maxParkedPerSender)
+			a.pendingLogin[user][slackThreadKey(slackChannel, threadID)] = lastN(append(queue, a.pendingLogin[user][slackThreadKey(slackChannel, threadID)]...), maxParkedMessages)
 			linkUsers[user] = true
 		}
 		a.pendingLoginMu.Unlock()
@@ -374,7 +408,7 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			if a.pendingAccess[slackThreadKey(slackChannel, threadID)] == nil {
 				a.pendingAccess[slackThreadKey(slackChannel, threadID)] = make(map[string][]*pendingAccessReq)
 			}
-			a.pendingAccess[slackThreadKey(slackChannel, threadID)][user] = lastN(append(queue, a.pendingAccess[slackThreadKey(slackChannel, threadID)][user]...), maxParkedPerSender)
+			a.pendingAccess[slackThreadKey(slackChannel, threadID)][user] = lastN(append(queue, a.pendingAccess[slackThreadKey(slackChannel, threadID)][user]...), maxParkedMessages)
 		}
 		a.pendingAccessMu.Unlock()
 
@@ -447,21 +481,31 @@ func (a *Adapter) expireHeld(ctx context.Context, now time.Time) {
 		if h := a.heldOf(row.Key.ThreadID, row.Entry.Held); h.Interrupted == nil || h.interrupted(now) != nil {
 			continue
 		}
-		var dropped *heldTask
-		err := a.updateHeld(ctx, row.Key.ChannelID, row.Key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
-			dropped = nil
-			if h.Interrupted == nil || h.interrupted(now) != nil {
-				return false
-			}
-			dropped, h.Interrupted = h.Interrupted, nil
-			return true
-		})
-		if err != nil {
-			a.Logger.Warn("slack: expired interrupted task not dropped", "thread", row.Key.ThreadID, "error", err)
-			continue
+		a.expireInterruptedTask(ctx, row.Key, now)
+	}
+}
+
+func (a *Adapter) expireInterruptedTask(ctx context.Context, key store.Key, now time.Time) {
+	if !a.acquireThread(ctx, key.ChannelID, key.ThreadID) {
+		return
+	}
+	defer a.releaseThread(key.ChannelID, key.ThreadID)
+	ctx, done := a.registerTurn(ctx, key.ChannelID, key.ThreadID)
+	defer done()
+	var dropped *heldTask
+	err := a.updateHeld(ctx, key.ChannelID, key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		dropped = nil
+		if h.Interrupted == nil || h.interrupted(now) != nil {
+			return false
 		}
-		if dropped != nil && dropped.Task.Channel != "" {
-			a.setSessionStatus(ctx, dropped.Task.Channel, row.Key.ThreadID, sessionActive, "")
-		}
+		dropped, h.Interrupted = h.Interrupted, nil
+		return true
+	})
+	if err != nil {
+		a.Logger.Warn("slack: expired interrupted task not dropped", "thread", key.ThreadID, "error", err)
+		return
+	}
+	if dropped != nil && dropped.Task.Channel != "" {
+		a.setSessionStatus(ctx, dropped.Task.Channel, key.ThreadID, sessionActive, "")
 	}
 }

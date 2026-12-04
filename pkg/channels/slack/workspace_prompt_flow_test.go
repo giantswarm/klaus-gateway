@@ -360,7 +360,7 @@ func TestWorkspace_NewThreadAsksOnceAndStartsOneSessionWithTheGrant(t *testing.T
 	require.Equal(t, 1, created, "the next turns reuse the Session")
 	require.Len(t, workspacePrompts(fake), 1, "and ask nothing")
 	require.Equal(t, 1, wm.calls("list_workspaces"))
-	require.Equal(t, 1, wm.calls("authorize_workspace"))
+	require.Equal(t, 2, wm.calls("authorize_workspace"), "selection is checked before queueing and the grant is obtained again on dispatch")
 }
 
 // A sender with no workspaces is never asked: the Session starts at once,
@@ -465,7 +465,7 @@ func TestWorkspace_OnlyTheInitiatorChoosesAndARefusalKeepsThePrompt(t *testing.T
 	sendWorkspaceClick(t, srv, "U001", "100.000", "platform")
 	require.Eventually(t, func() bool { return len(captured()) == 1 }, flowWait, 20*time.Millisecond)
 	require.Equal(t, &store.WorkspaceChoice{Name: "platform"}, captured()[0].Workspace)
-	require.Equal(t, []string{"Bearer tok1", "Bearer tok1"}, authorizeBearers(wm), "authorized as the initiator only")
+	require.Equal(t, []string{"Bearer tok1", "Bearer tok1", "Bearer tok1"}, authorizeBearers(wm), "authorized as the initiator only, including the queued dispatch")
 }
 
 func authorizeBearers(wm *fakeWorkspaceManager) []string {
@@ -514,6 +514,64 @@ func TestWorkspace_RestartBetweenPromptAndClickCompletesTheStart(t *testing.T) {
 }
 
 // A click on a prompt that is no longer open says so and starts nothing.
+func TestWorkspace_PostFailureQueuesInputWithoutWorkspace(t *testing.T) {
+	fake := newFakeSlackAPI()
+	fake.setFail("chat.postMessage", "fatal_error")
+	api := fake.server(t)
+	wm := newFakeWorkspaceManager(t)
+	shared := slackadapter.NewMemoryRecorder()
+	gateway, captured := captureDispatch(shared)
+	adapter, server := newEventsAdapter(t, gateway, api.URL, withWorkspaces(wm))
+	openConversationIn(t, shared, "C1", "100.000", "U001", "test-agent")
+	sendEvent(t, server, mention("U001", "<@UBOT> first message", "100.000", ""))
+	require.Eventually(t, func() bool { return len(captured()) == 1 }, flowWait, 20*time.Millisecond)
+	require.Equal(t, "first message", captured()[0].Text)
+	require.Equal(t, &store.WorkspaceChoice{None: true}, captured()[0].Workspace)
+	waitThreadIdle(t, adapter, "100.000")
+	require.Eventually(t, func() bool { return !heldIn(t, shared, "C1", "100.000") }, flowWait, 20*time.Millisecond)
+}
+
+func TestWorkspace_UnpostedPromptIsRecoveredOnNextMessage(t *testing.T) {
+	fake := newFakeSlackAPI()
+	api := fake.server(t)
+	wm := newFakeWorkspaceManager(t)
+	routes := memory.New()
+	t.Cleanup(func() { _ = routes.Close() })
+	kagent := newWorkspaceKagent()
+	shared := &channels.Facade{Agent: kagent, Routes: routes, ThreadTTL: channels.DefaultThreadTTL}
+	a1, srv1 := newEventsAdapter(t, shared, api.URL, withWorkspaces(wm))
+	openConversationIn(t, shared, "C1", "100.000", "U001", "test-agent")
+	sendEvent(t, srv1, mention("U001", "<@UBOT> first message", "100.000", ""))
+	require.Eventually(t, func() bool { return len(workspacePrompts(fake)) == 1 }, flowWait, 20*time.Millisecond)
+	waitThreadIdle(t, a1, "100.000")
+	require.NoError(t, a1.Stop(t.Context()))
+	row, _, err := shared.ThreadRecord(t.Context(), "slack", "C1", "100.000")
+	require.NoError(t, err)
+	var held map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(row.Held, &held))
+	var prompt map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(held["workspace"], &prompt))
+	delete(prompt, "prompt_ts")
+	held["workspace"], err = json.Marshal(prompt)
+	require.NoError(t, err)
+	raw, err := json.Marshal(held)
+	require.NoError(t, err)
+	require.NoError(t, shared.UpdateThreadRecord(t.Context(), "slack", "C1", "100.000", func(entry *store.Entry, _ bool) bool {
+		entry.Held = raw
+		return true
+	}))
+	a2, srv2 := newEventsAdapter(t, shared, api.URL, withWorkspaces(wm))
+	a2.Open()
+	a2.WaitHeldRestored()
+	sendEvent(t, srv2, mention("U001", "<@UBOT> second message", "101.000", "100.000"))
+	require.Eventually(t, func() bool { return len(workspacePrompts(fake)) == 2 }, flowWait, 20*time.Millisecond)
+	sendWorkspaceClick(t, srv2, "U001", "100.000", "platform")
+	require.Eventually(t, func() bool { _, _, turns := kagent.state(); return len(turns) == 2 }, flowWait, 20*time.Millisecond)
+	_, _, turns := kagent.state()
+	require.Contains(t, turns[0], "first message")
+	require.Contains(t, turns[1], "second message")
+}
+
 func TestWorkspace_ClickOnAClosedPromptStartsNothing(t *testing.T) {
 	fake := newFakeSlackAPI()
 	api := fake.server(t)

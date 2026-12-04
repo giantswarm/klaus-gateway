@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -140,55 +141,180 @@ func backdateTask(t testing.TB, a *Adapter, slackChannel, threadID string, at ti
 	}))
 }
 
-// A workspace choice opened by one process is claimed by a click on another,
-// once: a second click, on the first process, finds it being chosen. A choice
-// claimed by a process that died opens again once workspaceChoosingTimeout
-// has passed.
-func TestWorkspaceChoice_ClaimedOnceAcrossReplicas(t *testing.T) {
+func TestWorkspacePrompt_MovesEveryMessageToInboxAcrossReplicas(t *testing.T) {
 	routes := memory.New()
 	a := newHeldAdapter(t, routes)
 	b := newHeldAdapter(t, routes)
+	a.bgStopped, b.bgStopped = true, true
 	ctx := t.Context()
 	opened := time.Now()
-	p := &workspaceChoice{Initiator: "U1", SlackChannel: "C1", StoredAt: opened, Messages: []heldMessage{parkedMessage("U1", "100.1"), parkedMessage("U1", "100.2")}}
-	require.NoError(t, a.openWorkspaceChoice(ctx, "T1", p))
+	p := &workspacePrompt{Initiator: "U1", SlackChannel: "C1", StoredAt: opened, Messages: []heldMessage{parkedMessage("U1", "100.1"), parkedMessage("U1", "100.2")}}
+	require.NoError(t, a.openWorkspacePrompt(ctx, "T1", p))
 
-	open, err := b.peekWorkspaceChoice(ctx, "C1", "T1")
+	open, err := b.peekWorkspacePrompt(ctx, "C1", "T1")
 	require.NoError(t, err)
-	first, ok, err := b.claimWorkspaceChoice(ctx, "T1", open)
+	require.Len(t, open.Messages, 2)
+	queued, err := b.queueWorkspaceMessages(ctx, "T1", open, &store.WorkspaceChoice{Name: "platform"})
 	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, "100.1", first.Msg.MessageID)
-
-	_, ok, err = a.claimWorkspaceChoice(ctx, "T1", p)
+	require.True(t, queued)
+	queued, err = a.queueWorkspaceMessages(ctx, "T1", p, &store.WorkspaceChoice{None: true})
 	require.NoError(t, err)
-	require.False(t, ok, "the choice is being made on the other process")
-
-	require.NoError(t, a.updateHeld(ctx, "C1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
-		h.AwaitingWorkspace.ChoosingSince = time.Now().Add(-workspaceChoosingTimeout - time.Minute)
-		return true
-	}))
-	_, ok, err = a.claimWorkspaceChoice(ctx, "T1", p)
+	require.False(t, queued)
+	held, err := a.readHeld(ctx, "C1", "T1")
 	require.NoError(t, err)
-	require.True(t, ok, "an abandoned claim does not hold the choice forever")
+	require.Nil(t, held.AwaitingWorkspace)
+	require.Len(t, held.Inbox, 2)
+	require.Equal(t, "100.1", held.Inbox[0].Msg.MessageID)
+	require.Equal(t, "platform", held.Inbox[0].Msg.Workspace.Name)
+	require.True(t, held.Inbox[0].Msg.WorkspaceGrant.IsZero())
+	require.Equal(t, "100.2", held.Inbox[1].Msg.MessageID)
+	require.Nil(t, held.Inbox[1].Msg.Workspace)
 }
 
 // The messages held behind a workspace choice go to the thread's inbox once
 // the choice is made, in their order, and the choice closes; another choice
 // is left alone.
 func TestHeldState_QueueWorkspaceChoice(t *testing.T) {
-	p := &workspaceChoice{StoredAt: time.Now(), Messages: []heldMessage{parkedMessage("U1", "100.2"), parkedMessage("U2", "100.3")}}
-	other := &workspaceChoice{StoredAt: p.StoredAt.Add(time.Second)}
+	p := &workspacePrompt{StoredAt: time.Now(), Messages: []heldMessage{parkedMessage("U1", "100.2"), parkedMessage("U2", "100.3")}}
+	other := &workspacePrompt{StoredAt: p.StoredAt.Add(time.Second)}
 	h := heldState{AwaitingWorkspace: p, Inbox: []queuedMessage{{heldMessage: parkedMessage("U3", "100.1")}}}
 
-	require.False(t, h.queueWorkspaceChoice(other))
+	require.False(t, h.queueWorkspaceMessages(other))
 	require.NotNil(t, h.AwaitingWorkspace)
 
-	require.True(t, h.queueWorkspaceChoice(p))
+	require.True(t, h.queueWorkspaceMessages(p))
 	require.Nil(t, h.AwaitingWorkspace)
 	ids := []string{}
 	for _, m := range h.Inbox {
 		ids = append(ids, m.Msg.MessageID)
 	}
-	require.Equal(t, []string{"100.1", "100.2", "100.3"}, ids)
+	require.Equal(t, []string{"100.2", "100.3", "100.1"}, ids)
+}
+
+func TestWorkspaceAccess_QueuesParkedMessagesBeforeTrigger(t *testing.T) {
+	for name, newStore := range heldStores(t) {
+		t.Run(name, func(t *testing.T) {
+			a := newHeldAdapter(t, newStore(t))
+			a.bgStopped = true
+			ctx := t.Context()
+			first, second, trigger := parkedMessage("U2", "100.1"), parkedMessage("U2", "100.2"), parkedMessage("U2", "100.3")
+			trigger.StoredAt = time.Now().Add(-heldTTL + time.Minute)
+			require.NoError(t, a.updateHeld(ctx, "C1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
+				h.AwaitingWorkspaceAccess = parkedBySender{"U2": {first, second}}
+				h.Inbox = []queuedMessage{{heldMessage: trigger, EventID: "Ev3"}, {heldMessage: parkedMessage("U1", "100.4")}}
+				return true
+			}))
+			handled, err := a.queueWorkspaceAccessMessages(ctx, trigger.Msg, "C1", "U2")
+			require.True(t, handled)
+			require.ErrorIs(t, err, errInputMoved)
+			h, err := a.readHeld(ctx, "C1", "T1")
+			require.NoError(t, err)
+			require.Empty(t, h.AwaitingWorkspaceAccess)
+			require.Len(t, h.Inbox, 4)
+			for index, messageID := range []string{"100.1", "100.2", "100.3", "100.4"} {
+				require.Equal(t, messageID, h.Inbox[index].Msg.MessageID)
+			}
+			require.Equal(t, "Ev3", h.Inbox[2].EventID)
+			require.WithinDuration(t, trigger.StoredAt, h.Inbox[2].StoredAt, time.Nanosecond)
+			handled, err = a.queueWorkspaceAccessMessages(ctx, trigger.Msg, "C1", "U2")
+			require.NoError(t, err)
+			require.False(t, handled)
+		})
+	}
+}
+
+func TestUpdateHeld_UnreadableStateRemainsUnchanged(t *testing.T) {
+	a := newHeldAdapter(t, memory.New())
+	raw := json.RawMessage(`{"pending":{"stored_at":"invalid-time"}}`)
+	require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "C1", "T1", func(entry *store.Entry, _ bool) bool {
+		entry.Held = raw
+		return true
+	}))
+	_, err := a.readHeld(t.Context(), "C1", "T1")
+	require.ErrorIs(t, err, errHeldUnavailable)
+	called := false
+	err = a.updateHeld(t.Context(), "C1", "T1", func(store.Entry, bool, *heldState) bool {
+		called = true
+		return true
+	})
+	require.ErrorIs(t, err, errHeldUnavailable)
+	require.False(t, called)
+	entry, _, err := a.gw.ThreadRecord(t.Context(), ChannelName, "C1", "T1")
+	require.NoError(t, err)
+	require.JSONEq(t, string(raw), string(entry.Held))
+}
+
+func TestWorkspaceAccess_FailedMoveKeepsBothQueues(t *testing.T) {
+	a := newHeldAdapter(t, memory.New())
+	a.bgStopped = true
+	trigger := parkedMessage("U2", "100.2")
+	require.NoError(t, a.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
+		h.AwaitingWorkspaceAccess = parkedBySender{"U2": {parkedMessage("U2", "100.1")}}
+		h.Inbox = []queuedMessage{{heldMessage: trigger}}
+		return true
+	}))
+	gateway := &switchableInbox{Gateway: a.gw}
+	a.gw = gateway
+	gateway.fail.Store(true)
+	handled, err := a.queueWorkspaceAccessMessages(t.Context(), trigger.Msg, "C1", "U2")
+	require.True(t, handled)
+	require.ErrorIs(t, err, errHeldUnavailable)
+	h, err := a.readHeld(t.Context(), "C1", "T1")
+	require.NoError(t, err)
+	require.Len(t, h.AwaitingWorkspaceAccess["U2"], 1)
+	require.Len(t, h.Inbox, 1)
+}
+
+func TestWorkspaceAccess_DropsExpiredMessages(t *testing.T) {
+	a := newHeldAdapter(t, memory.New())
+	a.bgStopped = true
+	expired := parkedMessage("U2", "100.1")
+	expired.StoredAt = time.Now().Add(-heldTTL - time.Minute)
+	require.NoError(t, a.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
+		h.AwaitingWorkspaceAccess = parkedBySender{"U2": {expired}}
+		return true
+	}))
+	handled, err := a.queueWorkspaceAccessMessages(t.Context(), parkedMessage("U2", "100.2").Msg, "C1", "U2")
+	require.NoError(t, err)
+	require.False(t, handled)
+	h, err := a.readHeld(t.Context(), "C1", "T1")
+	require.NoError(t, err)
+	require.Empty(t, h.AwaitingWorkspaceAccess)
+	require.Empty(t, h.Inbox)
+}
+
+func TestDefaultWorkspace_DenialReportsEveryHeldMessage(t *testing.T) {
+	a, server := newTestAdapter(t)
+	a.bgStopped = true
+	first, second := parkedMessage("U1", "100.1"), parkedMessage("U2", "100.2")
+	first.Msg.Text, second.Msg.Text = "first input", "second input"
+	prompt := &workspacePrompt{
+		Initiator: "U1", SlackChannel: "C1", StoredAt: time.Now(), Default: "platform",
+		Messages: []heldMessage{first, second},
+	}
+	require.NoError(t, a.openWorkspacePrompt(t.Context(), "T1", prompt))
+	a.chooseWorkspace(t.Context(), "T1", prompt, "platform")
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	require.Len(t, server.ephemeralTexts, 2)
+	require.Contains(t, server.ephemeralTexts[0], "first input")
+	require.Contains(t, server.ephemeralTexts[1], "second input")
+	require.Contains(t, server.ephemeralTexts[1], "The agent's default workspace could not be used.")
+}
+
+func TestExpireHeld_KeepsTaskWhileThreadIsRunning(t *testing.T) {
+	a := newHeldAdapter(t, memory.New())
+	a.bgStopped = true
+	storeTask(t, a, "T1", &interruptedTask{TaskID: "task-1", Channel: "C1", ChannelID: "C1"})
+	backdateTask(t, a, "C1", "T1", time.Now().Add(-heldTTL-time.Minute))
+	require.True(t, a.acquireThread(t.Context(), "C1", "T1"))
+	a.expireHeld(t.Context(), time.Now())
+	held, err := a.readHeld(t.Context(), "C1", "T1")
+	require.NoError(t, err)
+	require.NotNil(t, held.Interrupted)
+	a.releaseThread("C1", "T1")
+	a.expireHeld(t.Context(), time.Now())
+	held, err = a.readHeld(t.Context(), "C1", "T1")
+	require.NoError(t, err)
+	require.Nil(t, held.Interrupted)
 }
