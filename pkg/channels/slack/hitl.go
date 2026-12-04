@@ -20,11 +20,12 @@ type choiceValue struct {
 	Thread string `json:"t"`
 	Choice int    `json:"c"`
 	// Task is the A2A task the prompt was rendered for; see hitlValue.Task.
-	Task string `json:"id,omitempty"`
+	Task      string `json:"id,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
-func encodeChoiceValue(threadID, taskID string, c int) string {
-	b, _ := json.Marshal(choiceValue{Thread: threadID, Choice: c, Task: taskID})
+func encodeChoiceValue(threadID, taskID, requestID string, c int) string {
+	b, _ := json.Marshal(choiceValue{Thread: threadID, Choice: c, Task: taskID, RequestID: requestID})
 	return string(b)
 }
 
@@ -36,24 +37,20 @@ func decodeChoiceValue(s string) (choiceValue, bool) {
 	return v, true
 }
 
-// hitlValue is encoded into the approve/deny/chat/submit button values. Thread
-// routes the click; Task pins the prompt to the A2A task it was rendered for,
-// so a click on a superseded prompt message (its task already resumed, the
-// thread paused again on a different prompt) is refused instead of answering
-// the newer prompt with selections the user never saw.
+// hitlValue routes a Slack control to its thread, A2A task and HITL request.
+// One A2A task can interrupt on several different requests.
 type hitlValue struct {
-	Thread string `json:"t"`
-	Task   string `json:"id,omitempty"`
+	Thread    string `json:"t"`
+	Task      string `json:"id,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
-func encodeHitlValue(threadID, taskID string) string {
-	b, _ := json.Marshal(hitlValue{Thread: threadID, Task: taskID})
+func encodeHitlValue(threadID, taskID, requestID string) string {
+	b, _ := json.Marshal(hitlValue{Thread: threadID, Task: taskID, RequestID: requestID})
 	return string(b)
 }
 
-// decodeHitlValue parses a button value into its thread and task. Prompt
-// messages posted by older gateway versions carry the raw threadID; those
-// decode with an empty Task, which skips the staleness check.
+// decodeHitlValue accepts structured controls and legacy raw thread IDs.
 func decodeHitlValue(s string) hitlValue {
 	var v hitlValue
 	if err := json.Unmarshal([]byte(s), &v); err == nil && v.Thread != "" {
@@ -153,30 +150,30 @@ func (a *Adapter) postHitlPrompt(ctx context.Context, client *slackAPIClient, sl
 			interactive := true
 			switch chooseChoiceRender(q) {
 			case renderWidget:
-				ts, err = client.postChoiceWidgetPrompt(ctx, slackChannel, threadID, pd.TaskID, q.Question, q.Choices, q.Multiple)
+				ts, err = client.postChoiceWidgetPrompt(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, q.Question, q.Choices, q.Multiple)
 			case renderSection:
-				ts, err = client.postChoiceSectionPrompt(ctx, slackChannel, threadID, pd.TaskID, q.Question, q.Choices, q.Multiple)
+				ts, err = client.postChoiceSectionPrompt(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, q.Question, q.Choices, q.Multiple)
 			default:
 				interactive = false
 			}
 			if interactive {
 				if err == nil {
-					a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, ts)
+					a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, ts)
 					return nil
 				}
 				a.Logger.Warn("slack: choice prompt failed, falling back to text", "thread", threadID, "error", err)
 			}
 		} else if formRenderable(p) {
-			ts, err := client.postChoiceFormPrompt(ctx, slackChannel, threadID, pd.TaskID, p.Questions)
+			ts, err := client.postChoiceFormPrompt(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, p.Questions)
 			if err == nil {
-				a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, ts)
+				a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, ts)
 				return nil
 			}
 			a.Logger.Warn("slack: form prompt failed, falling back to text", "thread", threadID, "error", err)
 		}
 		ts, err := client.postMessage(ctx, slackChannel, renderAskUserText(p), threadID)
 		if err == nil {
-			a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, ts)
+			a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, ts)
 		}
 		return err
 	}
@@ -185,9 +182,9 @@ func (a *Adapter) postHitlPrompt(ctx context.Context, client *slackAPIClient, sl
 	// like a question, so a typed approve or deny rewrites it as a click does.
 	card := approvalCard(p, pd.Content)
 	initiator := a.accessPolicy().Initiator(ctx, slackChannel, threadID)
-	ts, err := client.postApprovalPrompt(ctx, slackChannel, threadID, pd.TaskID, card, initiator)
+	ts, err := client.postApprovalPrompt(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, card, initiator)
 	if err == nil {
-		a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, ts)
+		a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, ts)
 		return nil
 	}
 	a.Logger.Warn("slack: approval prompt failed, falling back to text", "thread", threadID, "error", err)

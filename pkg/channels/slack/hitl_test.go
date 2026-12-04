@@ -284,7 +284,7 @@ func TestBuildButtonDecision_ApproveDeny(t *testing.T) {
 }
 
 func TestChoiceValueRoundTrip(t *testing.T) {
-	v := encodeChoiceValue("1700.0001", "task-1", 3)
+	v := encodeChoiceValue("1700.0001", "task-1", "", 3)
 	got, ok := decodeChoiceValue(v)
 	require.True(t, ok)
 	require.Equal(t, choiceValue{Thread: "1700.0001", Choice: 3, Task: "task-1"}, got)
@@ -416,7 +416,7 @@ func TestPostApprovalPrompt_Card(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
-	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", "*Approval required* · Capi list clusters", "U1")
+	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", "", "*Approval required* · Capi list clusters", "U1")
 	require.NoError(t, err)
 
 	var payload map[string]any

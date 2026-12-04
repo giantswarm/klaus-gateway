@@ -203,7 +203,7 @@ func TestInteractionsHandler_Approve(t *testing.T) {
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
 
 	// Seed a pending task.
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -296,7 +296,7 @@ func newDecisionAdapter(t *testing.T, gw channels.Gateway, obo OBOTokenSource) (
 	// The clicker must be permitted; the first user to interact becomes the
 	// thread initiator.
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -395,7 +395,7 @@ func newCorruptDecisionAdapter(t *testing.T, gw channels.Gateway, obo OBOTokenSo
 	require.NoError(t, a.Start(t.Context(), gw))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
 	return a, func() []string {
 		mu.Lock()
 		defer mu.Unlock()
@@ -478,7 +478,7 @@ func TestSignInClickIsBareAck(t *testing.T) {
 	}
 	require.NoError(t, a.Start(t.Context(), &fakeGateway{Facade: newMemoryRecorder()}))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
-	storeTask(t, a, "T001", &interruptedTask{TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
 
 	serveInteraction(t, a, secret, oboSignIn, "T001", "C001", "MSG001", "U001")
 
@@ -631,7 +631,7 @@ func TestHandleDecision_OBO_TokenMintFailurePreservesTask(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U_OTHER") // clicker owns the thread; isolate the token gate
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -679,7 +679,7 @@ func TestHandleDecision_OBO_SuccessResumes(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U_LINKED") // clicker owns the thread
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -733,7 +733,7 @@ func TestInteractionsHandler_OnlookerCannotDecide(t *testing.T) {
 
 	// U001 owns the thread; a pending tool call awaits a decision.
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
 
 	// An onlooker (U999) clicks Approve.
 	serveInteraction(t, a, secret, "hitl_approve", "T001", "C001", "MSG001", "U999")
@@ -825,7 +825,7 @@ func TestHandleDecision_FormResumesWithTypedAnswer(t *testing.T) {
 			}
 			require.NoError(t, a.Start(t.Context(), gw))
 			a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-			storeTask(t, a, "T001", &interruptedTask{
+			storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 				TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 				Prompt: &channels.HitlPrompt{
 					ToolName: channels.AskUserToolName,
@@ -885,7 +885,7 @@ func TestHandleDecision_FormResumesWithPerQuestionAnswers(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), gw))
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -950,7 +950,7 @@ func TestHandleDecision_FormIncompleteNudges(t *testing.T) {
 	}
 	require.NoError(t, a.Start(t.Context(), gw))
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: &channels.HitlPrompt{
 			ToolName: channels.AskUserToolName,
@@ -1011,7 +1011,7 @@ func TestHandleDecision_FormEmptyUsesFormNudge(t *testing.T) {
 	}
 	require.NoError(t, a.Start(t.Context(), gw))
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: &channels.HitlPrompt{
 			ToolName: channels.AskUserToolName,
@@ -1047,7 +1047,7 @@ func TestHandleDecision_FormStaleSelectionNudges(t *testing.T) {
 	}
 	require.NoError(t, a.Start(t.Context(), gw))
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: &channels.HitlPrompt{
 			ToolName: channels.AskUserToolName,
@@ -1109,7 +1109,7 @@ func TestHandleDecision_SubmitResumesWithSelectedAnswers(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -1169,7 +1169,7 @@ func TestHandleDecision_SubmitWithNoSelectionIsNudged(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), gw))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: askUserPrompt(false, "A", "B"),
 	})
@@ -1203,7 +1203,7 @@ func TestHandleDecision_OnlookerEmptySubmitIsRefused(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), gw))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: askUserPrompt(false, "A", "B"),
 	})
@@ -1569,7 +1569,7 @@ func TestHandleDecision_StaleSubmitRefusedAsSuperseded(t *testing.T) {
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
 	// The thread's CURRENT pending prompt (task-B): one question, choices x/y.
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-B",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -1588,7 +1588,7 @@ func TestHandleDecision_StaleSubmitRefusedAsSuperseded(t *testing.T) {
 		"channel":   map[string]any{"id": "C001"},
 		"container": map[string]any{"message_ts": "MSG-OLD-FORM"},
 		"message":   map[string]any{"thread_ts": "T001"},
-		"actions":   []any{map[string]any{"action_id": hitlSubmit, "value": encodeHitlValue("T001", "task-A")}},
+		"actions":   []any{map[string]any{"action_id": hitlSubmit, "value": encodeHitlValue("T001", "task-A", "")}},
 		"state": map[string]any{"values": map[string]any{
 			hitlQGroupPrefix + "_0": map[string]any{hitlGroup: map[string]any{
 				"selected_option": map[string]any{"value": "0"},
@@ -1633,7 +1633,7 @@ func TestHandleDecision_LegacyRawValueStillRoutes(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), gw))
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	storeTask(t, a, "T001", &interruptedTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 	})
 
@@ -1675,7 +1675,7 @@ func newReplicaPair(t *testing.T, secret string) (a, b *Adapter, gwA, gwB *fakeG
 func TestHandleDecision_ClickOnAnotherReplicaResumes(t *testing.T) {
 	const secret = "test-secret"
 	a, b, gwA, gwB := newReplicaPair(t, secret)
-	storeTask(t, a, "T001", &interruptedTask{TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
 
 	serveInteraction(t, b, secret, "hitl_approve", "T001", "C001", "MSG001", "U_LINKED")
 
@@ -1690,7 +1690,7 @@ func TestHandleDecision_ClickOnAnotherReplicaResumes(t *testing.T) {
 func TestHandleDecision_ClicksOnTwoReplicasResumeOnce(t *testing.T) {
 	const secret = "test-secret"
 	a, b, gwA, gwB := newReplicaPair(t, secret)
-	storeTask(t, a, "T001", &interruptedTask{TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
 
 	var clicks sync.WaitGroup
 	for _, replica := range []*Adapter{a, b} {

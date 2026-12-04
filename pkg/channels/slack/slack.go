@@ -2444,13 +2444,21 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	// the typed reply to a structured HITL decision so the paused tool
 	// confirmation is actually resolved (a plain text reply would leave the
 	// tool call dangling and corrupt the model history).
-	task, err := a.takeInterruptedTask(ctx, msg.ChannelID, msg.ThreadID, "")
+	promptRequestID := ""
+	if msg.Decision != nil {
+		promptRequestID = msg.Decision.RequestID
+	}
+	task, err := a.takeInterruptedTask(ctx, msg.ChannelID, msg.ThreadID, msg.TaskID, promptRequestID)
 	if err != nil {
 		a.Logger.Warn("slack: take of the thread's interrupted task failed, turn not handled", "thread", msg.ThreadID, "user", slackUser, "error", err)
 		if perr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, msg.ThreadID, storeUnavailableNotice); perr != nil {
 			a.Logger.Warn("slack: post store-unavailable notice failed", "user", slackUser, "error", perr)
 		}
 		return err
+	}
+	if msg.TaskID != "" && task == nil {
+		a.postTerminalNote(ctx, a.apiClient(), slackChannel, msg.ThreadID, promptAnsweredElsewhereNote)
+		return nil
 	}
 	if task != nil {
 		msg.TaskID = task.TaskID

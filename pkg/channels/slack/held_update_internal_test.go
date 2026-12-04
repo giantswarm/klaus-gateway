@@ -128,7 +128,7 @@ func storeTask(t testing.TB, a *Adapter, threadID string, task *interruptedTask)
 
 func takeTask(t testing.TB, a *Adapter, slackChannel, threadID string) *interruptedTask {
 	t.Helper()
-	task, err := a.takeInterruptedTask(t.Context(), slackChannel, threadID, "")
+	task, err := a.takeInterruptedTask(t.Context(), slackChannel, threadID, "", "")
 	require.NoError(t, err)
 	return task
 }

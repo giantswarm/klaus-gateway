@@ -274,11 +274,15 @@ func (a *Adapter) storeInterruptedTask(ctx context.Context, threadID string, tas
 // notePromptTS records the message the interrupted task's prompt was posted
 // in. The task is stored before the prompt posts, so this finds it; a task
 // that was taken or replaced meanwhile (another task id) is left alone.
-func (a *Adapter) notePromptTS(ctx context.Context, slackChannel, threadID, taskID, ts string) {
+func (a *Adapter) notePromptTS(ctx context.Context, slackChannel, threadID, taskID, requestID, ts string) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldWriteTimeout)
 	defer cancel()
 	err := a.updateHeld(wctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		if h.Interrupted == nil || h.Interrupted.Task.TaskID != taskID {
+			return false
+		}
+		prompt := h.Interrupted.Task.Prompt
+		if requestID != "" && (prompt == nil || prompt.RequestID != requestID) {
 			return false
 		}
 		h.Interrupted.Task.PromptTS = ts
@@ -290,15 +294,18 @@ func (a *Adapter) notePromptTS(ctx context.Context, slackChannel, threadID, task
 }
 
 // takeInterruptedTask takes threadID's interrupted task out of the thread's
-// row and returns it; nil when there is none, it expired, or taskID is not
-// empty and names another task. Of two processes taking the same task, one
-// gets it.
-func (a *Adapter) takeInterruptedTask(ctx context.Context, slackChannel, threadID, taskID string) (*interruptedTask, error) {
+// row. Nonempty selectors must match the task and HITL request. Of two
+// processes taking the same prompt, one gets it.
+func (a *Adapter) takeInterruptedTask(ctx context.Context, slackChannel, threadID, taskID, promptRequestID string) (*interruptedTask, error) {
 	now := time.Now()
 	var task *interruptedTask
 	err := a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		task = h.interrupted(now)
-		if h.Interrupted == nil || (task != nil && taskID != "" && task.TaskID != taskID) {
+		requestID := ""
+		if task != nil && task.Prompt != nil {
+			requestID = task.Prompt.RequestID
+		}
+		if h.Interrupted == nil || (task != nil && ((taskID != "" && task.TaskID != taskID) || (promptRequestID != "" && requestID != promptRequestID))) {
 			task = nil
 			return false
 		}
@@ -316,7 +323,7 @@ func (a *Adapter) takeInterruptedTask(ctx context.Context, slackChannel, threadI
 func (a *Adapter) dropInterruptedTask(ctx context.Context, slackChannel, threadID string) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldWriteTimeout)
 	defer cancel()
-	if _, err := a.takeInterruptedTask(wctx, slackChannel, threadID, ""); err != nil {
+	if _, err := a.takeInterruptedTask(wctx, slackChannel, threadID, "", ""); err != nil {
 		a.Logger.Warn("slack: interrupted task of a deleted session not dropped", "thread", threadID, "error", err)
 	}
 }

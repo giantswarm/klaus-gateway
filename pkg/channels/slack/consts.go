@@ -450,6 +450,8 @@ const storeUnavailableNotice = "The thread state could not be read, so your mess
 // the agent; the prompt stays as it is.
 const answerStoreUnavailableNotice = "The thread state could not be accessed, so your answer was not sent to the agent. Try again in a moment."
 
+const promptNotReadyNotice = "This prompt is not ready to accept an answer. Try again in a moment."
+
 const tokenErrorNotice = "Your Giant Swarm sign-in could not be refreshed. Try again in a moment. If it keeps failing, mention the bot with `login` to sign in again."
 
 // loginRefreshFailedNotice is shown (ephemerally) before the sign-in prompt

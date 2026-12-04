@@ -343,6 +343,7 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 	hv := decodeHitlValue(action.Value)
 	threadID := hv.Thread
 	act.taskID = hv.Task
+	act.requestID = hv.RequestID
 	act.sections = promptSections(payload.Message.Blocks)
 	switch act.kind {
 	case hitlChoice:
@@ -352,6 +353,7 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 		}
 		threadID = cv.Thread
 		act.taskID = cv.Task
+		act.requestID = cv.RequestID
 		act.choice = cv
 	case hitlSubmit:
 		// choices is the flat selection across every widget (used for the
@@ -370,8 +372,9 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 
 // hitlAction is a decoded Block Kit button click.
 type hitlAction struct {
-	kind   string // hitlApprove, hitlDeny, hitlChat, hitlChoice, or hitlSubmit
-	taskID string // task the clicked prompt renders; "" on legacy buttons (no check)
+	kind      string // hitlApprove, hitlDeny, hitlChat, hitlChoice, or hitlSubmit
+	taskID    string // task the clicked prompt renders; "" on legacy buttons (no check)
+	requestID string
 	// sections are the clicked prompt's text sections (the approval card's, a
 	// question's), kept when a click that decides nothing retires the prompt.
 	sections []any
@@ -572,8 +575,18 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	// never saw. Refuse the stale message and leave the pending task intact.
 	// A Chat button exists only on cards an earlier gateway version posted,
 	// whose task died with that process, so a Chat click is always stale.
-	if act.kind == hitlChat || (act.taskID != "" && act.taskID != pending.TaskID) {
+	requestID := ""
+	if pending.Prompt != nil {
+		requestID = pending.Prompt.RequestID
+	}
+	staleRequest := act.requestID != "" && act.requestID != requestID
+	staleMessage := act.requestID == "" && pending.PromptTS != "" && pending.PromptTS != messageTS
+	if act.kind == hitlChat || (act.taskID != "" && act.taskID != pending.TaskID) || staleRequest || staleMessage {
 		_ = retirePrompt(ctx, client, slackChannel, messageTS, act, promptSupersededNotice)
+		return nil
+	}
+	if act.requestID == "" && pending.Prompt != nil && pending.PromptTS == "" {
+		_ = client.postEphemeralText(ctx, slackChannel, slackUser, threadID, promptNotReadyNotice)
 		return nil
 	}
 
@@ -607,7 +620,7 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	}
 
 	// Taking the interrupted task is atomic across processes.
-	task, err := a.takeInterruptedTask(ctx, slackChannel, threadID, pending.TaskID)
+	task, err := a.takeInterruptedTask(ctx, slackChannel, threadID, pending.TaskID, requestID)
 	if err != nil {
 		a.Logger.Warn("slack: take of the thread's interrupted task failed, the click is not answered", "thread", threadID, "error", err)
 		if perr := client.postEphemeralText(ctx, slackChannel, slackUser, threadID, answerStoreUnavailableNotice); perr != nil {

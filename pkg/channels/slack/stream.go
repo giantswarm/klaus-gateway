@@ -2537,9 +2537,8 @@ func streamErr(err error) error {
 
 // postApprovalPrompt posts the approval card of a HITL tool approval: the
 // section card (approvalCard), who may decide, and the Approve and Deny
-// buttons. The button values encode the thread (routing) and the task
-// the prompt renders (staleness check).
-func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, threadID, taskID, card, initiator string) (string, error) {
+// buttons. Controls identify the thread, A2A task and HITL request.
+func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, threadID, taskID, requestID, card, initiator string) (string, error) {
 	blocks := []any{
 		map[string]any{
 			bkType: bkSection,
@@ -2549,7 +2548,7 @@ func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, thread
 	if initiator != "" {
 		blocks = append(blocks, contextBlock(fmt.Sprintf(approvalDeciders, initiator)))
 	}
-	value := encodeHitlValue(threadID, taskID)
+	value := encodeHitlValue(threadID, taskID, requestID)
 	blocks = append(blocks, map[string]any{
 		bkType: bkActions,
 		bkElements: []any{
@@ -2576,10 +2575,8 @@ func questionSection(question string) map[string]any {
 	}
 }
 
-// submitActions renders the Submit button that commits a widget selection. Its
-// value encodes the thread (routing) and the task the prompt renders
-// (staleness check).
-func submitActions(threadID, taskID string) map[string]any {
+// submitActions binds a widget submission to its thread, task and HITL request.
+func submitActions(threadID, taskID, requestID string) map[string]any {
 	return map[string]any{
 		bkType: bkActions,
 		bkElements: []any{
@@ -2588,7 +2585,7 @@ func submitActions(threadID, taskID string) map[string]any {
 				bkText:     map[string]any{bkType: bkPlainText, bkText: "Submit"},
 				bkStyle:    bkPrimary,
 				bkActionID: hitlSubmit,
-				bkValue:    encodeHitlValue(threadID, taskID),
+				bkValue:    encodeHitlValue(threadID, taskID, requestID),
 			},
 		},
 	}
@@ -2635,7 +2632,7 @@ func choiceWidgetBlock(blockID string, choices []string, multiple bool) map[stri
 // radio_buttons (single-select) or checkboxes (multi-select) widget plus a
 // Submit button. Each option's value is its choice index; the interaction
 // handler reads the selection out of state.values on Submit.
-func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, threadID, taskID, question string, choices []string, multiple bool) (string, error) {
+func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, threadID, taskID, requestID, question string, choices []string, multiple bool) (string, error) {
 	body := map[string]any{
 		paramChannel:  channel,
 		paramThreadTS: threadID,
@@ -2643,7 +2640,7 @@ func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, th
 		paramBlocks: []any{
 			questionSection(question),
 			choiceWidgetBlock(hitlGroupBlock, choices, multiple),
-			submitActions(threadID, taskID),
+			submitActions(threadID, taskID, requestID),
 		},
 	}
 	return c.postJSON(ctx, methodChatPostMessage, body)
@@ -2655,7 +2652,7 @@ func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, th
 // block_id encodes its question index (hitlQGroupPrefix + "_<qi>") so the
 // handler maps each answer back to its question. The caller (formRenderable)
 // guarantees every question with choices is widgetable.
-func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, threadID, taskID string, questions []channels.HitlQuestion) (string, error) {
+func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, threadID, taskID, requestID string, questions []channels.HitlQuestion) (string, error) {
 	blocks := make([]any, 0, 2*len(questions)+1)
 	for qi, q := range questions {
 		blockID := fmt.Sprintf("%s_%d", hitlQGroupPrefix, qi)
@@ -2666,7 +2663,7 @@ func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, thre
 		}
 		blocks = append(blocks, choiceWidgetBlock(blockID, q.Choices, q.Multiple))
 	}
-	blocks = append(blocks, submitActions(threadID, taskID), contextBlock(formReplyHint))
+	blocks = append(blocks, submitActions(threadID, taskID, requestID), contextBlock(formReplyHint))
 	body := map[string]any{
 		paramChannel:  channel,
 		paramThreadTS: threadID,
@@ -2707,7 +2704,7 @@ func textInputBlock(blockID, actionID, label string, maxLength int) map[string]a
 // choice per row is unambiguous); multi-select uses an accessory single-option
 // checkbox per row plus a Submit button, and the handler gathers the selected
 // rows out of state.values.
-func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, threadID, taskID, question string, choices []string, multiple bool) (string, error) {
+func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, threadID, taskID, requestID, question string, choices []string, multiple bool) (string, error) {
 	blocks := []any{questionSection(question)}
 	for i, choice := range choices {
 		section := map[string]any{
@@ -2731,13 +2728,13 @@ func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, t
 				bkType:     bkButton,
 				bkText:     map[string]any{bkType: bkPlainText, bkText: "Select"},
 				bkActionID: fmt.Sprintf("%s_%d", hitlChoice, i),
-				bkValue:    encodeChoiceValue(threadID, taskID, i),
+				bkValue:    encodeChoiceValue(threadID, taskID, requestID, i),
 			}
 		}
 		blocks = append(blocks, section)
 	}
 	if multiple {
-		blocks = append(blocks, submitActions(threadID, taskID))
+		blocks = append(blocks, submitActions(threadID, taskID, requestID))
 	}
 	body := map[string]any{
 		paramChannel:  channel,

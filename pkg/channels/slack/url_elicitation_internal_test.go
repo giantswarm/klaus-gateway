@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
@@ -21,7 +22,7 @@ func TestURLElicitation_ReadFailureDoesNotRetirePrompt(t *testing.T) {
 		entry.Held = json.RawMessage(`{"pending":{"stored_at":"invalid-time"}}`)
 		return true
 	}))
-	a.handleSignInDecline(t.Context(), "C1", "U1", encodeHitlValue("T1", "task-1"), response.URL)
+	a.handleSignInDecline(t.Context(), "C1", "U1", encodeHitlValue("T1", "task-1", ""), response.URL)
 	require.Zero(t, responses.Load())
 	server.mu.Lock()
 	require.Equal(t, []string{answerStoreUnavailableNotice}, server.ephemeralTexts)
@@ -31,4 +32,21 @@ func TestURLElicitation_ReadFailureDoesNotRetirePrompt(t *testing.T) {
 	defer server.mu.Unlock()
 	require.Len(t, server.postTexts, 1)
 	require.Contains(t, server.postTexts[0], "Reply in this thread to try again.")
+}
+
+func TestURLElicitation_DoneDoesNotAnswerAnotherRequest(t *testing.T) {
+	a, server := newTestAdapter(t)
+	storeTask(t, a, "T1", &interruptedTask{
+		TaskID: "task-1", Channel: "C1", ChannelID: "C1",
+		Prompt: &channels.HitlPrompt{RequestID: "new-request", SignIn: &channels.HitlSignIn{ElicitationID: "new-elicitation"}},
+	})
+	a.resumeSignInTask(t.Context(), connectorCompletion{
+		channel: "C1", threadTS: "T1", slackUser: "U1", signInTask: "task-1",
+		requestID: "old-request", elicitationID: "old-elicitation",
+	})
+	require.Zero(t, server.posts.Load())
+	task, err := a.peekInterruptedTask(t.Context(), "C1", "T1")
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	require.Equal(t, "new-request", task.Prompt.RequestID)
 }

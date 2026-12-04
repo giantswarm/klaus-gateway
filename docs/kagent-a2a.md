@@ -354,6 +354,12 @@ reaches a task no longer paused, or paused again on another request, is refused 
 saw. The Slack turn then ends as `prompt_answered`, and the thread reads "This was already
 answered elsewhere, so this answer was not sent to the agent."
 
+Slack controls carry both the task ID and the HITL request ID. Task IDs remain unchanged
+across repeated interruptions. The request ID is checked before accepting a control and
+again when taking its prompt from the thread row. Legacy public controls use the recorded
+Slack message timestamp; URL elicitation continuations also check the elicitation ID when
+the server supplied one.
+
 ## A stream that breaks
 
 A turn's stream can break while its task runs on at the controller: a connection reset, an
