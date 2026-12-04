@@ -138,10 +138,7 @@ func (a *Adapter) recoverDeliveriesOnStartup(ctx context.Context) {
 	}
 }
 
-// retryDeliveryRecovery delivers one left-running turn, retrying a failure that may
-// clear. A turn given up on stays recorded, and the thread is told that its
-// next reply brings the result (dispatch's recoverDeliveryBeforeInput): the restart
-// notice promised an automatic post this process could not make.
+// Exhausted startup retries leave delivery pending and announce the reply-triggered fallback.
 func (a *Adapter) retryDeliveryRecovery(ctx context.Context, turn channels.TurnDeliveryRecord) {
 	for again := recoverBackoff(); ; {
 		if !a.acquireThread(ctx, turn.Msg.ChannelID, turn.Msg.ThreadID) {
@@ -167,20 +164,13 @@ func (a *Adapter) retryDeliveryRecovery(ctx context.Context, turn channels.TurnD
 	}
 }
 
-// postRecoveryOnReplyNote tells a thread whose left-running turn this process
-// gave up on that a reply brings the result, correcting the restart notice's
-// promise of an automatic post.
 func (a *Adapter) postRecoveryOnReplyNote(ctx context.Context, turn channels.TurnDeliveryRecord) {
 	client := a.agentClient(ctx, turn.Msg.AgentRef)
 	a.postTerminalNote(ctx, client, turn.Msg.ChannelID, turn.Msg.ThreadID, recoveryOnReplyNote)
 }
 
-// recoverDeliveryBeforeInput delivers the result of a turn a previous process left
-// running on msg's thread, when the record of one exists, before the reply
-// that found it is handled. The caller holds the thread's slot; the delivery
-// runs under the recorded user's identity. A failure leaves the record and
-// queued input pending for a later attempt.
-func (a *Adapter) recoverDeliveryBeforeInput(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) recoverOutcome {
+// recoverDeliveryBeforeInput requires the thread's slot and leaves queued input pending on failure.
+func (a *Adapter) recoverDeliveryBeforeInput(ctx context.Context, msg channels.InboundMessage) recoverOutcome {
 	lctx, cancel := context.WithTimeout(ctx, recoverLookupTimeout)
 	turn, found, err := a.gw.TurnDeliveryRecord(lctx, msg)
 	cancel()
@@ -194,8 +184,7 @@ func (a *Adapter) recoverDeliveryBeforeInput(ctx context.Context, msg channels.I
 	return a.deliverRecordedTurn(ctx, turn)
 }
 
-// recoveryToken is the token a left-running turn's delivery runs under: the
-// recorded user's, minted afresh. An unavailable identity leaves the task pending.
+// Recovery always uses the recorded user's credentials.
 func (a *Adapter) recoveryToken(ctx context.Context, slackUser string) (string, recoverOutcome) {
 	if a.OBO == nil {
 		return "", recoverDone

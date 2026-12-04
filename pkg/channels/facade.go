@@ -1012,10 +1012,7 @@ func (f *Facade) emitFinal(ctx context.Context, out chan<- OutboundDelta, mapper
 	}
 }
 
-// rememberTask records taskID as the task in flight on key's thread, with the
-// channel recovery data, so a restart can resubscribe to it. Nothing of the
-// new task has been delivered yet, so a stale record of a previous turn's
-// delivery is dropped with it.
+// rememberTask registers only into an empty slot or the same task's record.
 func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.TaskID, recoveryData map[string]string, updateTaskRecord func(*store.Entry) error) bool {
 	var retry backoff
 	for {

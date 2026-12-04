@@ -2394,7 +2394,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	defer a.releaseThread(msg.ChannelID, msg.ThreadID)
 
 	// Retained delivery precedes new input on every store, under the thread slot.
-	if a.recoverDeliveryBeforeInput(ctx, msg, slackChannel, slackUser) != recoverDone {
+	if a.recoverDeliveryBeforeInput(ctx, msg) != recoverDone {
 		return errTurnRecoveryPending
 	}
 
