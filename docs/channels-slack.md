@@ -610,6 +610,15 @@ and a replay of a message written before the thread's mute runs nothing
 (see the muted-thread entry under [Threads and conversations](#threads-and-conversations)).
 Parked and queued messages and a paused prompt still expire after 24 hours. A parked or queued
 message is stored without its sender's token and without attachment bytes it can download again.
+Link callbacks retry transient store failures within the adapter's recovery window. The
+10-minute held-state pass also releases input from linked senders and restarts queued inboxes,
+so work left by a stopped process does not require another message or a restart.
+
+Account linking connects a Slack user to their sign-in identity. **Allow** grants that user
+permission to instruct the agent in one thread. These are application controls, separate from
+an OAuth authorization grant and from MCP URL elicitation. The internal `ReleaseReason`
+records `account_link` or `thread_access` for replay failure reporting; it is not a protocol
+field. A2A tasks waiting for input retain their task ID and prompt request ID when resumed.
 The gateway never reads Slack history — no
 `conversations.replies`, no re-parsing the opening message or the slash command's root — to
 recover any of it; the routing-store row is the only carrier. On `routing.store: memory` a

@@ -438,9 +438,10 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 	}
 
 	if !allow {
-		parked, err := a.takeAccessMessages(ctx, slackChannel, threadID, newcomerID)
+		parked, err := a.takeAccessMessages(ctx, slackChannel, threadID, newcomerID, clickerID)
 		if err != nil {
-			a.Logger.Warn("slack: declined newcomer's parked messages not dropped; they wait until they expire", "thread", threadID, "newcomer", newcomerID, "error", err)
+			a.respondAccessDecisionError(ctx, responseURL, threadID, newcomerID, err)
+			return
 		}
 		if err := respondURL(ctx, responseURL, threadID, "Declined."); err != nil {
 			a.Logger.Warn("slack: update access prompt (declined) failed", "thread", threadID, "error", err)
@@ -464,11 +465,8 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 	// turn lock, after a turn in flight. With nothing parked (expired, or taken
 	// by another click) the grant still stands, so their next message routes
 	// without a prompt.
-	if _, err := a.queueAllowedMessages(ctx, slackChannel, threadID, newcomerID); err != nil {
-		a.Logger.Warn("slack: newcomer not allowed", "thread", threadID, "newcomer", newcomerID, "error", err)
-		if err := respondURL(ctx, responseURL, threadID, storeUnavailableNotice); err != nil {
-			a.Logger.Warn("slack: update access prompt (store unavailable) failed", "thread", threadID, "error", err)
-		}
+	if _, err := a.queueAllowedMessages(ctx, slackChannel, threadID, newcomerID, clickerID); err != nil {
+		a.respondAccessDecisionError(ctx, responseURL, threadID, newcomerID, err)
 		return
 	}
 	allowed := fmt.Sprintf("<@%s> allowed.", newcomerID)
@@ -479,6 +477,18 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 	}
 	if err := respondURL(ctx, responseURL, threadID, allowed); err != nil {
 		a.Logger.Warn("slack: update access prompt (allowed) failed", "thread", threadID, "error", err)
+	}
+}
+
+func (a *Adapter) respondAccessDecisionError(ctx context.Context, responseURL, threadID, newcomerID string, err error) {
+	text := storeUnavailableNotice
+	if errors.Is(err, errAccessDecisionExpired) {
+		text = fmt.Sprintf(accessPromptExpiredNotice, newcomerID)
+	} else {
+		a.Logger.Warn("slack: thread access decision not stored", "thread", threadID, "newcomer", newcomerID, "error", err)
+	}
+	if err := respondURL(ctx, responseURL, threadID, text); err != nil {
+		a.Logger.Warn("slack: update access prompt failed", "thread", threadID, "error", err)
 	}
 }
 

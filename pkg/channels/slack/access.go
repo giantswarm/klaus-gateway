@@ -101,7 +101,7 @@ func (p *recordAccess) Grant(ctx context.Context, channelID, threadID, userID st
 		if !found {
 			return false
 		}
-		grant(e, userID)
+		grantThreadAccess(e, userID)
 		return true
 	})
 	if err != nil {
@@ -109,8 +109,7 @@ func (p *recordAccess) Grant(ctx context.Context, channelID, threadID, userID st
 	}
 }
 
-// grant adds userID to e's granted users.
-func grant(e *store.Entry, userID string) {
+func grantThreadAccess(e *store.Entry, userID string) {
 	if !slices.Contains(e.Granted, userID) {
 		e.Granted = append(e.Granted, userID)
 	}

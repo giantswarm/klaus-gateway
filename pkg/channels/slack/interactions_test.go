@@ -1276,17 +1276,17 @@ func TestThreadReplyDroppedWhenNotInThread(t *testing.T) {
 	require.False(t, ok)
 }
 
-// TestParkPendingLogin_OrderedAndCappedPerThread verifies the row keeps a
+// TestParkForAccountLink_OrderedAndCappedPerThread verifies the row keeps a
 // sender's messages per thread in arrival order, caps each thread's queue
 // (dropping the oldest), and isolates threads from one another.
-func TestParkPendingLogin_OrderedAndCappedPerThread(t *testing.T) {
+func TestParkForAccountLink_OrderedAndCappedPerThread(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	for i := 1; i <= maxParkedMessages+2; i++ {
-		dropped, err := a.parkPendingLogin(t.Context(), channels.InboundMessage{ThreadID: "T1", MessageID: fmt.Sprintf("1.%d", i), Text: fmt.Sprintf("m%d", i)}, "C1", "U1")
+		dropped, err := a.parkForAccountLink(t.Context(), channels.InboundMessage{ThreadID: "T1", MessageID: fmt.Sprintf("1.%d", i), Text: fmt.Sprintf("m%d", i)}, "C1", "U1")
 		require.NoError(t, err)
 		require.Equal(t, i > maxParkedMessages, dropped)
 	}
-	_, err := a.parkPendingLogin(t.Context(), channels.InboundMessage{ThreadID: "T2", MessageID: "2.1", Text: "other"}, "C1", "U1")
+	_, err := a.parkForAccountLink(t.Context(), channels.InboundMessage{ThreadID: "T2", MessageID: "2.1", Text: "other"}, "C1", "U1")
 	require.NoError(t, err)
 
 	first, err := a.readHeld(t.Context(), "C1", "T1")
@@ -1446,7 +1446,7 @@ func TestOnUserLinkedAnchorNeverNamesAgent(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	a.accessPolicy().SetInitiator(t.Context(), "C1", "T1", "U001") // the parked user owns the thread, so the replay reaches the agent
 	a.recordSignInAnchor("C1", "U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
-	_, err := a.parkPendingLogin(t.Context(), channels.InboundMessage{SenderID: "U001", ThreadID: "T1", MessageID: "T1", Text: "what failed?"}, "C1", "U001")
+	_, err := a.parkForAccountLink(t.Context(), channels.InboundMessage{SenderID: "U001", ThreadID: "T1", MessageID: "T1", Text: "what failed?"}, "C1", "U001")
 	require.NoError(t, err)
 
 	a.OnUserLinked(t.Context(), "U001", "alice@example.com")

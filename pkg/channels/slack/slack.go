@@ -1531,202 +1531,6 @@ func (a *Adapter) threadGate(ctx context.Context, channelID, threadID string) (a
 	return false, false, st.Closed, st.Lifetime, nil
 }
 
-// parkUntilAllowed parks a newcomer's message in the thread's row until the
-// initiator decides, and takes it out of the inbox in the same write, so the
-// row never holds it twice. Bounded per (thread, user) by maxParkedMessages
-// (oldest dropped past the cap). first is true when the newcomer had no
-// fresh message parked before this one, so of the processes parking a burst,
-// one posts the consent prompt; dropped is true when the cap evicted a
-// message, so the caller can surface the loss.
-func (a *Adapter) parkUntilAllowed(ctx context.Context, msg channels.InboundMessage, slackChannel, userID string) (first, dropped bool, err error) {
-	now := time.Now()
-	err = a.updateHeld(ctx, slackChannel, msg.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		first = !h.AwaitingAccess.fresh(userID, now)
-		dropped = h.AwaitingAccess.park(userID, heldMessageOf(msg, slackChannel, now))
-		h.unqueue(msg.MessageID)
-		return true
-	})
-	return first, dropped, err
-}
-
-// takeAccessMessages takes a newcomer's parked messages out of the thread's
-// row and returns those not older than heldTTL, in arrival order. Of two
-// processes taking them, one gets them.
-func (a *Adapter) takeAccessMessages(ctx context.Context, slackChannel, threadID, userID string) ([]heldMessage, error) {
-	now := time.Now()
-	var held []heldMessage
-	err := a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		held = nil
-		if len(h.AwaitingAccess[userID]) == 0 {
-			return false
-		}
-		held = h.AwaitingAccess.take(userID, now)
-		return true
-	})
-	return held, err
-}
-
-// queueAllowedMessages grants a newcomer the thread and moves their parked
-// messages into its inbox, in one write of the row: a crash between the two
-// would leave them allowed with their messages parked. It reports whether it
-// queued any; of two processes, one does.
-func (a *Adapter) queueAllowedMessages(ctx context.Context, slackChannel, threadID, userID string) (queued bool, err error) {
-	if a.gw == nil {
-		return false, errNoThreadRecords
-	}
-	now := time.Now()
-	var stateErr error
-	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
-		queued, stateErr = false, nil
-		if !found {
-			return false
-		}
-		h, err := unmarshalHeld(e.Held)
-		if err != nil {
-			stateErr = fmt.Errorf("decode held thread state: %w", err)
-			return false
-		}
-		grant(e, userID)
-		hadParked := len(h.AwaitingAccess[userID]) > 0
-		if held := h.AwaitingAccess.take(userID, now); len(held) > 0 {
-			h.prependHeld(held, releasedByAccess)
-			queued = true
-		}
-		if hadParked {
-			raw, err := h.marshal()
-			if err != nil {
-				stateErr = fmt.Errorf("encode held thread state: %w", err)
-				return false
-			}
-			e.Held = raw
-		}
-		return true
-	})
-	if err != nil {
-		return false, errors.Join(errHeldUnavailable, err)
-	}
-	if stateErr != nil {
-		return false, errors.Join(errHeldUnavailable, stateErr)
-	}
-	if queued {
-		a.kickInbox(slackChannel, threadID)
-	}
-	return queued, nil
-}
-
-// parkPendingLogin parks a message in its thread's row until its sender signs
-// in, and takes it out of the inbox in the same write. Bounded per thread by
-// maxParkedMessages (oldest dropped past the cap); dropped reports an
-// eviction so the caller can surface the loss.
-func (a *Adapter) parkPendingLogin(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) (dropped bool, err error) {
-	now := time.Now()
-	err = a.updateHeld(ctx, slackChannel, msg.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		dropped = h.AwaitingLink.park(slackUser, heldMessageOf(msg, slackChannel, now))
-		h.unqueue(msg.MessageID)
-		return true
-	})
-	return dropped, err
-}
-
-// notifyParkedDrop tells a user (ephemerally, once per (user, thread) per
-// window) that parked messages past the cap were dropped, so they know to
-// resend rather than assuming everything was held. Best-effort.
-func (a *Adapter) notifyParkedDrop(ctx context.Context, slackChannel, threadID, slackUser string) {
-	key := userThreadKey(slackChannel, threadID, slackUser)
-	if !markOnce(&a.parkedDropNoticedMu, &a.parkedDropNoticed, key, parkedDropNoticeTTL) {
-		return
-	}
-	text := fmt.Sprintf(parkedDropNotice, maxParkedMessages)
-	if err := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, threadID, text); err != nil {
-		a.Logger.Warn("slack: post parked-drop notice failed", "user", slackUser, "thread", threadID, "error", err)
-	}
-}
-
-// parkUntilLinked parks msg in its thread's row until its sender signs in and
-// posts the (throttled) sign-in prompt. The TokenFor miss that brought the
-// caller here and the park are not atomic: a link callback firing in between
-// would find nothing to move and leave the parked message stranded until it
-// expires. Re-checking after the park closes that window; when the user turns
-// out to be linked their messages are queued at once instead of prompting. A
-// message the row cannot take is not held: its sender is told to send it
-// again, and the result is nil. Otherwise it is errInputMoved: the message
-// left the inbox in the write that parked it, and a release may have put it
-// back already, so the inbox must not settle it.
-func (a *Adapter) parkUntilLinked(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) error {
-	dropped, err := a.parkPendingLogin(ctx, msg, slackChannel, slackUser)
-	if err != nil {
-		a.Logger.Warn("slack: message not parked for sign-in", "user", slackUser, "thread", msg.ThreadID, "error", err)
-		if perr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, msg.ThreadID, storeUnavailableNotice); perr != nil {
-			a.Logger.Warn("slack: post store-unavailable notice failed", "user", slackUser, "error", perr)
-		}
-		return nil
-	}
-	if dropped {
-		a.notifyParkedDrop(ctx, slackChannel, msg.ThreadID, slackUser)
-	}
-	if _, err := a.OBO.TokenFor(ctx, slackUser); err == nil {
-		a.OnUserLinked(ctx, slackUser, "")
-		return errInputMoved
-	}
-	// A bare "login" is parked too, but the completed link drops it rather than
-	// replaying it (OnUserLinked), so its card must not promise a replay.
-	trigger := signInForMessage
-	if isBareAuthUtterance(msg.Text) {
-		trigger = signInForLogin
-	}
-	a.maybePostSignIn(ctx, slackChannel, msg.ThreadID, slackUser, trigger)
-	return errInputMoved
-}
-
-// queueLinkedMessages moves the messages slackUser parked until they signed
-// in into their threads' inboxes, wherever they were parked: it reads every
-// live row, since the link callback names the person and not their threads.
-// Each thread's move is one write, so of two processes serving the same link
-// one moves the messages. A bare "login"-style message asked for the sign-in
-// that just completed and is dropped rather than sent to the agent.
-func (a *Adapter) queueLinkedMessages(ctx context.Context, slackUser string) {
-	lctx, cancel := context.WithTimeout(ctx, recoverListTimeout)
-	rows, err := a.gw.ThreadRecords(lctx, ChannelName)
-	cancel()
-	if err != nil {
-		a.Logger.Warn("slack: messages parked for sign-in not read; they wait until they expire", "user", slackUser, "error", err)
-		return
-	}
-	for _, row := range rows {
-		if len(row.Entry.Held) == 0 || len(a.heldOf(row.Key.ThreadID, row.Entry.Held).AwaitingLink[slackUser]) == 0 {
-			continue
-		}
-		a.queueLinkedMessagesIn(ctx, row.Key, slackUser)
-	}
-}
-
-// queueLinkedMessagesIn moves the messages slackUser parked in the thread at
-// key until they signed in into its inbox, in one write, and runs the inbox.
-func (a *Adapter) queueLinkedMessagesIn(ctx context.Context, key store.Key, slackUser string) {
-	now := time.Now()
-	queued := false
-	err := a.updateHeld(ctx, key.ChannelID, key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		queued = false
-		if len(h.AwaitingLink[slackUser]) == 0 {
-			return false
-		}
-		held := slices.DeleteFunc(h.AwaitingLink.take(slackUser, now), func(m heldMessage) bool { return isBareAuthUtterance(m.Msg.Text) })
-		if len(held) > 0 {
-			h.prependHeld(held, releasedBySignIn)
-			queued = true
-		}
-		return true
-	})
-	if err != nil {
-		a.Logger.Warn("slack: messages parked for sign-in not queued; they wait until they expire", "user", slackUser, "thread", key.ThreadID, "error", err)
-		return
-	}
-	if queued {
-		a.Logger.Info("slack: messages parked for sign-in queued", "user", slackUser, "thread", key.ThreadID)
-		a.kickInbox(key.ChannelID, key.ThreadID)
-	}
-}
-
 // OnUserLinked rewrites the sign-in prompt message(s) into a confirmation and
 // queues the messages the user parked before signing in, in whichever process
 // parked them (queueLinkedMessages), once their muster identity is linked.
@@ -2358,6 +2162,15 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 		return errThreadBusy
 	}
 	defer a.releaseThread(msg.ChannelID, msg.ThreadID)
+	if isInboxContext(ctx) {
+		next, ok, _, err := a.nextQueued(ctx, slackChannel, msg.ThreadID)
+		if err != nil {
+			return err
+		}
+		if !ok || next.Msg.MessageID != msg.MessageID {
+			return errInputMoved
+		}
+	}
 
 	// Retained delivery precedes new input on every store, under the thread slot.
 	if a.recoverDeliveryBeforeInput(ctx, msg) != recoverDone {

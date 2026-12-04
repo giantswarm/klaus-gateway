@@ -35,28 +35,26 @@ const (
 )
 
 // queuedMessage is a message in a thread's inbox, kept as a parked message is
-// kept, with the Slack event it arrived with. ReleasedBy names what let a
-// parked message through to the inbox; such a message runs as a replay
-// (replayDispatch): its failure gets the replay's note.
+// kept, with the Slack event it arrived with. ReleaseReason names what let a
+// parked message through to the inbox; its failure gets the replay's note.
 type queuedMessage struct {
 	heldMessage
-	EventID    string     `json:"event_id,omitempty"`
-	ReleasedBy releaseKey `json:"released_by,omitempty"`
+	EventID       string        `json:"event_id,omitempty"`
+	ReleaseReason releaseReason `json:"release_reason,omitempty"`
 }
 
-// releaseKey is what let a parked message through to the inbox.
-type releaseKey string
+// releaseReason records which application gate released parked input.
+type releaseReason string
 
 const (
-	releasedBySignIn releaseKey = "sign_in"
-	releasedByAccess releaseKey = "allow"
+	releasedAfterAccountLink  releaseReason = "account_link"
+	releasedAfterThreadAccess releaseReason = "thread_access"
 )
 
-// logReplayFailure logs the failed run of a message released from a park, in
-// the words of the replay that ran it before the inbox did.
+// logReplayFailure records why released input could not run.
 func (a *Adapter) logReplayFailure(ctx context.Context, m queuedMessage, err error) {
 	msg := "slack: replay after sign-in failed"
-	if m.ReleasedBy == releasedByAccess {
+	if m.ReleaseReason == releasedAfterThreadAccess {
 		msg = "slack: replay after access grant failed"
 	}
 	a.Logger.Log(ctx, failureLogLevel(err), msg, "user", m.Msg.SenderID, "thread", m.Msg.ThreadID, "failure_class", channels.ClassifyFailure(err), "error", err)
@@ -77,6 +75,21 @@ type inboxState struct {
 	// told even when nobody answers the prompt.
 	paused bool
 	expiry *time.Timer
+}
+
+type inboxContextKey struct{}
+
+func isInboxContext(ctx context.Context) bool {
+	queued, _ := ctx.Value(inboxContextKey{}).(bool)
+	return queued
+}
+
+// currentInboxInput prevents a stale reader from parking input another
+// drainer has already consumed.
+func currentInboxInput(ctx context.Context, held *heldState, messageID string) bool {
+	return !isInboxContext(ctx) || slices.ContainsFunc(held.Inbox, func(message queuedMessage) bool {
+		return message.Msg.MessageID == messageID
+	})
 }
 
 // queueOutcome is what queueing one message came to.
@@ -280,9 +293,9 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 		next.Msg.UpdateTaskRecord = func(entry *store.Entry) error {
 			return removeQueuedInput(entry, messageID)
 		}
-		turnCtx := ctx
-		if next.ReleasedBy != "" {
-			turnCtx = context.WithValue(ctx, replayContextKey{}, true)
+		turnCtx := context.WithValue(ctx, inboxContextKey{}, true)
+		if next.ReleaseReason != "" {
+			turnCtx = context.WithValue(turnCtx, replayContextKey{}, true)
 		}
 		err = a.dispatch(turnCtx, next.Msg, next.SlackChannel)
 		a.setInboxRunning(key, "")
@@ -322,7 +335,7 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 			}
 			return
 		}
-		if next.ReleasedBy != "" && err != nil {
+		if next.ReleaseReason != "" && err != nil {
 			a.logReplayFailure(ctx, next, err)
 			a.postReplayFailureNote(ctx, next.SlackChannel, threadID, err)
 		} else {

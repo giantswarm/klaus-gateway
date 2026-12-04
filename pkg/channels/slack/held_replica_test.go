@@ -18,6 +18,8 @@ import (
 func parkedReplicaPair(t *testing.T) (a, b *Adapter, sends func() int, responseURL string) {
 	t.Helper()
 	a, b, gwA, gwB := newReplicaPair(t, "test-secret")
+	locker := &memLocker{}
+	a.Locker, b.Locker = locker, locker
 	obo := multiUserOBO{"U_LINKED": "human-token", "U_NEW": "newcomer-token"}
 	a.OBO, b.OBO = obo, obo
 	require.NoError(t, a.bindThreadAgent(t.Context(), "C001", "T001", "worker"))
@@ -36,7 +38,7 @@ func replicaMessage(sender, ts, text string) channels.InboundMessage {
 func TestHeldReplicas_SignInOnAnotherReplicaRunsParkedMessagesOnce(t *testing.T) {
 	a, b, sends, _ := parkedReplicaPair(t)
 	for _, m := range []channels.InboundMessage{replicaMessage("U_LINKED", "1.1", "login"), replicaMessage("U_LINKED", "1.2", "what failed?")} {
-		_, err := a.parkPendingLogin(t.Context(), m, "C001", "U_LINKED")
+		_, err := a.parkForAccountLink(t.Context(), m, "C001", "U_LINKED")
 		require.NoError(t, err)
 	}
 
@@ -99,7 +101,7 @@ func TestHeldReplicas_MuteOnAnotherReplicaDropsWhatWasParkedBefore(t *testing.T)
 	a, b, _, _ := parkedReplicaPair(t)
 	_, _, err := a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.1", "before"), "C001", "U_NEW")
 	require.NoError(t, err)
-	_, err = a.parkPendingLogin(t.Context(), replicaMessage("U_LINKED", "1.2", "before"), "C001", "U_LINKED")
+	_, err = a.parkForAccountLink(t.Context(), replicaMessage("U_LINKED", "1.2", "before"), "C001", "U_LINKED")
 	require.NoError(t, err)
 	_, _, err = a.parkUntilAllowed(t.Context(), replicaMessage("U_NEW", "1.9", "after"), "C001", "U_NEW")
 	require.NoError(t, err)
@@ -118,8 +120,7 @@ func TestHeldReplicas_MuteOnAnotherReplicaDropsWhatWasParkedBefore(t *testing.T)
 	require.Equal(t, "1.9", h.AwaitingAccess["U_NEW"][0].Msg.MessageID)
 }
 
-// A row written by the previous release, its parked messages under the same
-// keys, is released by a link and an Allow of this one.
+// Stored login and access sections retain their wire representation.
 func TestHeldReplicas_PreviousReleaseRowsAreReleased(t *testing.T) {
 	a, _, sends, responseURL := parkedReplicaPair(t)
 	raw := []byte(`{"login":{"U_LINKED":[{"msg":{"Channel":"slack","ChannelID":"C001","ThreadID":"T001","MessageID":"1.1","Text":"from before","Subject":"U_LINKED"},"slack_channel":"C001","stored_at":"` +

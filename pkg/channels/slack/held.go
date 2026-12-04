@@ -127,7 +127,7 @@ type heldTask struct {
 // prependHeld moves released messages ahead of waiting input, marked with
 // what released them ("" for none). Existing inbox metadata is preserved, and
 // a message already in the inbox appears once.
-func (h *heldState) prependHeld(messages []heldMessage, by releaseKey) {
+func (h *heldState) prependHeld(messages []heldMessage, reason releaseReason) {
 	queued := make([]queuedMessage, 0, len(messages)+len(h.Inbox))
 	seen := make(map[string]bool, len(messages))
 	for _, message := range messages {
@@ -135,7 +135,7 @@ func (h *heldState) prependHeld(messages []heldMessage, by releaseKey) {
 			continue
 		}
 		seen[message.Msg.MessageID] = true
-		entry := queuedMessage{heldMessage: message, ReleasedBy: by}
+		entry := queuedMessage{heldMessage: message, ReleaseReason: reason}
 		if index := slices.IndexFunc(h.Inbox, func(existing queuedMessage) bool { return existing.Msg.MessageID == message.Msg.MessageID }); index >= 0 {
 			entry = h.Inbox[index]
 			if message.Msg.Workspace != nil {
@@ -300,6 +300,10 @@ func (a *Adapter) kickQueuedInboxes(ctx context.Context) {
 			return
 		}
 	}
+	a.resumeThreadInboxes(ctx, rows)
+}
+
+func (a *Adapter) resumeThreadInboxes(ctx context.Context, rows []store.KeyEntry) {
 	queued := 0
 	linked := map[string]bool{}
 	for _, row := range rows {
@@ -313,7 +317,9 @@ func (a *Adapter) kickQueuedInboxes(ctx context.Context) {
 				linked[user] = err == nil
 			}
 			if linked[user] {
-				a.queueLinkedMessagesIn(ctx, row.Key, user)
+				if err := a.releaseLinkedMessages(ctx, row.Key, user); err != nil {
+					a.Logger.Warn("slack: signed-in input waits for reconciliation", "thread", row.Key.ThreadID, "error", err)
+				}
 			}
 		}
 		if len(h.Inbox) > 0 {
@@ -380,6 +386,7 @@ func (a *Adapter) expireHeld(ctx context.Context, now time.Time) {
 		}
 		a.expireInterruptedTask(ctx, row.Key, now)
 	}
+	a.resumeThreadInboxes(ctx, rows)
 }
 
 // expireParked drops from h the parked messages older than heldTTL and

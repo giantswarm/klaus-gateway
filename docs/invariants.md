@@ -167,6 +167,10 @@ or `helm/`. Add a line when a review finds a new one.
   messages into the inbox in one compare-and-set. Only the workspace name is stored;
   dispatch obtains a fresh grant before starting its Session. A collaborator passing the
   workspace check moves their messages and the triggering input into the inbox atomically (#677).
+- **An inbox snapshot is rechecked under the turn lock.** Two processes can read the same
+  next message; only one may dispatch it. A stale reader cannot park input that has already
+  left the inbox. Thread access is checked again when parking, and an access decision checks
+  the current initiator inside the same write as its grant or deletion (#679).
 - **Mute cleanup keeps messages newer than the mute command.** A new mention can be parked or
   queued before the mute's write lands. Sign-in, consent and inbox queues compare each message
   timestamp with the command's timestamp; newer input survives, and the inbox message the
@@ -201,9 +205,10 @@ or `helm/`. Add a line when a review finds a new one.
   and a Valkey failover that loses lock keys can admit two holders. Slack delivery and the
   cursor write are separate operations, so exactly-once delivery is not guaranteed. Memory and bolt serve one
   process, whose slot is the lock (#647).
-- **The Slack chart runs one replica with Recreate.** Messages parked for a link or an Allow
-  remain process-local. Inboxes drain after restoration; overlapping gateways are unsupported.
-  Valkey `Store.Update` uses
+- **The Slack chart runs one replica with Recreate.** Inboxes and messages awaiting an account
+  link or thread access live in the row. Startup and the 10-minute held-state pass resume
+  inboxes and release input whose sender is linked; callbacks also retry transient store
+  failures. Valkey `Store.Update` uses
   compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
   Parked messages in the row (#648) and URL elicitation prompts in the row (#650) are required before
   multiple Slack replicas are safe (#651). State that stays

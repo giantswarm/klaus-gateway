@@ -71,18 +71,27 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 		ephemeral(muteQuestionOpenNotice)
 		return true
 	}
-	// The mute and the drop of what waits from before it are one write, so
-	// no process runs a message the mute dropped. The inbox message this
-	// process has handed to dispatch stays: the mute stops its turn, and the
-	// turn's task record takes it out of the inbox (removeQueuedInput). One
-	// another process handed to dispatch is dropped from the inbox while its
-	// turn runs on; only its sender's notice is wrong.
 	running := a.queuedRunning(slackThreadKey(slackChannel, threadID))
 	muted, already, mutedAt := false, false, ""
+	denied, questionOpen := false, false
 	var dropped []string
 	var stateErr error
 	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
 		muted, already, mutedAt, dropped, stateErr = false, false, "", nil, nil
+		denied, questionOpen = false, false
+		if found && e.Initiator != "" && e.Initiator != slackUser && !slices.Contains(e.Granted, slackUser) {
+			denied = true
+			return false
+		}
+		h, err := unmarshalHeld(e.Held)
+		if err != nil {
+			stateErr = err
+			return false
+		}
+		if task := h.interrupted(time.Now()); e.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
+			questionOpen = true
+			return false
+		}
 		switch {
 		case !found || e.Initiator == "":
 			return false
@@ -92,18 +101,17 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 			e.MutedAt, mutedAt = ts, ts
 			muted = true
 		}
-		h, err := unmarshalHeld(e.Held)
-		if err != nil {
-			stateErr = err
-			return muted
+		runningMessage := running
+		if e.TaskID != "" && e.Recovery[recoveryKeyMessage] != "" {
+			runningMessage = e.Recovery[recoveryKeyMessage]
 		}
-		if dropped = h.dropBeforeMute(ts, running); len(dropped) == 0 {
+		if dropped = h.dropBeforeMute(ts, runningMessage); len(dropped) == 0 {
 			return muted
 		}
 		raw, err := h.marshal()
 		if err != nil {
 			dropped, stateErr = nil, err
-			return muted
+			return false
 		}
 		e.Held = raw
 		return true
@@ -112,9 +120,15 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 		a.Logger.Warn("slack: held thread state unreadable; the mute dropped no parked message", "thread", threadID, "error", stateErr)
 	}
 	switch {
-	case err != nil:
+	case err != nil || stateErr != nil:
 		a.Logger.Warn("slack: write mute failed", "thread", threadID, "error", err)
 		ephemeral(storeUnavailableNotice)
+		return true
+	case denied:
+		note(notPermittedNotice)
+		return true
+	case questionOpen:
+		ephemeral(muteQuestionOpenNotice)
 		return true
 	case !muted && !already:
 		// The conversation ended between the read and the write.
@@ -122,13 +136,6 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 		return true
 	}
 
-	// The turn is stopped and the paused task read only after the write, so a
-	// turn that ended in between has left its prompt to read here, and an
-	// approval it left is rejected all the same. Two windows stay open, both
-	// narrow: a turn that ends with a question in between leaves the thread
-	// muted beside it (the question still takes its answer, or a mention),
-	// and a click that takes the approval before dispatch does leaves "mute"
-	// to reach the agent as text, which keeps the mute.
 	stopped := a.stopThread(ctx, slackChannel, threadID)
 	task, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
 	if err != nil {
@@ -174,9 +181,21 @@ func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID,
 // senders, each once, sorted.
 func (h *heldState) dropBeforeMute(cutoffTS, running string) []string {
 	senders := map[string]bool{}
-	for _, parked := range []*parkedBySender{&h.AwaitingLink, &h.AwaitingAccess} {
+	for _, parked := range []*parkedBySender{&h.AwaitingLink, &h.AwaitingAccess, &h.AwaitingWorkspaceAccess} {
 		for _, sender := range parked.dropBefore(cutoffTS) {
 			senders[sender] = true
+		}
+	}
+	if h.AwaitingWorkspace != nil {
+		h.AwaitingWorkspace.Messages = slices.DeleteFunc(slices.Clone(h.AwaitingWorkspace.Messages), func(message heldMessage) bool {
+			if tsAfter(message.Msg.MessageID, cutoffTS) {
+				return false
+			}
+			senders[message.Msg.SenderID] = true
+			return true
+		})
+		if len(h.AwaitingWorkspace.Messages) == 0 {
+			h.AwaitingWorkspace = nil
 		}
 	}
 	h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool {

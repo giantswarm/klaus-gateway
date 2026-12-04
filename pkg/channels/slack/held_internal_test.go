@@ -58,7 +58,7 @@ func backdateParked(t *testing.T, a *Adapter, at time.Time) {
 func TestExpireHeld_DropsExpiredParkedMessages(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	parkAccess(t, a, "U-old", "1.1", "old")
-	_, err := a.parkPendingLogin(t.Context(), channels.InboundMessage{ThreadID: "t1", MessageID: "1.2", Text: "old"}, "C1", "U-link")
+	_, err := a.parkForAccountLink(t.Context(), channels.InboundMessage{ThreadID: "t1", MessageID: "1.2", Text: "old"}, "C1", "U-link")
 	require.NoError(t, err)
 	backdateParked(t, a, time.Now().Add(-heldTTL-time.Minute))
 	parkAccess(t, a, "U-new", "1.3", "new")
@@ -101,14 +101,14 @@ func TestParkUntilAllowed_QueueOrderAndCap(t *testing.T) {
 	_, dropped := parkAccess(t, a, "U1", "1.7", "m7")
 	require.False(t, dropped, "a message parked again is not parked twice")
 
-	got, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1")
+	got, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1", "")
 	require.NoError(t, err)
 	var texts []string
 	for _, m := range got {
 		texts = append(texts, m.Msg.Text)
 	}
 	require.Equal(t, []string{"m3", "m4", "m5", "m6", "m7"}, texts, "oldest dropped past the cap, order preserved")
-	again, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1")
+	again, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1", "")
 	require.NoError(t, err)
 	require.Empty(t, again, "take clears the queue")
 }
@@ -138,7 +138,7 @@ func TestTakeAccessMessages_DropsExpiredEntries(t *testing.T) {
 	backdateParked(t, a, time.Now().Add(-heldTTL-time.Minute))
 	parkAccess(t, a, "U1", "1.2", "fresh")
 
-	got, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1")
+	got, err := a.takeAccessMessages(t.Context(), "C1", "t1", "U1", "")
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, "fresh", got[0].Msg.Text, "the expired entry is dropped, the fresh one survives")
