@@ -822,7 +822,7 @@ func TestPostJSON_IdentityDoesNotMutateCallerBody(t *testing.T) {
 		"the caller's body map must stay unmodified")
 }
 
-// musterCallToolResult is a call_tool result as muster (≥ 5.36.0) returns it:
+// musterCallToolResult is a call_tool result as muster returns it:
 // the envelope, serialized into the result's leading text item, ending with
 // the tool muster dispatched.
 func musterCallToolResult(t *testing.T, dispatched map[string]any, innerText string) map[string]any {
@@ -856,16 +856,16 @@ func TestEffectiveToolName(t *testing.T) {
 				"isError": false, "content": []any{}, "tool": map[string]any{"name": "x_kubernetes_get", "server": "kubernetes"},
 			})},
 		}, "x_kubernetes_get"},
-		{"legacy result metadata", &channels.ToolActivity{
+		{"legacy result metadata ignored", &channels.ToolActivity{
 			Name: musterCallToolMetaTool, Response: map[string]any{
-				"_meta": map[string]any{legacyMusterDispatchedToolMetaKey: map[string]any{"name": "x_legacy_read"}},
+				"_meta": map[string]any{"muster.giantswarm.io/tool": map[string]any{"name": "x_legacy_read"}},
 			},
-		}, "x_legacy_read"},
+		}, musterCallToolMetaTool},
 		{"canonical metadata takes precedence", &channels.ToolActivity{
 			Name: musterCallToolMetaTool, Response: map[string]any{
 				"_meta": map[string]any{
-					musterDispatchedToolMetaKey:       map[string]any{"name": "x_current_read"},
-					legacyMusterDispatchedToolMetaKey: map[string]any{"name": "x_legacy_read"},
+					musterDispatchedToolMetaKey: map[string]any{"name": "x_current_read"},
+					"muster.giantswarm.io/tool": map[string]any{"name": "x_legacy_read"},
 				},
 			},
 		}, "x_current_read"},
