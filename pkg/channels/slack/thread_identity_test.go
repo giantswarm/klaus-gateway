@@ -14,13 +14,13 @@ import (
 func TestThreadIdentity_IndependentTurnsAndStops(t *testing.T) {
 	adapter, _ := newTestAdapter(t)
 	const thread = "100.000"
-	require.True(t, adapter.acquireThread("C1", thread))
-	require.True(t, adapter.acquireThread("C2", thread))
+	require.True(t, adapter.acquireThread(t.Context(), "C1", thread))
+	require.True(t, adapter.acquireThread(t.Context(), "C2", thread))
 	first, finishFirst := adapter.registerTurn(t.Context(), "C1", thread)
 	defer finishFirst()
 	second, finishSecond := adapter.registerTurn(t.Context(), "C2", thread)
 	defer finishSecond()
-	require.True(t, adapter.stopThread("C1", thread))
+	require.True(t, adapter.stopThread(t.Context(), "C1", thread))
 	require.Error(t, first.Err())
 	require.NoError(t, second.Err())
 	ready := make(chan struct{})

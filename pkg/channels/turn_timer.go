@@ -58,6 +58,7 @@ const (
 	OutcomeInputRequired   = "input_required"   // the task paused on a prompt to the person
 	OutcomeCanceled        = "canceled"         // the person stopped the turn (the stop command, the stop button, a closed stream)
 	OutcomeShutdown        = "shutdown"         // the gateway's shutdown cut the turn short
+	OutcomeLockLost        = "lock_lost"        // the process lost the thread's lock; the process that takes it delivers the turn
 	OutcomeTimeout         = "timeout"          // the turn ran into the gateway's turn deadline
 	OutcomeFailed          = "failed"           // the task failed, or the stream broke
 	OutcomeRenderFailed    = "render_failed"    // the task completed but the channel refused (part of) the answer

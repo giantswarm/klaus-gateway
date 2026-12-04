@@ -117,6 +117,9 @@ func (a *Adapter) Open() {
 	a.heldRestored.Store(&restored)
 	a.background(a.restoreHeld)
 	a.background(a.recoverTurns)
+	if a.Locker != nil {
+		a.background(a.takeOverTurns)
+	}
 	if a.socketMode != nil {
 		a.background(a.socketMode.run)
 	}
@@ -155,7 +158,7 @@ func (a *Adapter) recoverTurn(ctx context.Context, turn channels.InFlightTurn) {
 	for again := recoverBackoff(); ; {
 		token, outcome := a.recoveryToken(ctx, turn.Msg.Resume[resumeKeyUser], "")
 		if outcome == recoverDone {
-			if !a.acquireThread(turn.Msg.ChannelID, turn.Msg.ThreadID) {
+			if !a.acquireThread(ctx, turn.Msg.ChannelID, turn.Msg.ThreadID) {
 				return // another turn holds the thread; the reply path delivers
 			}
 			outcome = a.deliverInFlight(ctx, turn, token)

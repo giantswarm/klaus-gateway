@@ -167,11 +167,23 @@ or `helm/`. Add a line when a review finds a new one.
   deduplication for that delivery with a warning; durable inbox insertion must still succeed.
   This is best-effort deduplication: an outage, expired reservation or crash between an
   acknowledgement and its command's execution can still duplicate or lose that command (#649).
-- **The Slack chart runs one replica with Recreate.** Turn ownership and prompts remain
+- **A thread's turn is held through its turn lock on Valkey.** Taking a thread's turn takes the
+  lock `turn:<routing key>` (valkeylock under `klaus-gateway:lock:`, 5 s validity, extended every
+  2.5 s) along with the process's own slot; a lock another process holds is a busy thread. A lost
+  lock ends this process's stream with `channels.ErrTurnLockLost` and leaves the task running and
+  its record in place, as a shutdown does, and nothing more of the reply is posted or recorded by
+  it. Task record writes clear only the row's own task. Every 15 s a process takes over the
+  recorded turns whose lock no process holds. A `stop` or `mute` for a turn another process holds
+  calls A2A `CancelTask` as the person the turn runs for, which needs their link on every
+  process: the `secret` link store. The lock is judged against each pod's clock: pods whose clocks
+  drift apart by more than its validity can both hold a thread. Memory and bolt serve one
+  process, whose slot is the lock (#647).
+- **The Slack chart runs one replica with Recreate.** Prompts remain
   process-local. Inboxes drain after restoration; overlapping gateways are unsupported.
   Valkey `Store.Update` uses
-  compare-and-set to preserve concurrent row changes, but does not grant turn ownership.
-  A turn lease is required before multiple Slack replicas are safe (#647). State that stays
+  compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
+  Held prompts in the row (#648) and URL elicitation prompts in the row (#650) are required before
+  multiple Slack replicas are safe (#651). State that stays
   per pod on purpose, because losing it costs a repeated notice or a cache miss: sign-in card
   anchors (`signInPrompted`, `signInDMs`, `signInNotices`, `sessionConnects`), open
   authorization modals, usage totals, the inspect tool logs, Session titles, the once-per-window

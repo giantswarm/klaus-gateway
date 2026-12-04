@@ -337,7 +337,7 @@ func (a *Adapter) handleCommand(ctx context.Context, cmd *command, slackUser, sl
 		if !permittedOnly() {
 			return true
 		}
-		if a.stopThread(slackChannel, threadID) {
+		if a.stopThread(ctx, slackChannel, threadID) {
 			note(stopStoppedNotice)
 			return true
 		}

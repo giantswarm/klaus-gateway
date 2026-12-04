@@ -980,7 +980,9 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   The thread gets a one-line notice — `The gateway restarted while *<agent>* was working. The
   agent keeps going: its result is in the Dev Portal, and it is posted here when it is done.` — the
   working reaction is cleared, the reply's stream is closed where it stands, and the task is
-  **left running** at the controller. The new gateway process resubscribes to it on start (A2A
+  **left running** at the controller. On Valkey the process releases the thread's turn lock, and
+  any process that finds the turn recorded with no holder (every 15 s, or the thread's next reply)
+  takes the lock and delivers it. The new gateway process resubscribes to it on start (A2A
   `SubscribeToTask` on the thread's Session, under the same user's freshly minted
   token) and streams what is left into the thread, with the working reaction back on the
   original message while it does. The answer text arrives whole when the task completes (the

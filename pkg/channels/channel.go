@@ -23,6 +23,20 @@ import (
 // the task server-side.
 var ErrShutdown = errors.New("channels: the gateway is shutting down")
 
+// ErrTurnLockLost is the cancellation cause of a turn whose process lost its
+// thread's lock: another process may hold the thread now. As on ErrShutdown,
+// the facade leaves the task running and its record in place, for the process
+// that takes the lock next to resubscribe to.
+var ErrTurnLockLost = errors.New("channels: the thread's lock was lost to another process")
+
+// TaskOutlivesTurn reports whether ctx, a turn's context that is done, was
+// cancelled with a cause that leaves the turn's task running at the
+// controller: the gateway's shutdown, or the loss of the thread's lock.
+func TaskOutlivesTurn(ctx context.Context) bool {
+	cause := context.Cause(ctx)
+	return errors.Is(cause, ErrShutdown) || errors.Is(cause, ErrTurnLockLost)
+}
+
 // ErrShareUnavailable refuses a collaborator's turn on a thread whose
 // Session holds no share yet while its creator's token cannot be minted:
 // without either, the controller refuses the collaborator on a session that
@@ -51,6 +65,9 @@ type Gateway interface {
 	// ResumeTurn resubscribes to taskID, a turn left running on msg's thread,
 	// and streams the rest of its reply.
 	ResumeTurn(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error)
+	// CancelTurn cancels taskID, a turn on msg's thread that another process
+	// streams, under msg's identity: that process sees the task end.
+	CancelTurn(ctx context.Context, msg InboundMessage, taskID string) error
 
 	// SessionResumable reports whether msg's thread is bound to an
 	// Session the controller still knows; checked is false when that

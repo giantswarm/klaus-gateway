@@ -997,6 +997,49 @@ func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 		return agent, routes
 	}
 
+	t.Run("lock lost", func(t *testing.T) {
+		agent, routes := run(t, channels.ErrTurnLockLost)
+
+		agent.mu.Lock()
+		defer agent.mu.Unlock()
+		require.Empty(t, agent.canceled, "the process that takes the lock delivers the task")
+		entry, ok, err := routes.Get(t.Context(), key)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "the record survives for the process that takes the lock")
+	})
+
+	t.Run("stop after another process took the thread", func(t *testing.T) {
+		agent := newFakeAgent(
+			&a2apkg.Task{ID: taskInfo.TaskID, ContextID: taskInfo.ContextID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateSubmitted}},
+			a2apkg.NewStatusUpdateEvent(taskInfo, a2apkg.TaskStateWorking, nil),
+		)
+		agent.hold = make(chan struct{})
+		f, routes := newA2AFacade(agent)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ch, err := f.SendCompletion(ctx, slackMsg("long task"))
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			entry, ok, err := routes.Get(t.Context(), key)
+			return err == nil && ok && entry.TaskID == string(taskInfo.TaskID)
+		}, 2*time.Second, 10*time.Millisecond)
+		require.NoError(t, routes.Update(t.Context(), key, func(e *store.Entry, _ bool) bool {
+			e.TaskID = "task-of-the-other-process"
+			return true
+		}))
+		cancel()
+		drain(t, ch)
+
+		agent.mu.Lock()
+		defer agent.mu.Unlock()
+		require.Equal(t, []a2apkg.TaskID{taskInfo.TaskID}, agent.canceled, "the stopped turn's own task is cancelled")
+		entry, ok, err := routes.Get(t.Context(), key)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, "task-of-the-other-process", entry.TaskID, "the record of the turn another process took is kept")
+	})
+
 	t.Run("shutdown", func(t *testing.T) {
 		agent, routes := run(t, channels.ErrShutdown)
 

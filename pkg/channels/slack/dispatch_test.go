@@ -64,7 +64,7 @@ func TestDispatch_BusyThread_TransientTokenErrorSurfaces(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	require.NoError(t, a.bindThreadAgent(t.Context(), "C1", "T1", "agent"))
-	require.True(t, a.acquireThread("C1", "T1"))
+	require.True(t, a.acquireThread(t.Context(), "C1", "T1"))
 	t.Cleanup(func() {
 		a.releaseThread("C1", "T1")
 	})

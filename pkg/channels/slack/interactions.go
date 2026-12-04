@@ -527,7 +527,7 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	// the clicker's token is minted AFTER the slot: the peek/take pair below
 	// must run under it, and a click has no message to park, so nothing is
 	// gained by mirroring dispatch's mint-before-slot ordering here.
-	if !a.acquireThread(slackChannel, threadID) {
+	if !a.acquireThread(ctx, slackChannel, threadID) {
 		if _, err := client.postNote(ctx, slackChannel, busyNotice, threadID); err != nil {
 			a.Logger.Warn("slack: post busy notice failed", "thread", threadID, "error", err)
 		}

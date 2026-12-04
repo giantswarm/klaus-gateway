@@ -1405,6 +1405,10 @@ func (s *stubGateway) InFlightTurn(_ context.Context, msg channels.InboundMessag
 	return channels.InFlightTurn{}, false, nil
 }
 
+func (s *stubGateway) CancelTurn(context.Context, channels.InboundMessage, string) error {
+	return errors.New("stub: no cancels configured")
+}
+
 func (s *stubGateway) ResumeTurn(ctx context.Context, msg channels.InboundMessage, taskID string) (<-chan channels.OutboundDelta, error) {
 	s.mu.Lock()
 	if s.resumes == nil {

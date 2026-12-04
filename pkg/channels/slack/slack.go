@@ -149,6 +149,11 @@ type Adapter struct {
 	// Dedup shares delivery reservations and accepted delivery markers across replicas.
 	// Nil keeps them in process memory.
 	Dedup store.DedupStore
+	// Locker takes each thread's turn lock across the processes sharing the
+	// routing store (valkeystore.Locker), so one turn runs per thread
+	// whichever process receives its message. Nil, as on a memory or bolt
+	// store one process serves, orders a thread's turns within this process.
+	Locker Locker
 	// RefusalWindow is how long one egress refusal notice covers its agent
 	// and destination; zero is DefaultRefusalWindow.
 	RefusalWindow time.Duration
@@ -281,6 +286,11 @@ type Adapter struct {
 	// store survives the restart and cannot tell.
 	seenThreadsMu sync.Mutex
 	seenThreads   map[store.Key]ttlEntry[struct{}]
+
+	// takeOverTriedMu guards takeOverTried, the tasks this process tried to
+	// take over within takeOverRetryAfter (takeOverTurn).
+	takeOverTriedMu sync.Mutex
+	takeOverTried   map[string]ttlEntry[struct{}]
 
 	// parkedDropNoticedMu guards parkedDropNoticed, the (user, thread) pairs
 	// already told that parked messages past the cap were dropped within the
@@ -1905,7 +1915,7 @@ func (a *Adapter) handleSessionStopped(ctx context.Context, inner slackInnerEven
 		}
 		return
 	}
-	if !a.stopThread(inner.Channel, inner.ThreadTS) {
+	if !a.stopThread(ctx, inner.Channel, inner.ThreadTS) {
 		if a.hasPendingTask(inner.Channel, inner.ThreadTS) {
 			a.Logger.Debug("slack: stop button pressed on a thread waiting on a prompt, leaving its status alone",
 				"channel", inner.Channel, "thread", inner.ThreadTS, "user", inner.User)
@@ -2086,7 +2096,7 @@ func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eve
 	}
 	// A bare "stop" while a turn runs means a stop; an idle thread still hands
 	// the word to the agent, or to a paused prompt as a deny.
-	if isBareStop(msg.Text) && a.turnRunning(inner.Channel, msg.ThreadID) {
+	if isBareStop(msg.Text) && (a.turnRunning(inner.Channel, msg.ThreadID) || a.lockedElsewhere(ctx, inner.Channel, msg.ThreadID)) {
 		return func(ctx context.Context) {
 			if a.handleCommand(ctx, &command{Name: cmdStop}, msg.Subject, inner.Channel, msg.ThreadID) {
 				a.Logger.Debug("slack: bare stop consumed as the stop command", "channel", inner.Channel, "thread", msg.ThreadID)
@@ -2174,12 +2184,8 @@ func (a *Adapter) replayDispatch(ctx context.Context, msg channels.InboundMessag
 		if !errors.Is(err, errThreadBusy) {
 			return err
 		}
-		idle := make(chan struct{})
-		a.whenThreadIdle(msg.ChannelID, msg.ThreadID, func() { close(idle) })
-		select {
-		case <-idle:
-		case <-ctx.Done():
-			return ctx.Err()
+		if err := a.waitThreadIdle(ctx, msg.ChannelID, msg.ThreadID); err != nil {
+			return err
 		}
 	}
 }
@@ -2385,7 +2391,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	// (the thread's inbox, a replay) waits for the slot and sends it again.
 	// Acquire before taking the pending task so a rejected turn leaves it for
 	// later.
-	if !a.acquireThread(msg.ChannelID, msg.ThreadID) {
+	if !a.acquireThread(ctx, msg.ChannelID, msg.ThreadID) {
 		return errThreadBusy
 	}
 	defer a.releaseThread(msg.ChannelID, msg.ThreadID)
@@ -2855,7 +2861,15 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		w.recipientTeam = a.botTeam(ctx)
 	}
 	w.continueFrom(delivered)
-	w.onDelivered = func(ctx context.Context, d store.Delivered) { a.recordDelivered(ctx, slackChannel, threadID, d) }
+	turnCtx := ctx
+	w.onDelivered = func(ctx context.Context, d store.Delivered) {
+		// A process that lost the thread's lock leaves the record to the
+		// process that took the turn over.
+		if errors.Is(context.Cause(turnCtx), channels.ErrTurnLockLost) {
+			return
+		}
+		a.recordDelivered(ctx, slackChannel, threadID, d)
+	}
 
 	// cleanupCtx survives the turn context so a stop-cancelled turn still gets
 	// its progress indicator cleared and terminal notes posted.
@@ -2890,6 +2904,14 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		if errors.Is(ctx.Err(), context.Canceled) {
 			outcome = channels.OutcomeCanceled
 			prog.clear(cctx)
+			// Another process may hold the thread now and continue the reply
+			// from what the record says was posted: this one posts nothing
+			// more, not even what it still buffers.
+			if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+				outcome = channels.OutcomeLockLost
+				a.Logger.Warn("slack: thread's turn lock lost mid-turn, the reply is left to the process that takes it", "thread", threadID)
+				return err
+			}
 			// The gateway is shutting down mid-turn. Nobody asked for this, so
 			// the thread is told, unlike on a stop, and told what becomes of
 			// the answer.

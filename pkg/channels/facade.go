@@ -616,31 +616,59 @@ func inFlightTurn(key store.Key, entry store.Entry) InFlightTurn {
 // session (nothing is left to deliver); any other failure keeps it for a
 // later attempt.
 func (f *Facade) ResumeTurn(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error) {
+	ctx, key, sessionID, err := f.taskCaller(ctx, msg, taskID)
+	if err != nil {
+		return nil, err
+	}
+	id := a2apkg.TaskID(taskID)
+	out, err := f.streamTask(ctx, key, sessionID, id, nil, nil, f.Agent.Subscribe(ctx, id))
+	if err != nil {
+		if errors.Is(err, a2apkg.ErrTaskNotFound) || pkga2a.IsNotFound(err) {
+			f.forgetTask(ctx, key, id)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+// CancelTurn cancels taskID on msg's thread with A2A CancelTask under msg's
+// identity. The record of the turn stays: the process that streams it sees
+// the task end and clears it, as on a stop of its own.
+func (f *Facade) CancelTurn(ctx context.Context, msg InboundMessage, taskID string) error {
+	ctx, _, _, err := f.taskCaller(ctx, msg, taskID)
+	if err != nil {
+		return err
+	}
+	cctx, cancel := context.WithTimeout(ctx, cancelTimeout)
+	defer cancel()
+	if _, err := f.Agent.CancelTask(cctx, a2apkg.TaskID(taskID)); err != nil {
+		return fmt.Errorf("channels: cancel task %s: %w", taskID, err)
+	}
+	return nil
+}
+
+// taskCaller is ctx carrying msg's identity for a call on taskID, a task of
+// msg's thread's Session: the caller's token, and the thread's share when
+// the caller is a collaborator. A2A task calls are authorized per call, and
+// kagent answers one only for the Session's creator or a holder of its share.
+func (f *Facade) taskCaller(ctx context.Context, msg InboundMessage, taskID string) (context.Context, store.Key, string, error) {
 	if f == nil || f.Agent == nil || f.Routes == nil {
-		return nil, errors.New("channels: no agent client configured")
+		return nil, store.Key{}, "", errors.New("channels: no agent client configured")
 	}
 	ctx = withCallerAuth(ctx, msg)
 	key := threadKey(msg.Channel, msg.ChannelID, msg.ThreadID)
 	entry, ok, err := f.Routes.Get(ctx, key)
 	if err != nil {
-		return nil, fmt.Errorf("channels: read session binding: %w", err)
+		return nil, store.Key{}, "", fmt.Errorf("channels: read session binding: %w", err)
 	}
 	if !ok || entry.AgentInstanceID == "" {
-		return nil, fmt.Errorf("channels: thread %s has no session to resume task %s on", msg.ThreadID, taskID)
+		return nil, store.Key{}, "", fmt.Errorf("channels: thread %s has no session for task %s", msg.ThreadID, taskID)
 	}
 	ctx, err = f.withShare(ctx, msg, entry.AgentInstanceID)
 	if err != nil {
-		return nil, err
+		return nil, store.Key{}, "", err
 	}
-	id := a2apkg.TaskID(taskID)
-	out, err := f.streamTask(ctx, key, entry.AgentInstanceID, id, nil, nil, f.Agent.Subscribe(ctx, id))
-	if err != nil {
-		if errors.Is(err, a2apkg.ErrTaskNotFound) || pkga2a.IsNotFound(err) {
-			f.forgetTask(ctx, key)
-		}
-		return nil, err
-	}
-	return out, nil
+	return ctx, key, entry.AgentInstanceID, nil
 }
 
 // streamTask drives a task's events into OutboundDeltas. The first event is
@@ -773,30 +801,32 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 			event, streamErr, more = next()
 		}
 		if ctx.Err() != nil {
-			// The channel stopped listening (stop, the gateway's shutdown). A
-			// task still running is cancelled server-side so the agent does not
-			// work on unobserved — unless the shutdown is what stopped the
-			// channel: then the task runs on and its record stays for the next
-			// process to resubscribe to. One that already finished or
-			// paused on a prompt is left alone — cancelling it would record a
-			// completed turn as canceled (klaus-gateway#242).
+			// The channel stopped listening (stop, the gateway's shutdown, the
+			// thread's lock lost). A task still running is cancelled
+			// server-side so the agent does not work on unobserved — unless
+			// the task outlives the turn (TaskOutlivesTurn): then it runs on
+			// and its record stays for the process that resubscribes to it.
+			// One that already finished or paused on a prompt is left alone —
+			// cancelling it would record a completed turn as canceled
+			// (klaus-gateway#242).
 			if taskID != "" && !terminal {
-				if errors.Is(context.Cause(ctx), ErrShutdown) {
-					slog.Info("a2a: task left running through the shutdown", "record", "task_left_running",
-						"session", sessionID, "task", taskID, "channel", key.Channel, "thread", key.ThreadID)
+				if TaskOutlivesTurn(ctx) {
+					slog.Info("a2a: task left running for another process", "record", "task_left_running",
+						"session", sessionID, "task", taskID, "channel", key.Channel, "thread", key.ThreadID,
+						"cause", context.Cause(ctx))
 					return
 				}
-				f.forgetTask(ctx, key)
+				f.forgetTask(ctx, key, taskID)
 				f.cancelTask(ctx, sessionID, taskID)
 				return
 			}
 			if recorded {
-				f.forgetTask(ctx, key)
+				f.forgetTask(ctx, key, taskID)
 			}
 			return
 		}
 		if recorded {
-			f.forgetTask(ctx, key)
+			f.forgetTask(ctx, key, taskID)
 		}
 		if !delivered {
 			f.emit(ctx, out, OutboundDelta{Err: errStreamEnded})
@@ -1013,10 +1043,12 @@ func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.
 }
 
 // forgetTask clears the thread's in-flight task record, and with it what the
-// channel delivered of the turn.
-func (f *Facade) forgetTask(ctx context.Context, key store.Key) {
+// channel delivered of the turn, while the record is still taskID's: a
+// process that lost the thread does not clear the turn another one took up
+// since.
+func (f *Facade) forgetTask(ctx context.Context, key store.Key, taskID a2apkg.TaskID) {
 	f.updateBinding(ctx, key, func(e *store.Entry) bool {
-		if e.TaskID == "" && e.Resume == nil && e.Delivered.IsZero() {
+		if e.TaskID != string(taskID) {
 			return false
 		}
 		e.TaskID, e.Resume, e.Delivered = "", nil, store.Delivered{}

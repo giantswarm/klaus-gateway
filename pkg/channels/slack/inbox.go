@@ -280,12 +280,9 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 		a.setInboxRunning(key, "")
 		if errors.Is(err, errThreadBusy) {
 			// Another turn holds the thread: a click's resume, a replay, a
-			// turn the restart recovers. The inbox waits for it.
-			idle := make(chan struct{})
-			a.whenThreadIdle(slackChannel, threadID, func() { close(idle) })
-			select {
-			case <-idle:
-			case <-ctx.Done():
+			// turn the restart recovers, a turn on another process. The inbox
+			// waits for it.
+			if a.waitThreadIdle(ctx, slackChannel, threadID) != nil {
 				return
 			}
 			continue

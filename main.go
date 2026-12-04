@@ -185,6 +185,11 @@ func run(args []string) error {
 		// Reviews and delivery deduplication share the routing store's durability.
 		slackAdapter.Reviews = routeStore
 		slackAdapter.Dedup = routeStore
+		// Only Valkey is shared by processes: the slot orders a thread's turns
+		// within the one process a memory or bolt store serves.
+		if shared, ok := routeStore.(*valkeystore.Store); ok {
+			slackAdapter.Locker = shared.Locker()
+		}
 		if cfg.Store == config.StoreMemory {
 			logger.Warn("slack: the routing store is memory, so every thread's agent, initiator, grants and session binding, and every open team review, are lost on a restart; installations run routing.store: valkey")
 		}

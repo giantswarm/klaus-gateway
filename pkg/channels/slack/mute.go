@@ -101,7 +101,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// muted beside it (the question still takes its answer, or a mention),
 	// and a click that takes the approval before dispatch does leaves "mute"
 	// to reach the agent as text, which keeps the mute.
-	stopped := a.stopThread(slackChannel, threadID)
+	stopped := a.stopThread(ctx, slackChannel, threadID)
 	task := a.peekPendingTask(slackChannel, threadID)
 	rejects := !stopped && task != nil && task.Prompt != nil && !task.Prompt.IsAskUser()
 	a.Logger.Info("slack: thread muted", "record", "thread_muted", "channel_id", slackChannel, "thread", threadID,

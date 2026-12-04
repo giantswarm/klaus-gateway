@@ -366,7 +366,9 @@ attempts, as the timeline of such a delivery begins after the resubscription.
 
 `/stop` cancels the gateway-side turn and then calls
 `CancelTask` on the running task, so the agent stops working server-side; `GetTask` reports the
-task canceled. A task paused on a prompt is not canceled by a stop — it is resolved by a
+task canceled. A stop on a gateway process that does not hold the thread's turn lock calls
+`CancelTask` itself, as the person the turn runs for: kagent answers a task call only for the
+Session's creator or a holder of its share. The process that streams the turn sees the task end. A task paused on a prompt is not canceled by a stop — it is resolved by a
 decision (the Slack `/stop` on a paused thread is routed as a rejection).
 
 ## Configuration
