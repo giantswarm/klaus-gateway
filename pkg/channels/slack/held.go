@@ -44,6 +44,29 @@ type heldState struct {
 // in arrival order.
 type parkedBySender map[string][]heldMessage
 
+// park appends m to sender's messages; past maxParkedPerSender the oldest go
+// and dropped says so. first says whether sender had none parked.
+func (p *parkedBySender) park(sender string, m heldMessage) (first, dropped bool) {
+	if *p == nil {
+		*p = make(parkedBySender)
+	}
+	held := append((*p)[sender], m)
+	first = len(held) == 1
+	if len(held) > maxParkedPerSender {
+		held, dropped = lastN(held, maxParkedPerSender), true
+	}
+	(*p)[sender] = held
+	return first, dropped
+}
+
+// take removes sender's messages and returns those not older than heldTTL,
+// in arrival order.
+func (p *parkedBySender) take(sender string, now time.Time) []heldMessage {
+	held := (*p)[sender]
+	delete(*p, sender)
+	return slices.DeleteFunc(slices.Clone(held), func(m heldMessage) bool { return now.Sub(m.StoredAt) > heldTTL })
+}
+
 // heldMessage is a parked message as the row keeps it.
 type heldMessage struct {
 	Msg          channels.InboundMessage `json:"msg"`
@@ -201,12 +224,6 @@ func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 
 	a.threadsMu.Lock()
 	if st := a.threads[slackThreadKey(slackChannel, threadID)]; st != nil {
-		for user, held := range st.workspaceConnect {
-			if h.AwaitingWorkspaceReader == nil {
-				h.AwaitingWorkspaceReader = make(map[string][]heldMessage)
-			}
-			h.AwaitingWorkspaceReader[user] = slices.Clone(held)
-		}
 	}
 	a.threadsMu.Unlock()
 	return h
@@ -250,8 +267,9 @@ func (a *Adapter) waitHeldRestored(ctx context.Context) error {
 }
 
 // writeHeld writes what the adapter holds for threadID into the thread's row
-// now, with the row's inbox, interrupted task and workspace choice as they
-// are; persistHeld runs it in the background.
+// now: the messages parked for a link or an Allow, which only this process's
+// memory holds; the rest is the row's own and kept as it is. persistHeld runs
+// it in the background.
 func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) error {
 	return a.writeHeldKeeping(ctx, slackChannel, threadID, nil)
 }
@@ -260,9 +278,9 @@ func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) 
 // messages keep keeps: nil keeps them all.
 func (a *Adapter) writeHeldKeeping(ctx context.Context, slackChannel, threadID string, keep func(queuedMessage) bool) error {
 	return a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		inbox, interrupted, workspace := h.Inbox, h.Interrupted, h.AwaitingWorkspace
+		row := *h
 		*h = a.heldSnapshot(slackChannel, threadID)
-		h.Inbox, h.Interrupted, h.AwaitingWorkspace = inbox, interrupted, workspace
+		h.Inbox, h.Interrupted, h.AwaitingWorkspace, h.AwaitingWorkspaceReader = row.Inbox, row.Interrupted, row.AwaitingWorkspace, row.AwaitingWorkspaceReader
 		if keep != nil {
 			h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool { return !keep(m) })
 		}
@@ -364,19 +382,6 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			a.pendingAccess[slackThreadKey(slackChannel, threadID)][user] = lastN(append(queue, a.pendingAccess[slackThreadKey(slackChannel, threadID)][user]...), maxParkedPerSender)
 		}
 		a.pendingAccessMu.Unlock()
-
-		for user, held := range h.AwaitingWorkspaceReader {
-			held = slices.DeleteFunc(slices.Clone(held), func(m heldMessage) bool { return !belongs(m) })
-			if len(held) == 0 {
-				continue
-			}
-			a.withThread(row.Key.ChannelID, threadID, func(st *threadState) {
-				if st.workspaceConnect == nil {
-					st.workspaceConnect = make(map[string][]heldMessage)
-				}
-				st.workspaceConnect[user] = lastN(append(held, st.workspaceConnect[user]...), maxParkedPerSender)
-			})
-		}
 
 	}
 

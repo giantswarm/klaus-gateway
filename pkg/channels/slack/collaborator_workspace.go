@@ -18,9 +18,9 @@ import (
 // the initiator's choice passed). A pass is remembered in the thread's row
 // (store.Entry.WorkspaceReaders), a name and never the grant, for as long as
 // the thread keeps that workspace; anything else is answered to them alone and
-// asked again on their next turn. A provider they connect first holds their
-// messages (threadState.workspaceConnect, in the thread's row across a
-// restart) for heldTTL: their next turn that passes runs them, in order,
+// asked again on their next turn. A provider they connect first parks their
+// messages in the thread's row (heldState.AwaitingWorkspaceReader) for
+// heldTTL: their next turn that passes, on any process, runs them, in order,
 // before itself.
 
 // refuseCollaboratorWorkspace refuses slackUser's turn when the thread's
@@ -42,14 +42,14 @@ func (a *Adapter) refuseCollaboratorWorkspace(ctx context.Context, msg channels.
 	}
 	if !ok || !row.Workspace.Chosen() || row.AgentRef != msg.AgentRef || row.Initiator == "" || slackUser == row.Initiator ||
 		slices.Contains(row.WorkspaceReaders, slackUser) {
-		return a.runWorkspaceConnectHeld(msg, slackChannel, slackUser)
+		return a.runWorkspaceConnectHeld(ctx, msg, slackChannel, slackUser)
 	}
 
 	workspace := row.Workspace.Name
 	grant, denial := a.authorizeWorkspace(ctx, slackUser, workspace, collaboratorWorkspaceNotes)
 	if !grant.IsZero() {
 		a.rememberWorkspaceReader(ctx, slackChannel, msg.ThreadID, slackUser, row.Workspace)
-		return a.runWorkspaceConnectHeld(msg, slackChannel, slackUser)
+		return a.runWorkspaceConnectHeld(ctx, msg, slackChannel, slackUser)
 	}
 	a.Logger.Info("slack: collaborator turn refused on the thread's workspace", "record", "workspace_collaborator_refused", "thread", msg.ThreadID, "user", slackUser, "workspace", workspace)
 	if len(denial.connect) == 0 {
@@ -57,88 +57,70 @@ func (a *Adapter) refuseCollaboratorWorkspace(ctx context.Context, msg channels.
 		if denial.refused {
 			text += fmt.Sprintf(collaboratorWorkspaceOwnTail, a.slashCommand())
 		}
-		if len(a.takeWorkspaceConnectHeld(slackChannel, msg.ThreadID, slackUser)) > 0 {
+		held, err := a.takeAwaitingWorkspaceReader(ctx, slackChannel, msg.ThreadID, slackUser)
+		if err != nil {
+			a.Logger.Warn("slack: collaborator's parked messages not dropped; they expire", "thread", msg.ThreadID, "user", slackUser, "error", err)
+		}
+		if len(held) > 0 {
 			text += collaboratorWorkspaceHeldDroppedTail
 		}
 		a.postRefusal(ctx, slackChannel, slackUser, msg.ThreadID, text)
 		return true
 	}
-	if a.parkUntilWorkspaceReader(msg, slackChannel, slackUser) {
+	dropped, err := a.parkUntilWorkspaceReader(ctx, msg, slackChannel, slackUser)
+	if err != nil {
+		a.Logger.Warn("slack: collaborator's message not parked, the thread state could not be written", "thread", msg.ThreadID, "user", slackUser, "error", err)
+		a.postRefusal(ctx, slackChannel, slackUser, msg.ThreadID, storeUnavailableNotice)
+		return true
+	}
+	if dropped {
 		a.notifyParkedDrop(ctx, slackChannel, msg.ThreadID, slackUser)
 	}
 	a.postWorkspaceConnectPrompts(ctx, slackChannel, msg.ThreadID, slackUser, workspace, denial.connect, collaboratorWorkspaceConnectTail)
 	return true
 }
 
-// parkUntilWorkspaceReader parks msg of slackUser until they have connected
-// the providers the thread's workspace needs. Past maxParkedPerSender their
-// oldest held messages go (dropped). Expired holds of every thread are dropped
-// on the way.
-func (a *Adapter) parkUntilWorkspaceReader(msg channels.InboundMessage, slackChannel, slackUser string) (dropped bool) {
+// parkUntilWorkspaceReader parks msg of slackUser in the thread's row until
+// their turn passes the workspace check. Past maxParkedPerSender their oldest
+// parked messages go (dropped).
+func (a *Adapter) parkUntilWorkspaceReader(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) (dropped bool, err error) {
 	now := time.Now()
-	expired := func(m heldMessage) bool { return now.Sub(m.StoredAt) > heldTTL }
-	var swept []store.Key
-	a.threadsMu.Lock()
-	if a.threads == nil {
-		a.threads = make(map[store.Key]*threadState)
-	}
-	for thread, st := range a.threads {
-		for user, held := range st.workspaceConnect {
-			if kept := slices.DeleteFunc(held, expired); len(kept) == 0 {
-				delete(st.workspaceConnect, user)
-				swept = append(swept, thread)
-			} else {
-				st.workspaceConnect[user] = kept
-			}
-		}
-		if st.empty() {
-			delete(a.threads, thread)
-		}
-	}
-	st := a.threads[slackThreadKey(slackChannel, msg.ThreadID)]
-	if st == nil {
-		st = &threadState{}
-		a.threads[slackThreadKey(slackChannel, msg.ThreadID)] = st
-	}
-	if st.workspaceConnect == nil {
-		st.workspaceConnect = make(map[string][]heldMessage)
-	}
-	held := append(st.workspaceConnect[slackUser], heldMessageOf(msg, slackChannel, now))
-	if len(held) > maxParkedPerSender {
-		held, dropped = lastN(held, maxParkedPerSender), true
-	}
-	st.workspaceConnect[slackUser] = held
-	a.threadsMu.Unlock()
-
-	for _, k := range swept {
-		a.persistHeld(k.ChannelID, k.ThreadID)
-	}
-	a.persistHeld(slackChannel, msg.ThreadID)
-	return dropped
+	err = a.updateHeld(ctx, slackChannel, msg.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		_, dropped = h.AwaitingWorkspaceReader.park(slackUser, heldMessageOf(msg, slackChannel, now))
+		return true
+	})
+	return dropped, err
 }
 
-// takeWorkspaceConnectHeld removes and returns the messages slackUser's
-// thread holds for their connect, in arrival order, without the expired ones.
-func (a *Adapter) takeWorkspaceConnectHeld(slackChannel, threadID, slackUser string) []heldMessage {
-	var held []heldMessage
-	a.withThread(slackChannel, threadID, func(st *threadState) {
-		held = st.workspaceConnect[slackUser]
-		delete(st.workspaceConnect, slackUser)
-	})
-	if len(held) == 0 {
-		return nil
-	}
-	a.persistHeld(held[0].SlackChannel, threadID)
+// takeAwaitingWorkspaceReader takes slackUser's messages parked until they
+// pass the workspace check out of the thread's row and returns them, in
+// arrival order, without the expired ones. Of two processes taking them, one
+// gets them.
+func (a *Adapter) takeAwaitingWorkspaceReader(ctx context.Context, slackChannel, threadID, slackUser string) ([]heldMessage, error) {
 	now := time.Now()
-	return slices.DeleteFunc(held, func(m heldMessage) bool { return now.Sub(m.StoredAt) > heldTTL })
+	var held []heldMessage
+	err := a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		held = nil
+		if len(h.AwaitingWorkspaceReader[slackUser]) == 0 {
+			return false
+		}
+		held = h.AwaitingWorkspaceReader.take(slackUser, now)
+		return true
+	})
+	return held, err
 }
 
 // runWorkspaceConnectHeld runs the messages slackUser's connect held, then
 // msg, once their turn passes the workspace check, and reports whether it took
 // msg over. The replays wait for the thread's slot, which msg's caller frees
-// on return.
-func (a *Adapter) runWorkspaceConnectHeld(msg channels.InboundMessage, slackChannel, slackUser string) bool {
-	held := a.takeWorkspaceConnectHeld(slackChannel, msg.ThreadID, slackUser)
+// on return. msg runs after them, beside the thread's inbox, so they stay
+// before it.
+func (a *Adapter) runWorkspaceConnectHeld(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) bool {
+	held, err := a.takeAwaitingWorkspaceReader(ctx, slackChannel, msg.ThreadID, slackUser)
+	if err != nil {
+		a.Logger.Warn("slack: collaborator's parked messages not read; they wait for the next turn", "thread", msg.ThreadID, "user", slackUser, "error", err)
+		return false
+	}
 	if len(held) == 0 {
 		return false
 	}

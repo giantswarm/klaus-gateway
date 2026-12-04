@@ -48,7 +48,8 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 		require.NoError(t, adapter.openWorkspaceChoice(t.Context(), thread, &workspaceChoice{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}}))
 		adapter.parkPendingLogin("U1", &pendingLoginReq{msg: message, slackChannel: channel})
 		adapter.parkUntilAllowed(thread, "U2", &pendingAccessReq{msg: message, slackChannel: channel})
-		adapter.parkUntilWorkspaceReader(message, channel, "U1")
+		_, err := adapter.parkUntilWorkspaceReader(t.Context(), message, channel, "U1")
+		require.NoError(t, err)
 	}
 	for _, channel := range []string{"C1", "C2"} {
 		require.NoError(t, adapter.writeHeld(t.Context(), channel, thread))
@@ -68,8 +69,11 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	require.Len(t, adapter.takePendingAccess("C1", thread, "U2"), 1)
 	require.Len(t, adapter.takePendingAccess("C2", thread, "U2"), 1)
 	require.Len(t, adapter.takePendingLogin("U1"), 2)
-	require.Len(t, adapter.takeWorkspaceConnectHeld("C1", thread, "U1"), 1)
-	require.Len(t, adapter.takeWorkspaceConnectHeld("C2", thread, "U1"), 1)
+	for _, channel := range []string{"C1", "C2"} {
+		held, err := adapter.takeAwaitingWorkspaceReader(t.Context(), channel, thread, "U1")
+		require.NoError(t, err)
+		require.Len(t, held, 1)
+	}
 	first, err := adapter.peekWorkspaceChoice(t.Context(), "C1", thread)
 	require.NoError(t, err)
 	require.NotNil(t, first)
