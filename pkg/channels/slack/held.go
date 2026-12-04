@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -56,6 +57,17 @@ type heldTask struct {
 	StoredAt time.Time       `json:"stored_at"`
 }
 
+// interrupted is h's interrupted task, nil when there is none or it is older
+// than heldTTL.
+func (h heldState) interrupted(now time.Time) *interruptedTask {
+	if h.Interrupted == nil || now.Sub(h.Interrupted.StoredAt) > heldTTL {
+		return nil
+	}
+	task := h.Interrupted.Task
+	task.storedAt = h.Interrupted.StoredAt
+	return &task
+}
+
 func (h heldState) empty() bool {
 	return len(h.AwaitingLink) == 0 && len(h.AwaitingAccess) == 0 && h.Interrupted == nil && h.AwaitingWorkspace == nil && len(h.AwaitingWorkspaceReader) == 0 && len(h.Inbox) == 0
 }
@@ -83,8 +95,16 @@ func unmarshalHeld(raw json.RawMessage) (heldState, error) {
 	return h, nil
 }
 
-// readHeld reads threadID's held state from its row.
+// errNoThreadRecords is the error of a held state write on an adapter
+// without a gateway, which keeps no rows.
+var errNoThreadRecords = errors.New("slack: no thread records")
+
+// readHeld reads threadID's held state from its row; an adapter without a
+// gateway holds nothing.
 func (a *Adapter) readHeld(ctx context.Context, slackChannel, threadID string) (heldState, error) {
+	if a.gw == nil {
+		return heldState{}, nil
+	}
 	e, found, err := a.gw.ThreadRecord(ctx, ChannelName, slackChannel, threadID)
 	if err != nil || !found {
 		return heldState{}, err
@@ -98,6 +118,9 @@ func (a *Adapter) readHeld(ctx context.Context, slackChannel, threadID string) (
 // caller is reset at its start. The row is written only when the encoded held
 // state differs from the row's.
 func (a *Adapter) updateHeld(ctx context.Context, slackChannel, threadID string, change func(e store.Entry, found bool, h *heldState) bool) error {
+	if a.gw == nil {
+		return errNoThreadRecords
+	}
 	var encodeErr error
 	err := a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
 		encodeErr = nil
@@ -172,9 +195,6 @@ func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 
 	a.threadsMu.Lock()
 	if st := a.threads[slackThreadKey(slackChannel, threadID)]; st != nil {
-		if st.pending != nil {
-			h.Interrupted = &heldTask{Task: *st.pending, StoredAt: st.pending.storedAt}
-		}
 		if st.workspace != nil {
 			p := *st.workspace
 			p.Messages = slices.Clone(p.Messages)
@@ -229,7 +249,8 @@ func (a *Adapter) waitHeldRestored(ctx context.Context) error {
 }
 
 // writeHeld writes what the adapter holds for threadID into the thread's row
-// now, with the row's inbox as it is; persistHeld runs it in the background.
+// now, with the row's inbox and interrupted task as they are; persistHeld
+// runs it in the background.
 func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) error {
 	return a.writeHeldKeeping(ctx, slackChannel, threadID, nil)
 }
@@ -238,9 +259,9 @@ func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) 
 // messages keep keeps: nil keeps them all.
 func (a *Adapter) writeHeldKeeping(ctx context.Context, slackChannel, threadID string, keep func(queuedMessage) bool) error {
 	return a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		inbox := h.Inbox
+		inbox, interrupted := h.Inbox, h.Interrupted
 		*h = a.heldSnapshot(slackChannel, threadID)
-		h.Inbox = inbox
+		h.Inbox, h.Interrupted = inbox, interrupted
 		if keep != nil {
 			h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool { return !keep(m) })
 		}
@@ -365,15 +386,6 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			})
 		}
 
-		if h.Interrupted != nil && h.Interrupted.Task.Channel == slackChannel && fresh(h.Interrupted.StoredAt) {
-			task := h.Interrupted.Task
-			task.storedAt = h.Interrupted.StoredAt
-			a.withThread(row.Key.ChannelID, threadID, func(st *threadState) {
-				if st.pending == nil {
-					st.pending = &task
-				}
-			})
-		}
 	}
 
 	for _, k := range threads {
@@ -402,4 +414,62 @@ func lastN[T any](s []T, n int) []T {
 		return s[len(s)-n:]
 	}
 	return s
+}
+
+// heldExpiryInterval is how often each process drops what expired from the
+// rows' held state.
+const heldExpiryInterval = 10 * time.Minute
+
+// expireHeldEvery drops, every heldExpiryInterval, the interrupted tasks the
+// rows keep past heldTTL. It runs within the adapter's lifecycle (Start):
+// without one, nothing would end it.
+func (a *Adapter) expireHeldEvery(ctx context.Context) {
+	if ctx.Done() == nil {
+		return
+	}
+	ticker := time.NewTicker(heldExpiryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		a.expireHeld(ctx, time.Now())
+	}
+}
+
+// expireHeld drops the interrupted tasks the rows keep past heldTTL. A
+// thread nobody answered gets no next turn to correct its session's "waiting
+// for you", so the process whose write drops the task hands the session back
+// as idle; of processes racing on a row, one does.
+func (a *Adapter) expireHeld(ctx context.Context, now time.Time) {
+	lctx, cancel := context.WithTimeout(ctx, recoverListTimeout)
+	rows, err := a.gw.ThreadRecords(lctx, ChannelName)
+	cancel()
+	if err != nil {
+		a.Logger.Warn("slack: held state expiry unavailable", "error", err)
+		return
+	}
+	for _, row := range rows {
+		if h := a.heldOf(row.Key.ThreadID, row.Entry.Held); h.Interrupted == nil || h.interrupted(now) != nil {
+			continue
+		}
+		var dropped *heldTask
+		err := a.updateHeld(ctx, row.Key.ChannelID, row.Key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
+			dropped = nil
+			if h.Interrupted == nil || h.interrupted(now) != nil {
+				return false
+			}
+			dropped, h.Interrupted = h.Interrupted, nil
+			return true
+		})
+		if err != nil {
+			a.Logger.Warn("slack: expired interrupted task not dropped", "thread", row.Key.ThreadID, "error", err)
+			continue
+		}
+		if dropped != nil && dropped.Task.Channel != "" {
+			a.setSessionStatus(ctx, dropped.Task.Channel, row.Key.ThreadID, sessionActive, "")
+		}
+	}
 }

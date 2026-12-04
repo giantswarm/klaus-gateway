@@ -44,7 +44,7 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	const thread = "100.000"
 	for _, channel := range []string{"C1", "C2"} {
 		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, SenderID: "U1", Text: "input-" + channel}
-		adapter.storeInterruptedTask(thread, &interruptedTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
+		storeTask(t, adapter, thread, &interruptedTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
 		adapter.openWorkspaceChoice(thread, &workspaceChoice{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}})
 		adapter.parkPendingLogin("U1", &pendingLoginReq{msg: message, slackChannel: channel})
 		adapter.parkUntilAllowed(thread, "U2", &pendingAccessReq{msg: message, slackChannel: channel})
@@ -63,8 +63,8 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 		require.Equal(t, channel, held.AwaitingWorkspace.SlackChannel)
 		require.Equal(t, channel, held.AwaitingWorkspaceReader["U1"][0].SlackChannel)
 	}
-	require.Equal(t, "task-C1", adapter.takeInterruptedTask("C1", thread).TaskID)
-	require.True(t, adapter.hasInterruptedTask("C2", thread))
+	require.Equal(t, "task-C1", takeTask(t, adapter, "C1", thread).TaskID)
+	require.True(t, adapter.hasInterruptedTask(t.Context(), "C2", thread))
 	require.Len(t, adapter.takePendingAccess("C1", thread, "U2"), 1)
 	require.Len(t, adapter.takePendingAccess("C2", thread, "U2"), 1)
 	require.Len(t, adapter.takePendingLogin("U1"), 2)

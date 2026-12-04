@@ -161,7 +161,7 @@ func (a *Adapter) postHitlPrompt(ctx context.Context, client *slackAPIClient, sl
 			}
 			if interactive {
 				if err == nil {
-					a.notePromptTS(slackChannel, threadID, pd.TaskID, ts)
+					a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, ts)
 					return nil
 				}
 				a.Logger.Warn("slack: choice prompt failed, falling back to text", "thread", threadID, "error", err)
@@ -169,14 +169,14 @@ func (a *Adapter) postHitlPrompt(ctx context.Context, client *slackAPIClient, sl
 		} else if formRenderable(p) {
 			ts, err := client.postChoiceFormPrompt(ctx, slackChannel, threadID, pd.TaskID, p.Questions)
 			if err == nil {
-				a.notePromptTS(slackChannel, threadID, pd.TaskID, ts)
+				a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, ts)
 				return nil
 			}
 			a.Logger.Warn("slack: form prompt failed, falling back to text", "thread", threadID, "error", err)
 		}
 		ts, err := client.postMessage(ctx, slackChannel, renderAskUserText(p), threadID)
 		if err == nil {
-			a.notePromptTS(slackChannel, threadID, pd.TaskID, ts)
+			a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, ts)
 		}
 		return err
 	}
@@ -187,7 +187,7 @@ func (a *Adapter) postHitlPrompt(ctx context.Context, client *slackAPIClient, sl
 	initiator := a.accessPolicy().Initiator(ctx, slackChannel, threadID)
 	ts, err := client.postApprovalPrompt(ctx, slackChannel, threadID, pd.TaskID, card, initiator)
 	if err == nil {
-		a.notePromptTS(slackChannel, threadID, pd.TaskID, ts)
+		a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, ts)
 		return nil
 	}
 	a.Logger.Warn("slack: approval prompt failed, falling back to text", "thread", threadID, "error", err)

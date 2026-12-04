@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
@@ -65,7 +66,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// A thread already muted is answered as such, a question open or not: it
 	// can be busy all the same, since the turn that resumes a rejected task
 	// runs in it and may ask again.
-	if task := a.peekInterruptedTask(slackChannel, threadID); st.Entry.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
+	if task := a.heldOf(threadID, st.Entry.Held).interrupted(time.Now()); st.Entry.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
 		ephemeral(muteQuestionOpenNotice)
 		return true
 	}
@@ -102,7 +103,10 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// and a click that takes the approval before dispatch does leaves "mute"
 	// to reach the agent as text, which keeps the mute.
 	stopped := a.stopThread(ctx, slackChannel, threadID)
-	task := a.peekInterruptedTask(slackChannel, threadID)
+	task, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
+	if err != nil {
+		a.Logger.Warn("slack: read of the thread's interrupted task failed", "thread", threadID, "error", err)
+	}
 	rejects := !stopped && task != nil && task.Prompt != nil && !task.Prompt.IsAskUser()
 	a.Logger.Info("slack: thread muted", "record", "thread_muted", "channel_id", slackChannel, "thread", threadID,
 		"user", slackUser, "already", already, "stopped_turn", stopped, "rejects_approval", rejects)
@@ -240,10 +244,11 @@ func (a *Adapter) droppedByMute(ctx context.Context, msg channels.InboundMessage
 	return true
 }
 
-// isMuteCommand reports whether msg runs as the mute command. It reads only
-// what the process holds, so the gate that asks costs no store call.
-func (a *Adapter) isMuteCommand(msg channels.InboundMessage) bool {
-	cmd := a.bareCommandFor(msg)
+// isMuteCommand reports whether msg runs as the mute command. The mute
+// command reads no row (bareCommandFor), so the gate that asks costs no store
+// call.
+func (a *Adapter) isMuteCommand(ctx context.Context, msg channels.InboundMessage) bool {
+	cmd := a.bareCommandFor(ctx, msg)
 	return cmd != nil && cmd.Name == cmdMute
 }
 

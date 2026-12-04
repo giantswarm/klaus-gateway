@@ -546,7 +546,14 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	// run before the task is taken, so an incomplete form or a failed mint leaves
 	// the pending task (and its buttons) intact. The thread lock is held, so the
 	// task cannot be consumed between this peek and takeInterruptedTask below.
-	pending := a.peekInterruptedTask(slackChannel, threadID)
+	pending, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
+	if err != nil {
+		a.Logger.Warn("slack: read of the thread's interrupted task failed, the click is not answered", "thread", threadID, "error", err)
+		if perr := client.postEphemeralText(ctx, slackChannel, slackUser, threadID, answerStoreUnavailableNotice); perr != nil {
+			a.Logger.Warn("slack: post store-unavailable notice failed", "thread", threadID, "error", perr)
+		}
+		return nil
+	}
 	if pending == nil {
 		// Nothing pending: already answered, the TTL dropped it, or a restart
 		// lost it. Tidy up the buttons, and hand the session back as idle —
@@ -600,8 +607,16 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	}
 
 	// takeInterruptedTask clears the entry atomically — if the user also typed a
-	// reply the first one wins and the other starts a fresh task.
-	task := a.takeInterruptedTask(slackChannel, threadID)
+	// reply, or clicked on another process, the first one wins and the other
+	// starts a fresh task.
+	task, err := a.takeInterruptedTask(ctx, slackChannel, threadID, pending.TaskID)
+	if err != nil {
+		a.Logger.Warn("slack: take of the thread's interrupted task failed, the click is not answered", "thread", threadID, "error", err)
+		if perr := client.postEphemeralText(ctx, slackChannel, slackUser, threadID, answerStoreUnavailableNotice); perr != nil {
+			a.Logger.Warn("slack: post store-unavailable notice failed", "thread", threadID, "error", perr)
+		}
+		return nil
+	}
 	if task == nil {
 		// A concurrent reply consumed it between the peek and here.
 		_ = retirePrompt(ctx, client, slackChannel, messageTS, act, promptAnsweredNotice)

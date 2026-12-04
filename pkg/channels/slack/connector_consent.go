@@ -324,7 +324,7 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion
 // resumeSignInTask resumes a task paused on a runtime's sign-in with accept,
 // if it is still paused on it.
 func (a *Adapter) resumeSignInTask(ctx context.Context, entry connectorCompletion) {
-	if a.interruptedOnURLElicitation(entry.channel, entry.threadTS, entry.signInTask) == nil {
+	if a.interruptedOnURLElicitation(ctx, entry.channel, entry.threadTS, entry.signInTask) == nil {
 		a.Logger.Info("slack: Done for a task no longer paused on it", "user", entry.slackUser, "thread", entry.threadTS, "task", entry.signInTask)
 		return
 	}

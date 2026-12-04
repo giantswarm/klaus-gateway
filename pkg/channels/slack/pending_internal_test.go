@@ -18,17 +18,15 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
-func TestStoreInterruptedTask_SweepsExpiredEntries(t *testing.T) {
+func TestInterruptedTask_ExpiredReadsAsNone(t *testing.T) {
 	a := &Adapter{}
-	a.storeInterruptedTask("t-old", &interruptedTask{TaskID: "old"})
-	a.threadsMu.Lock()
-	a.threads[slackThreadKey("", "t-old")].pending.storedAt = time.Now().Add(-heldTTL - time.Minute)
-	a.threadsMu.Unlock()
+	a.gw = newMemoryRecorder()
+	storeTask(t, a, "t-old", &interruptedTask{TaskID: "old"})
+	backdateTask(t, a, "", "t-old", time.Now().Add(-heldTTL-time.Minute))
+	storeTask(t, a, "t-new", &interruptedTask{TaskID: "new"})
 
-	a.storeInterruptedTask("t-new", &interruptedTask{TaskID: "new"})
-
-	require.False(t, a.hasInterruptedTask("", "t-old"), "expired pending task must be swept")
-	require.True(t, a.hasInterruptedTask("", "t-new"))
+	require.False(t, a.hasInterruptedTask(t.Context(), "", "t-old"), "an expired interrupted task reads as none")
+	require.True(t, a.hasInterruptedTask(t.Context(), "", "t-new"))
 }
 
 func TestParkUntilAllowed_SweepsExpiredEntries(t *testing.T) {
@@ -187,7 +185,7 @@ func TestQueue_MessageBehindAnUnansweredPromptExpiresOnTime(t *testing.T) {
 	h := newInboxHarness(t)
 	const expiresIn = 300 * time.Millisecond
 	h.queue(t, queuedAt("before the prompt", "100.001", time.Now().Add(-heldTTL+expiresIn)))
-	h.adapter.storeInterruptedTask("100.000", &interruptedTask{TaskID: "task-1", AgentRef: "worker", Channel: "C1", ChannelID: "C1"})
+	storeTask(t, h.adapter, "100.000", &interruptedTask{TaskID: "task-1", AgentRef: "worker", Channel: "C1", ChannelID: "C1"})
 
 	h.adapter.kickInbox("C1", "100.000")
 

@@ -196,7 +196,7 @@ func TestSessionStopped_NoRunningTurnSetsActive(t *testing.T) {
 func TestSessionStopped_InterruptedTaskLeavesStatusAlone(t *testing.T) {
 	a, rec := newStopTestAdapter(t)
 
-	a.storeInterruptedTask(stopEventThreadTS, &interruptedTask{
+	storeTask(t, a, stopEventThreadTS, &interruptedTask{
 		TaskID: "task-1", AgentRef: "worker", ChannelID: stopEventChannel, Channel: stopEventChannel,
 	})
 
@@ -208,7 +208,7 @@ func TestSessionStopped_InterruptedTaskLeavesStatusAlone(t *testing.T) {
 		return len(posts)+len(ephemerals)+len(statuses) > 0
 	}, 500*time.Millisecond, 25*time.Millisecond,
 		"a thread waiting on a prompt must be left untouched")
-	require.True(t, a.hasInterruptedTask(stopEventChannel, stopEventThreadTS), "the prompt is still waiting for an answer")
+	require.True(t, a.hasInterruptedTask(t.Context(), stopEventChannel, stopEventThreadTS), "the prompt is still waiting for an answer")
 }
 
 // The button carries the per-thread access rule /stop carries: an onlooker the

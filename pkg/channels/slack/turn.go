@@ -32,7 +32,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	defer done()
 	if ctx.Err() != nil {
 		if task != nil {
-			a.storeInterruptedTask(msg.ThreadID, task)
+			_ = a.storeInterruptedTask(ctx, msg.ThreadID, task)
 		}
 		return ctx.Err()
 	}
@@ -45,7 +45,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 		if !isCorruptSessionErr(err) {
 			return
 		}
-		a.takeInterruptedTask(msg.ChannelID, msg.ThreadID)
+		a.dropInterruptedTask(ctx, msg.ChannelID, msg.ThreadID)
 		a.recoverCorruptSession(ctx, msg, slackChannel)
 	}()
 
@@ -55,7 +55,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// refused when the turn asks for its share.
 	if a.refuseCollaboratorWorkspace(ctx, msg, slackChannel, slackUser) {
 		if task != nil {
-			a.storeInterruptedTask(msg.ThreadID, task)
+			_ = a.storeInterruptedTask(ctx, msg.ThreadID, task)
 		}
 		return nil
 	}
@@ -76,7 +76,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// retry or button click can still resume it.
 	restoreTask := func() {
 		if task != nil {
-			a.storeInterruptedTask(msg.ThreadID, task)
+			_ = a.storeInterruptedTask(ctx, msg.ThreadID, task)
 		}
 	}
 

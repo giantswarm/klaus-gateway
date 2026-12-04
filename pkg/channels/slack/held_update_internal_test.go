@@ -114,3 +114,28 @@ func TestAppendQueued_RetryReportsTheWrittenAttempt(t *testing.T) {
 
 	require.Equal(t, queueDuplicate, a.appendQueued(t.Context(), msg, "C1", "Ev1"))
 }
+
+// storeTask stores task in threadID's row, giving an adapter built without a
+// gateway one with an in-memory store.
+func storeTask(t testing.TB, a *Adapter, threadID string, task *interruptedTask) {
+	t.Helper()
+	if a.gw == nil {
+		a.gw = newMemoryRecorder()
+	}
+	require.NoError(t, a.storeInterruptedTask(t.Context(), threadID, task))
+}
+
+func takeTask(t testing.TB, a *Adapter, slackChannel, threadID string) *interruptedTask {
+	t.Helper()
+	task, err := a.takeInterruptedTask(t.Context(), slackChannel, threadID, "")
+	require.NoError(t, err)
+	return task
+}
+
+func backdateTask(t testing.TB, a *Adapter, slackChannel, threadID string, at time.Time) {
+	t.Helper()
+	require.NoError(t, a.updateHeld(t.Context(), slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		h.Interrupted.StoredAt = at
+		return true
+	}))
+}

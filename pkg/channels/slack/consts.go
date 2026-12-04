@@ -445,6 +445,11 @@ const busyNotice = "Still answering the previous message. Send this one again on
 // could not record the thread, so the turn was not run. Ephemeral, in-thread.
 const storeUnavailableNotice = "The thread state could not be read, so your message was not sent to the agent. Try again in a moment."
 
+// answerStoreUnavailableNotice tells a person who clicked a prompt that the
+// thread's row could not be read or written, so their answer did not reach
+// the agent; the prompt stays as it is.
+const answerStoreUnavailableNotice = "The thread state could not be read, so your answer was not sent to the agent. Try again in a moment."
+
 const tokenErrorNotice = "Your Giant Swarm sign-in could not be refreshed. Try again in a moment. If it keeps failing, mention the bot with `login` to sign in again."
 
 // loginRefreshFailedNotice is shown (ephemerally) before the sign-in prompt

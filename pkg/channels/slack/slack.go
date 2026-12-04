@@ -1559,7 +1559,7 @@ func (a *Adapter) threadGate(ctx context.Context, channelID, threadID string) (a
 	if st.Found && st.Entry.AgentRef != "" {
 		return true, st.Entry.MutedAt != "", false, 0, nil
 	}
-	if a.hasInterruptedTask(channelID, threadID) {
+	if st.Found && a.heldOf(threadID, st.Entry.Held).interrupted(time.Now()) != nil {
 		return true, false, false, 0, nil
 	}
 	return false, false, st.Closed, st.Lifetime, nil
@@ -1910,7 +1910,7 @@ func (a *Adapter) handleSessionStopped(ctx context.Context, inner slackInnerEven
 		return
 	}
 	if !a.stopThread(ctx, inner.Channel, inner.ThreadTS) {
-		if a.hasInterruptedTask(inner.Channel, inner.ThreadTS) {
+		if a.hasInterruptedTask(ctx, inner.Channel, inner.ThreadTS) {
 			a.Logger.Debug("slack: stop button pressed on a thread waiting on a prompt, leaving its status alone",
 				"channel", inner.Channel, "thread", inner.ThreadTS, "user", inner.User)
 			return
@@ -2049,7 +2049,7 @@ func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eve
 		// as above), and so does a mute command, so a repeat or a stranger's is
 		// answered; the word as a caption is no command and is dropped with
 		// the rest.
-		if muted && !a.mentionsBot(ctx, inner.Text) && !a.isMuteCommand(msg) {
+		if muted && !a.mentionsBot(ctx, inner.Text) && !a.isMuteCommand(ctx, msg) {
 			a.Logger.Debug("slack: reply in muted thread ignored", "channel", inner.Channel, "thread", msg.ThreadID)
 			return nil, nil
 		}
@@ -2071,7 +2071,7 @@ func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eve
 	// that leaves the message to the agent (a stop or a mute beside an open
 	// approval) queues it then. bareCommandFor names the messages that keep
 	// the word instead.
-	if bare := a.bareCommandFor(msg); bare != nil {
+	if bare := a.bareCommandFor(ctx, msg); bare != nil {
 		bare.Root = msg.MessageID == msg.ThreadID
 		bare.TS = msg.MessageID
 		return func(ctx context.Context) {
@@ -2273,7 +2273,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 
 	// Resume announcements are once per process; a paused HITL task already
 	// belongs to this process's active conversation state.
-	firstSight := markOnce(&a.seenThreadsMu, &a.seenThreads, slackThreadKey(slackChannel, msg.ThreadID), threadStateTTL) && !a.hasInterruptedTask(msg.ChannelID, msg.ThreadID)
+	firstSight := markOnce(&a.seenThreadsMu, &a.seenThreads, slackThreadKey(slackChannel, msg.ThreadID), threadStateTTL) && !a.hasInterruptedTask(ctx, msg.ChannelID, msg.ThreadID)
 
 	// Access control. The first user to interact becomes the thread initiator and
 	// instructs freely. A different user is gated: authenticate first (unknown
@@ -2407,7 +2407,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	// a generic prompt (or approve an ask_user one with empty answers). Leave
 	// the task pending — peek, not take; the held thread slot keeps it from
 	// being consumed elsewhere — and ask for a text reply instead.
-	if strings.TrimSpace(msg.Text) == "" && a.peekInterruptedTask(msg.ChannelID, msg.ThreadID) != nil {
+	if strings.TrimSpace(msg.Text) == "" && a.hasInterruptedTask(ctx, msg.ChannelID, msg.ThreadID) {
 		if _, err := a.apiClient().postNote(ctx, slackChannel, hitlTextReplyNeededNote, msg.ThreadID); err != nil {
 			a.Logger.Warn("slack: post text-reply-needed note failed", "thread", msg.ThreadID, "error", err)
 		}
@@ -2421,7 +2421,14 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	// the typed reply to a structured HITL decision so the paused tool
 	// confirmation is actually resolved (a plain text reply would leave the
 	// tool call dangling and corrupt the model history).
-	task := a.takeInterruptedTask(msg.ChannelID, msg.ThreadID)
+	task, err := a.takeInterruptedTask(ctx, msg.ChannelID, msg.ThreadID, "")
+	if err != nil {
+		a.Logger.Warn("slack: take of the thread's interrupted task failed, turn not handled", "thread", msg.ThreadID, "user", slackUser, "error", err)
+		if perr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, msg.ThreadID, storeUnavailableNotice); perr != nil {
+			a.Logger.Warn("slack: post store-unavailable notice failed", "user", slackUser, "error", perr)
+		}
+		return nil
+	}
 	if task != nil {
 		msg.TaskID = task.TaskID
 		msg.Decision = answering(task.Prompt, decisionFromText(task.Prompt, msg.Text))
@@ -2970,7 +2977,7 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		cctx, cancel := cleanupCtx()
 		defer cancel()
 		prog.clear(cctx) // drop the working indicator
-		a.storeInterruptedTask(threadID, &interruptedTask{
+		storeErr := a.storeInterruptedTask(cctx, threadID, &interruptedTask{
 			TaskID:     pd.TaskID,
 			AgentRef:   msg.AgentRef,
 			Channel:    slackChannel,
@@ -2980,13 +2987,9 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 			Usage:      w.turnUsage,
 		})
 		promptErr := a.postHitlPrompt(cctx, client, slackChannel, threadID, slackUser, pd)
-		if promptErr == nil {
-			if persistErr := a.writeHeld(ctx, slackChannel, threadID); persistErr == nil {
-				deliverySettled = true
-			} else {
-				a.Logger.Warn("slack: pending prompt not persisted; delivery remains recoverable", "thread", threadID, "task", pd.TaskID, "error", persistErr)
-			}
-		}
+		// The delivery settles once the prompt is posted over a task the row
+		// keeps; otherwise it stays recoverable.
+		deliverySettled = promptErr == nil && storeErr == nil
 		return promptErr
 	}
 	deliverySettled = true

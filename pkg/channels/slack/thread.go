@@ -26,8 +26,6 @@ func userThreadKey(channelID, threadID, user string) userThread {
 type threadState struct {
 	// slot is non-nil while a turn holds the thread's single in-flight slot.
 	slot *turnSlot
-	// pending is the paused input-required task awaiting resume.
-	pending *interruptedTask
 	// idleWaiters are deferred replays, run when the slot frees.
 	idleWaiters []func()
 	// workspace is the open workspace prompt and the messages it holds.
@@ -40,7 +38,7 @@ type threadState struct {
 // empty reports whether the thread carries no live turn state; an empty entry
 // is dropped from the threads map.
 func (st *threadState) empty() bool {
-	return st.slot == nil && st.pending == nil && len(st.idleWaiters) == 0 && st.workspace == nil && len(st.workspaceConnect) == 0
+	return st.slot == nil && len(st.idleWaiters) == 0 && st.workspace == nil && len(st.workspaceConnect) == 0
 }
 
 // turnSlot is the state that lives exactly as long as one turn holds the
@@ -65,7 +63,8 @@ type turn struct {
 	cancel context.CancelFunc
 }
 
-// interruptedTask records the A2A task interrupted at input-required or auth-required for a thread.
+// interruptedTask records a thread's A2A task interrupted at input-required
+// or auth-required on a prompt.
 type interruptedTask struct {
 	TaskID    string
 	AgentRef  string
@@ -257,98 +256,95 @@ func (a *Adapter) registerTurn(ctx context.Context, slackChannel, threadID strin
 	}
 }
 
-// sweptPrompt names a thread whose pending prompt the TTL sweep dropped. Its
-// session is still suspended ("waiting for you") while its buttons now lead
-// nowhere, and no next turn will correct that on a thread nobody answered, so
-// the sweep hands the session back as idle.
-type sweptPrompt struct{ channel, thread string }
+// heldWriteTimeout bounds a write of a thread's held state that must land
+// even when the caller's context is done: an interrupted task put back after
+// a cancelled turn would otherwise be lost.
+const heldWriteTimeout = inboxWriteTimeout
 
-// storeInterruptedTask records a thread's interrupted task.
-// Any existing pending task for that thread is replaced. Abandoned entries are
-// swept opportunistically so the map does not grow for the process lifetime.
-func (a *Adapter) storeInterruptedTask(threadID string, task *interruptedTask) {
-	slackChannel := task.Channel
-	var swept []sweptPrompt
-	a.threadsMu.Lock()
-	st := a.threads[slackThreadKey(slackChannel, threadID)]
-	if st == nil {
-		st = &threadState{}
-		if a.threads == nil {
-			a.threads = make(map[store.Key]*threadState)
-		}
-		a.threads[slackThreadKey(slackChannel, threadID)] = st
-	}
+// storeInterruptedTask writes task as threadID's interrupted task into the
+// thread's row, replacing the one there.
+func (a *Adapter) storeInterruptedTask(ctx context.Context, threadID string, task *interruptedTask) error {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldWriteTimeout)
+	defer cancel()
 	task.storedAt = time.Now()
-	st.pending = task
-	for thread, other := range a.threads {
-		if other.pending != nil && time.Since(other.pending.storedAt) > heldTTL {
-			if other.pending.Channel != "" {
-				swept = append(swept, sweptPrompt{channel: other.pending.Channel, thread: thread.ThreadID})
-			}
-			other.pending = nil
-			if other.empty() {
-				delete(a.threads, thread)
-			}
+	err := a.updateHeld(wctx, task.Channel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		h.Interrupted = &heldTask{Task: *task, StoredAt: task.storedAt}
+		return true
+	})
+	if err != nil {
+		a.Logger.Warn("slack: interrupted task not written; its prompt cannot be answered", "thread", threadID, "task", task.TaskID, "error", err)
+	}
+	return err
+}
+
+// notePromptTS records the message the interrupted task's prompt was posted
+// in. The task is stored before the prompt posts, so this finds it; a task
+// that was taken or replaced meanwhile (another task id) is left alone.
+func (a *Adapter) notePromptTS(ctx context.Context, slackChannel, threadID, taskID, ts string) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldWriteTimeout)
+	defer cancel()
+	err := a.updateHeld(wctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		if h.Interrupted == nil || h.Interrupted.Task.TaskID != taskID {
+			return false
 		}
-	}
-	a.threadsMu.Unlock()
-	a.persistHeld(task.Channel, threadID)
-
-	// Outside the lock: a status call must never run under threadsMu, and it
-	// belongs to no turn, so it goes on the adapter's background context.
-	for _, s := range swept {
-		a.background(func(bg context.Context) {
-			a.setSessionStatus(bg, s.channel, s.thread, sessionActive, "")
-		})
+		h.Interrupted.Task.PromptTS = ts
+		return true
+	})
+	if err != nil {
+		a.Logger.Warn("slack: prompt message not recorded; a typed answer leaves the card as posted", "thread", threadID, "task", taskID, "error", err)
 	}
 }
 
-// notePromptTS records the message the pending task's prompt was posted in.
-// The task is stored before the prompt posts, so this finds it; a task that
-// was taken or replaced meanwhile (another task id) is left alone.
-func (a *Adapter) notePromptTS(slackChannel, threadID, taskID, ts string) {
-	updated := false
-	a.withThread(slackChannel, threadID, func(st *threadState) {
-		if st.pending != nil && st.pending.TaskID == taskID {
-			st.pending.PromptTS = ts
-			updated = true
+// takeInterruptedTask takes threadID's interrupted task out of the thread's
+// row and returns it; nil when there is none, it expired, or taskID is not
+// empty and names another task. Of two processes taking the same task, one
+// gets it.
+func (a *Adapter) takeInterruptedTask(ctx context.Context, slackChannel, threadID, taskID string) (*interruptedTask, error) {
+	now := time.Now()
+	var task *interruptedTask
+	err := a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		task = h.interrupted(now)
+		if h.Interrupted == nil || (task != nil && taskID != "" && task.TaskID != taskID) {
+			task = nil
+			return false
 		}
+		h.Interrupted = nil
+		return true
 	})
-	if updated {
-		a.persistHeld(slackChannel, threadID)
+	if err != nil {
+		return nil, err
+	}
+	return task, nil
+}
+
+// dropInterruptedTask drops threadID's interrupted task, which a deleted
+// Session leaves nobody to resume.
+func (a *Adapter) dropInterruptedTask(ctx context.Context, slackChannel, threadID string) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldWriteTimeout)
+	defer cancel()
+	if _, err := a.takeInterruptedTask(wctx, slackChannel, threadID, ""); err != nil {
+		a.Logger.Warn("slack: interrupted task of a deleted session not dropped", "thread", threadID, "error", err)
 	}
 }
 
-// takeInterruptedTask atomically retrieves and removes a thread's interrupted task.
-// Returns nil when no task is pending.
-func (a *Adapter) takeInterruptedTask(slackChannel, threadID string) *interruptedTask {
-	var task *interruptedTask
-	a.withThread(slackChannel, threadID, func(st *threadState) {
-		task = st.pending
-		st.pending = nil
-	})
-	if task != nil {
-		a.persistHeld(task.Channel, threadID)
+// peekInterruptedTask returns threadID's interrupted task without taking it,
+// or nil when there is none. A caller that relies on the task still being
+// there on a later takeInterruptedTask must hold the thread's turn across
+// both.
+func (a *Adapter) peekInterruptedTask(ctx context.Context, slackChannel, threadID string) (*interruptedTask, error) {
+	h, err := a.readHeld(ctx, slackChannel, threadID)
+	if err != nil {
+		return nil, err
 	}
-	return task
+	return h.interrupted(time.Now()), nil
 }
 
-// hasInterruptedTask reports whether a thread has an interrupted task.
-func (a *Adapter) hasInterruptedTask(slackChannel, threadID string) bool {
-	ok := false
-	a.withThread(slackChannel, threadID, func(st *threadState) {
-		ok = st.pending != nil
-	})
-	return ok
-}
-
-// peekInterruptedTask returns a thread's interrupted task without removing it, or nil
-// when none is pending. A caller that relies on the task still being pending on
-// a later takeInterruptedTask must hold the thread slot across both.
-func (a *Adapter) peekInterruptedTask(slackChannel, threadID string) *interruptedTask {
-	var task *interruptedTask
-	a.withThread(slackChannel, threadID, func(st *threadState) {
-		task = st.pending
-	})
-	return task
+// hasInterruptedTask reports whether threadID has an interrupted task; a row
+// that cannot be read reports none.
+func (a *Adapter) hasInterruptedTask(ctx context.Context, slackChannel, threadID string) bool {
+	task, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
+	if err != nil {
+		a.Logger.Warn("slack: read of the thread's interrupted task failed", "thread", threadID, "error", err)
+	}
+	return task != nil
 }

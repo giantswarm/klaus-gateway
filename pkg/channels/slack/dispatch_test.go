@@ -43,12 +43,12 @@ func TestDispatch_TransientOBOError_PreservesInterruptedTask(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", "agent"))
-	a.storeInterruptedTask("T1", &interruptedTask{TaskID: "task-1", AgentRef: "agent", Channel: "D1", ChannelID: "D1"})
+	storeTask(t, a, "T1", &interruptedTask{TaskID: "task-1", AgentRef: "agent", Channel: "D1", ChannelID: "D1"})
 
 	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", SenderID: "U1", Text: "my answer"}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 
-	require.NotNil(t, a.takeInterruptedTask("D1", "T1"), "transient OBO error must not consume the paused task")
+	require.NotNil(t, takeTask(t, a, "D1", "T1"), "transient OBO error must not consume the paused task")
 }
 
 // A message arriving while another turn holds the thread slot pays the

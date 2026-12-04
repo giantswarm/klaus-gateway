@@ -91,11 +91,11 @@ func (a *Adapter) prepareQueued(ctx context.Context, msg channels.InboundMessage
 func (a *Adapter) appendQueued(ctx context.Context, msg channels.InboundMessage, slackChannel, eventID string) queueOutcome {
 	threadID := msg.ThreadID
 	busy, running := a.turnRunning(slackChannel, threadID), a.queuedRunning(slackThreadKey(slackChannel, threadID))
-	promptAt, prompted := a.promptStoredAt(slackChannel, threadID)
 	now := time.Now()
 	outcome := queueFailed
 	err := a.updateHeld(ctx, slackChannel, threadID, func(e store.Entry, found bool, h *heldState) bool {
 		outcome = queueFailed
+		promptAt, prompted := h.promptStoredAt(now)
 		if (!found || e.AgentRef == "") && !prompted {
 			outcome = queueNoConversation
 			return false
@@ -316,7 +316,6 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 // and the one a previous process turned into the turn the row records in
 // flight: the restart's recovery delivers that one.
 func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string) (next queuedMessage, ok bool, behindUntil time.Time, err error) {
-	promptAt, prompted := a.promptStoredAt(slackChannel, threadID)
 	now := time.Now()
 	var expired, muted []string
 	mutedAt := ""
@@ -325,6 +324,7 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 		if !found {
 			return false
 		}
+		promptAt, prompted := h.promptStoredAt(now)
 		kept := make([]queuedMessage, 0, len(h.Inbox))
 		for _, m := range h.Inbox {
 			switch {
@@ -456,16 +456,13 @@ func (h *heldState) unqueue(messageID string) {
 	h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool { return m.Msg.MessageID == messageID })
 }
 
-// promptStoredAt is when the prompt threadID waits on was stored; ok is false
-// when it waits on none. It reads under the thread lock: a task a failed
-// resume puts back is stored again.
-func (a *Adapter) promptStoredAt(slackChannel, threadID string) (at time.Time, ok bool) {
-	a.withThread(slackChannel, threadID, func(st *threadState) {
-		if pending := st.pending; pending != nil {
-			at, ok = pending.storedAt, true
-		}
-	})
-	return at, ok
+// promptStoredAt is when the prompt the thread waits on was stored; ok is
+// false when it waits on none.
+func (h heldState) promptStoredAt(now time.Time) (at time.Time, ok bool) {
+	if task := h.interrupted(now); task != nil {
+		return task.storedAt, true
+	}
+	return time.Time{}, false
 }
 
 // claimInbox makes the caller threadID's drainer, unless one runs: that one
