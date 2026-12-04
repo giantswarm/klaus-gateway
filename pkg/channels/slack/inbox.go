@@ -2,7 +2,6 @@ package slack
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -95,12 +94,12 @@ func (a *Adapter) appendQueued(ctx context.Context, msg channels.InboundMessage,
 	promptAt, prompted := a.promptStoredAt(slackChannel, threadID)
 	now := time.Now()
 	outcome := queueFailed
-	err := a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+	err := a.updateHeld(ctx, slackChannel, threadID, func(e store.Entry, found bool, h *heldState) bool {
+		outcome = queueFailed
 		if (!found || e.AgentRef == "") && !prompted {
 			outcome = queueNoConversation
 			return false
 		}
-		h := a.heldOf(threadID, e.Held)
 		answers := prompted && !busy
 		waiting := 0
 		for _, m := range h.Inbox {
@@ -120,13 +119,6 @@ func (a *Adapter) appendQueued(ctx context.Context, msg channels.InboundMessage,
 			return false
 		}
 		h.Inbox = append(h.Inbox, queuedMessage{heldMessage: heldMessageOf(msg, slackChannel, now), EventID: eventID})
-		held, err := h.marshal()
-		if err != nil {
-			a.Logger.Warn("slack: encode held thread state failed", "thread", threadID, "error", err)
-			outcome = queueFailed
-			return false
-		}
-		e.Held = held
 		outcome = queueRunsNext
 		if busy || (waiting > 0 && !answers) {
 			outcome = queueWaits
@@ -328,12 +320,11 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 	now := time.Now()
 	var expired, muted []string
 	mutedAt := ""
-	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+	err = a.updateHeld(ctx, slackChannel, threadID, func(e store.Entry, found bool, h *heldState) bool {
 		next, ok, behindUntil, expired, muted, mutedAt = queuedMessage{}, false, time.Time{}, nil, nil, e.MutedAt
 		if !found {
 			return false
 		}
-		h := a.heldOf(threadID, e.Held)
 		kept := make([]queuedMessage, 0, len(h.Inbox))
 		for _, m := range h.Inbox {
 			switch {
@@ -368,12 +359,6 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 			return false
 		}
 		h.Inbox = kept
-		held, err := h.marshal()
-		if err != nil {
-			a.Logger.Warn("slack: encode held thread state failed", "thread", threadID, "error", err)
-			return false
-		}
-		e.Held = held
 		return true
 	})
 	if err != nil {
@@ -439,14 +424,11 @@ func (a *Adapter) unqueueTurn(ctx context.Context, slackChannel, threadID, ts st
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inboxWriteTimeout)
 	defer cancel()
-	err := a.gw.UpdateThreadRecord(wctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+	err := a.updateHeld(wctx, slackChannel, threadID, func(e store.Entry, found bool, h *heldState) bool {
 		if !found || e.TaskID == "" || e.Recovery[recoveryKeyMessage] != ts {
 			return false
 		}
-		if err := removeQueuedInput(e, ts); err != nil {
-			a.Logger.Warn("slack: encode held thread state failed", "thread", threadID, "error", err)
-			return false
-		}
+		h.unqueue(ts)
 		return true
 	})
 	if err != nil {
@@ -454,20 +436,24 @@ func (a *Adapter) unqueueTurn(ctx context.Context, slackChannel, threadID, ts st
 	}
 }
 
+// removeQueuedInput takes the message at messageID out of entry's inbox, in
+// the write of the turn's task record.
 func removeQueuedInput(entry *store.Entry, messageID string) error {
-	var held heldState
-	if len(entry.Held) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(entry.Held, &held); err != nil {
+	held, err := unmarshalHeld(entry.Held)
+	if err != nil {
 		return err
 	}
-	held.Inbox = slices.DeleteFunc(held.Inbox, func(message queuedMessage) bool { return message.Msg.MessageID == messageID })
+	held.unqueue(messageID)
 	raw, err := held.marshal()
 	if err == nil {
 		entry.Held = raw
 	}
 	return err
+}
+
+// unqueue takes the message at messageID out of h's inbox.
+func (h *heldState) unqueue(messageID string) {
+	h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool { return m.Msg.MessageID == messageID })
 }
 
 // promptStoredAt is when the prompt threadID waits on was stored; ok is false

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 
@@ -26,17 +27,21 @@ import (
 // inbox (Inbox, inbox.go) is the exception: the row is its only copy, written
 // before Slack is answered, and every write of the rest keeps it.
 type heldState struct {
-	AwaitingLink   map[string][]heldMessage `json:"login,omitempty"`
-	AwaitingAccess map[string][]heldMessage `json:"access,omitempty"`
-	Interrupted    *heldTask                `json:"pending,omitempty"`
+	AwaitingLink   parkedBySender `json:"login,omitempty"`
+	AwaitingAccess parkedBySender `json:"access,omitempty"`
+	Interrupted    *heldTask      `json:"pending,omitempty"`
 	// AwaitingWorkspace keeps its messages in arrival order, the thread's first one
 	// first.
-	AwaitingWorkspace       *workspaceChoice         `json:"workspace,omitempty"`
-	AwaitingWorkspaceReader map[string][]heldMessage `json:"workspace_connect,omitempty"`
+	AwaitingWorkspace       *workspaceChoice `json:"workspace,omitempty"`
+	AwaitingWorkspaceReader parkedBySender   `json:"workspace_connect,omitempty"`
 	// Inbox keeps the messages that wait for the thread's turn, in arrival
 	// order.
 	Inbox []queuedMessage `json:"inbox,omitempty"`
 }
+
+// parkedBySender is a held section's parked messages by sender, each sender's
+// in arrival order.
+type parkedBySender map[string][]heldMessage
 
 // heldMessage is a parked message as the row keeps it.
 type heldMessage struct {
@@ -56,17 +61,65 @@ func (h heldState) empty() bool {
 }
 
 // heldOf decodes a row's held state; one that does not decode reads as empty,
-// as restoreHeld drops it.
+// and the next write of the row replaces it.
 func (a *Adapter) heldOf(threadID string, raw json.RawMessage) heldState {
-	var h heldState
-	if len(raw) == 0 {
-		return h
-	}
-	if err := json.Unmarshal(raw, &h); err != nil {
+	h, err := unmarshalHeld(raw)
+	if err != nil {
 		a.Logger.Warn("slack: held thread state unreadable, dropped", "thread", threadID, "error", err)
 		return heldState{}
 	}
 	return h
+}
+
+// unmarshalHeld decodes a row's held state; the counterpart of marshal.
+func unmarshalHeld(raw json.RawMessage) (heldState, error) {
+	var h heldState
+	if len(raw) == 0 {
+		return h, nil
+	}
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return heldState{}, err
+	}
+	return h, nil
+}
+
+// readHeld reads threadID's held state from its row.
+func (a *Adapter) readHeld(ctx context.Context, slackChannel, threadID string) (heldState, error) {
+	e, found, err := a.gw.ThreadRecord(ctx, ChannelName, slackChannel, threadID)
+	if err != nil || !found {
+		return heldState{}, err
+	}
+	return a.heldOf(threadID, e.Held), nil
+}
+
+// updateHeld changes threadID's held state in one write of its row. change
+// reads the row e and changes h only, reporting whether it changed it; it may
+// run more than once (store.Store.Update), so whatever it reports to its
+// caller is reset at its start. The row is written only when the encoded held
+// state differs from the row's.
+func (a *Adapter) updateHeld(ctx context.Context, slackChannel, threadID string, change func(e store.Entry, found bool, h *heldState) bool) error {
+	var encodeErr error
+	err := a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+		encodeErr = nil
+		h := a.heldOf(threadID, e.Held)
+		if !change(*e, found, &h) {
+			return false
+		}
+		held, err := h.marshal()
+		if err != nil {
+			encodeErr = fmt.Errorf("encode held thread state: %w", err)
+			return false
+		}
+		if bytes.Equal(held, e.Held) {
+			return false
+		}
+		e.Held = held
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	return encodeErr
 }
 
 // marshal encodes h for the row; nil when it holds nothing, so the row drops
@@ -184,21 +237,13 @@ func (a *Adapter) writeHeld(ctx context.Context, slackChannel, threadID string) 
 // writeHeldKeeping is writeHeld that keeps of the row's inbox only the
 // messages keep keeps: nil keeps them all.
 func (a *Adapter) writeHeldKeeping(ctx context.Context, slackChannel, threadID string, keep func(queuedMessage) bool) error {
-	return a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, _ bool) bool {
-		h := a.heldSnapshot(slackChannel, threadID)
-		h.Inbox = a.heldOf(threadID, e.Held).Inbox
+	return a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		inbox := h.Inbox
+		*h = a.heldSnapshot(slackChannel, threadID)
+		h.Inbox = inbox
 		if keep != nil {
-			h.Inbox = slices.DeleteFunc(h.Inbox, func(m queuedMessage) bool { return !keep(m) })
+			h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool { return !keep(m) })
 		}
-		held, err := h.marshal()
-		if err != nil {
-			a.Logger.Warn("slack: encode held thread state failed", "thread", threadID, "error", err)
-			return false
-		}
-		if bytes.Equal(held, e.Held) {
-			return false
-		}
-		e.Held = held
 		return true
 	})
 }
@@ -240,8 +285,8 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 		if len(row.Entry.Held) == 0 {
 			continue
 		}
-		var h heldState
-		if err := json.Unmarshal(row.Entry.Held, &h); err != nil {
+		h, err := unmarshalHeld(row.Entry.Held)
+		if err != nil {
 			a.Logger.Warn("slack: held thread state unreadable, dropped", "thread", row.Key.ThreadID, "error", err)
 			continue
 		}

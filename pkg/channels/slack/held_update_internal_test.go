@@ -1,0 +1,116 @@
+package slack
+
+import (
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/stretchr/testify/require"
+
+	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/storetest"
+)
+
+func heldStores(t *testing.T) map[string]func(t *testing.T) store.Store {
+	t.Helper()
+	return map[string]func(t *testing.T) store.Store{
+		"memory": func(*testing.T) store.Store { return memory.New() },
+		"valkey": func(t *testing.T) store.Store { return newValkeyStore(t, miniredis.RunT(t).Addr()) },
+	}
+}
+
+func newHeldAdapter(t *testing.T, routes store.Store) *Adapter {
+	t.Helper()
+	a, _ := newTestAdapter(t)
+	a.gw = &channels.Facade{Routes: routes, ThreadTTL: channels.DefaultThreadTTL}
+	require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "C1", "T1", func(e *store.Entry, _ bool) bool {
+		e.Initiator, e.AgentRef = "U1", "test-agent"
+		return true
+	}))
+	return a
+}
+
+func parkedMessage(sender, ts string) heldMessage {
+	return heldMessageOf(channels.InboundMessage{SenderID: sender, MessageID: ts, ThreadID: "T1", ChannelID: "C1"}, "C1", time.Now())
+}
+
+// Two writers changing different sections of a thread's held state both
+// land: neither rewrites what the other wrote.
+func TestUpdateHeld_KeepsTheSectionsItDoesNotChange(t *testing.T) {
+	for name, newStore := range heldStores(t) {
+		t.Run(name, func(t *testing.T) {
+			a := newHeldAdapter(t, newStore(t))
+			ctx := t.Context()
+
+			require.NoError(t, a.updateHeld(ctx, "C1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
+				h.AwaitingAccess = parkedBySender{"U2": {parkedMessage("U2", "100.1")}}
+				return true
+			}))
+			require.NoError(t, a.updateHeld(ctx, "C1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
+				h.Inbox = append(h.Inbox, queuedMessage{heldMessage: parkedMessage("U1", "100.2")})
+				return true
+			}))
+
+			h, err := a.readHeld(ctx, "C1", "T1")
+			require.NoError(t, err)
+			require.Len(t, h.AwaitingAccess["U2"], 1)
+			require.Len(t, h.Inbox, 1)
+		})
+	}
+}
+
+// A change that leaves the held state as it was writes nothing, so the row's
+// lifetime is not refreshed by a no-op.
+func TestUpdateHeld_UnchangedStateWritesNothing(t *testing.T) {
+	routes := memory.New()
+	a := newHeldAdapter(t, routes)
+	ctx := t.Context()
+	before, _, err := routes.Get(ctx, slackThreadKey("C1", "T1"))
+	require.NoError(t, err)
+
+	require.NoError(t, a.updateHeld(ctx, "C1", "T1", func(store.Entry, bool, *heldState) bool { return true }))
+
+	after, _, err := routes.Get(ctx, slackThreadKey("C1", "T1"))
+	require.NoError(t, err)
+	require.Equal(t, before.LastSeen, after.LastSeen)
+}
+
+// A write that loses its compare-and-set to another process's runs again on
+// what that process left: the other process's parked message stays.
+func TestUpdateHeld_RetryKeepsTheOtherWritersChange(t *testing.T) {
+	routes := storetest.NewConflictOnceStore(memory.New())
+	a := newHeldAdapter(t, routes)
+	ctx := t.Context()
+	routes.Arm(func(e *store.Entry, _ bool) bool {
+		h := heldState{AwaitingLink: parkedBySender{"U3": {parkedMessage("U3", "100.3")}}}
+		e.Held, _ = h.marshal()
+		return true
+	})
+
+	require.NoError(t, a.updateHeld(ctx, "C1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
+		h.Inbox = append(h.Inbox, queuedMessage{heldMessage: parkedMessage("U1", "100.4")})
+		return true
+	}))
+
+	h, err := a.readHeld(ctx, "C1", "T1")
+	require.NoError(t, err)
+	require.Len(t, h.AwaitingLink["U3"], 1)
+	require.Len(t, h.Inbox, 1)
+}
+
+// What a change reports comes from the attempt that was written: a message
+// another process queued meanwhile makes this one's append a duplicate.
+func TestAppendQueued_RetryReportsTheWrittenAttempt(t *testing.T) {
+	routes := storetest.NewConflictOnceStore(memory.New())
+	a := newHeldAdapter(t, routes)
+	msg := channels.InboundMessage{SenderID: "U1", MessageID: "100.5", ThreadID: "T1", ChannelID: "C1"}
+	routes.Arm(func(e *store.Entry, _ bool) bool {
+		h := heldState{Inbox: []queuedMessage{{heldMessage: heldMessageOf(msg, "C1", time.Now())}}}
+		e.Held, _ = h.marshal()
+		return true
+	})
+
+	require.Equal(t, queueDuplicate, a.appendQueued(t.Context(), msg, "C1", "Ev1"))
+}
