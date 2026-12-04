@@ -368,7 +368,7 @@ func TestParkUntilLinked_TriggerFollowsTheMessage(t *testing.T) {
 		t.Run(tc.text, func(t *testing.T) {
 			a, srv := newTestAdapter(t)
 			a.OBO = deadLinkOBO{}
-			a.parkUntilLinked(t.Context(), channels.InboundMessage{ThreadID: "T1", Text: tc.text}, "C1", "U1")
+			require.ErrorIs(t, a.parkUntilLinked(t.Context(), channels.InboundMessage{ThreadID: "T1", Text: tc.text}, "C1", "U1"), errInputMoved)
 			srv.mu.Lock()
 			defer srv.mu.Unlock()
 			require.Len(t, srv.ephemeralTexts, 1)
