@@ -365,7 +365,7 @@ func TestRestart_PausedPromptAnswersAfterRestart(t *testing.T) {
 	a2.Open()
 	a2.WaitHeldRestored()
 
-	sendInteraction(t, srv2, "hitl_approve", "400.000")
+	clickPosted(t, srv2, fake, "hitl_approve", "400.000")
 	require.Eventually(t, func() bool { return gw2.dispatchCount() == 1 },
 		flowWait, 20*time.Millisecond, "the click resumes the paused task")
 	mu.Lock()

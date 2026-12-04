@@ -411,9 +411,9 @@ func queueBehindPrompt(t *testing.T, n int) (*fakeSlackAPI, *stubGateway, func()
 // turn then pauses on: its sender never saw the card. It waits until the card
 // is answered, here by a click, and runs after the turn the click resumes.
 func TestQueue_MessageWaitsBehindAPromptItPredates(t *testing.T) {
-	_, gw, dispatched, srv := queueBehindPrompt(t, 1)
+	fake, gw, dispatched, srv := queueBehindPrompt(t, 1)
 
-	sendInteraction(t, srv, "hitl_approve", "900.000")
+	clickPosted(t, srv, fake, "hitl_approve", "900.000")
 	require.Eventually(t, func() bool { return gw.dispatchCount() == 3 }, flowWait, 20*time.Millisecond,
 		"the queued message runs after the resumed turn")
 	got := dispatched()

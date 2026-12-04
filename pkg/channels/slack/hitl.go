@@ -180,11 +180,17 @@ func (a *Adapter) postHitlPrompt(ctx context.Context, client *slackAPIClient, sl
 
 	// Generic tool approval → the approval card, recorded on the pending task
 	// like a question, so a typed approve or deny rewrites it as a click does.
+	// An interruption with no structured prompt (p nil) gets the card too, and
+	// has no request to bind its controls to.
+	requestID := ""
+	if p != nil {
+		requestID = p.RequestID
+	}
 	card := approvalCard(p, pd.Content)
 	initiator := a.accessPolicy().Initiator(ctx, slackChannel, threadID)
-	ts, err := client.postApprovalPrompt(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, card, initiator)
+	ts, err := client.postApprovalPrompt(ctx, slackChannel, threadID, pd.TaskID, requestID, card, initiator)
 	if err == nil {
-		a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, p.RequestID, ts)
+		a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, requestID, ts)
 		return nil
 	}
 	a.Logger.Warn("slack: approval prompt failed, falling back to text", "thread", threadID, "error", err)
