@@ -2,10 +2,12 @@ package slack
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
@@ -101,11 +103,11 @@ func (w *batchedWriter) noteDelivered(ctx context.Context) {
 // nothing a later process could resubscribe to, and the facade drops the
 // record with the task. Best effort, bounded, and detached from the turn's
 // cancellation: the shutdown's last flush is the write that matters most.
-func (a *Adapter) recordDelivered(ctx context.Context, slackChannel, threadID string, d store.Delivered) {
+func (a *Adapter) recordDelivered(ctx context.Context, slackChannel, threadID, taskID string, d store.Delivered) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveredWriteTimeout)
 	defer cancel()
 	err := a.gw.UpdateThreadRecord(wctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
-		if !found || e.TaskID == "" {
+		if !found || taskID == "" || e.TaskID != taskID || errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
 			return false
 		}
 		e.Delivered = d

@@ -95,6 +95,8 @@ type Store struct {
 	// dedupPrefix namespaces the delivery deduplication keys, derived from KeyPrefix
 	// as reviewPrefix is, with "dedup:".
 	dedupPrefix string
+	// locker takes the locks of processes sharing the server (Locker).
+	locker *Locker
 
 	connectionGate chan struct{}
 	client         valkeygo.Client
@@ -125,6 +127,7 @@ func New(opts Options) (*Store, error) {
 		opts:           opts,
 		reviewPrefix:   base + reviewSuffix,
 		dedupPrefix:    base + dedupSuffix,
+		locker:         newLocker(opts, base+lockSuffix),
 	}, nil
 }
 
@@ -432,6 +435,7 @@ func (s *Store) Close() error {
 	s.connectionGate <- struct{}{}
 	defer func() { <-s.connectionGate }()
 	s.closed = true
+	s.locker.Close()
 	if s.client != nil {
 		s.client.Close()
 		s.client = nil
@@ -487,18 +491,21 @@ func (s *Store) conn(ctx context.Context) (valkeygo.Client, error) {
 	}
 }
 
-func (s *Store) newClient() (valkeygo.Client, error) {
-	c, err := valkeygo.NewClient(valkeygo.ClientOption{
-		InitAddress:      []string{s.opts.URL},
-		Username:         s.opts.Username,
-		Password:         s.opts.Password,
-		SelectDB:         s.opts.DB,
-		TLSConfig:        s.opts.TLS,
+// clientOption is how every client of opts' server connects: the store's and
+// the Locker's.
+func (opts Options) clientOption() valkeygo.ClientOption {
+	return valkeygo.ClientOption{
+		InitAddress:      []string{opts.URL},
+		Username:         opts.Username,
+		Password:         opts.Password,
+		SelectDB:         opts.DB,
+		TLSConfig:        opts.TLS,
 		ClientName:       "klaus-gateway",
-		Dialer:           net.Dialer{Timeout: s.opts.Timeout},
-		ConnWriteTimeout: s.opts.Timeout,
-		// The store issues plain commands; no client-side cache, no cluster
-		// probe, and no retry that would stretch an outage past the timeout.
+		Dialer:           net.Dialer{Timeout: opts.Timeout},
+		ConnWriteTimeout: opts.Timeout,
+		// Plain commands only: no client-side cache (CLIENT TRACKING, which
+		// the server's ACL may not grant), no cluster probe, and no retry
+		// that would stretch an outage past the timeout.
 		DisableCache: true,
 		DisableRetry: true,
 		// One connection: PING and every keyed command share it, so the
@@ -508,7 +515,11 @@ func (s *Store) newClient() (valkeygo.Client, error) {
 		// commands per turn and needs no multiplexing.
 		PipelineMultiplex: -1,
 		ForceSingleClient: true,
-	})
+	}
+}
+
+func (s *Store) newClient() (valkeygo.Client, error) {
+	c, err := valkeygo.NewClient(s.opts.clientOption())
 	if err != nil {
 		if c != nil {
 			c.Close()

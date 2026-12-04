@@ -155,6 +155,10 @@ or `helm/`. Add a line when a review finds a new one.
   adapter's memory keeps the row's `inbox`, and an inbox write keeps the rest of the row's `held`
   as it is: the inbox is written before Slack is answered, also before the start-up restore has
   read the row back (#528).
+- **Mute cleanup keeps messages newer than the mute command.** The confirmation can be
+  followed immediately by a new mention while cleanup still runs. Sign-in, consent and inbox
+  queues compare each message timestamp with the command's timestamp; newer input survives,
+  and the current inbox turn keeps its slot (#668).
 - **Delivery deduplication records acceptance, not execution.** The `event_id` and the
   message's (channel, ts) are reserved as `store.DedupRecord` entries for 5 s. Successful
   preparation before acknowledgement sets `Accepted` and retains the keys for two hours,
@@ -167,11 +171,30 @@ or `helm/`. Add a line when a review finds a new one.
   deduplication for that delivery with a warning; durable inbox insertion must still succeed.
   This is best-effort deduplication: an outage, expired reservation or crash between an
   acknowledgement and its command's execution can still duplicate or lose that command (#649).
-- **The Slack chart runs one replica with Recreate.** Turn ownership and prompts remain
+- **A thread's turn is held through its turn lock on Valkey.** Taking a thread's turn takes the
+  lock `turn:<routing key>` (valkeylock under `klaus-gateway:lock:`, 5 s validity, extended every
+  2.5 s) along with the process's own slot; a lock another process holds is a busy thread. A lost
+  lock ends this process's stream with `channels.ErrTurnLockLost` and leaves the task running and
+  its record in place, as a shutdown does. Task registration cannot replace another task,
+  and delivery writes and completion acknowledgements match the task ID. A terminal event
+  buffered by the facade does not acknowledge Slack delivery: the record stays until the
+  adapter flushes the reply or posts its pending prompt. Recovery refreshes the task and its
+  delivery cursor after acquiring the lock. Every 15 s a process attempts to recover the
+  recorded turns whose lock no process holds. A `stop` or `mute` for a turn another process holds
+  calls A2A `CancelTask` as the person the turn runs for, checking that the response confirms
+  `canceled`; it needs their link on every
+  process: the `secret` link store. The lock is judged against each pod's clock: pods whose clocks
+  drift apart by more than its validity can both hold a thread. This is a lease-based lock,
+  without fencing: a paused process or an in-flight Slack request can outlast ownership,
+  and a Valkey failover that loses lock keys can admit two holders. Slack delivery and the
+  cursor write are separate operations, so exactly-once delivery is not guaranteed. Memory and bolt serve one
+  process, whose slot is the lock (#647).
+- **The Slack chart runs one replica with Recreate.** Prompts remain
   process-local. Inboxes drain after restoration; overlapping gateways are unsupported.
   Valkey `Store.Update` uses
-  compare-and-set to preserve concurrent row changes, but does not grant turn ownership.
-  A turn lease is required before multiple Slack replicas are safe (#647). State that stays
+  compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
+  Held prompts in the row (#648) and URL elicitation prompts in the row (#650) are required before
+  multiple Slack replicas are safe (#651). State that stays
   per pod on purpose, because losing it costs a repeated notice or a cache miss: sign-in card
   anchors (`signInPrompted`, `signInDMs`, `signInNotices`, `sessionConnects`), open
   authorization modals, usage totals, the inspect tool logs, Session titles, the once-per-window

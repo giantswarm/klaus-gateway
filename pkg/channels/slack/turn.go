@@ -47,6 +47,14 @@ type turnHooks struct {
 // turn's agent was chosen (the agentSource* constants) on the turn_dispatch
 // record.
 func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slackChannel, triggerTS, initiator string, task *pendingTask, agentSource string, hooks turnHooks) (err error) {
+	ctx, done := a.registerTurn(ctx, msg.ChannelID, msg.ThreadID)
+	defer done()
+	if ctx.Err() != nil {
+		if task != nil {
+			a.storePendingTask(msg.ThreadID, task)
+		}
+		return ctx.Err()
+	}
 	// Subject is rewritten to the resolved email below; the raw ID keys access
 	// control and progress surfaces throughout.
 	slackUser := msg.Subject
@@ -100,12 +108,9 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 		}
 	}
 
-	turnCtx, done := a.registerTurn(ctx, msg.ChannelID, msg.ThreadID)
-	defer done()
-
 	a.logTurnDispatch(ctx, msg, slackUser, task != nil, agentSource)
 
-	deltas, err := a.gw.SendCompletion(turnCtx, msg)
+	deltas, err := a.gw.SendCompletion(ctx, msg)
 	if errors.Is(err, channels.ErrNoPendingPrompt) {
 		// Not a failure: the prompt was answered elsewhere (another surface on
 		// the same task), so this answer has nothing to resume and the taken
@@ -147,7 +152,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	if task != nil {
 		carried = task.Usage
 	}
-	return a.streamResponse(turnCtx, a.agentClient(pkga2a.WithForwardedToken(ctx, msg.BearerToken), msg.AgentRef), deltas, msg, slackUser, slackChannel, msg.ThreadID, triggerTS, initiator, carried, store.Delivered{}, approvedCalls(task, msg.Decision))
+	return a.streamResponse(ctx, a.agentClient(pkga2a.WithForwardedToken(ctx, msg.BearerToken), msg.AgentRef), deltas, msg, slackUser, slackChannel, msg.ThreadID, triggerTS, initiator, carried, store.Delivered{}, approvedCalls(task, msg.Decision))
 }
 
 // approvedCalls returns the tool calls a decision approves, which run in the

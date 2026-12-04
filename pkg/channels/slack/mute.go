@@ -101,7 +101,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// muted beside it (the question still takes its answer, or a mention),
 	// and a click that takes the approval before dispatch does leaves "mute"
 	// to reach the agent as text, which keeps the mute.
-	stopped := a.stopThread(slackChannel, threadID)
+	stopped := a.stopThread(ctx, slackChannel, threadID)
 	task := a.peekPendingTask(slackChannel, threadID)
 	rejects := !stopped && task != nil && task.Prompt != nil && !task.Prompt.IsAskUser()
 	a.Logger.Info("slack: thread muted", "record", "thread_muted", "channel_id", slackChannel, "thread", threadID,
@@ -114,7 +114,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	default:
 		note(muteNotice)
 	}
-	for _, sender := range a.dropParked(ctx, slackChannel, threadID) {
+	for _, sender := range a.dropParked(ctx, slackChannel, threadID, ts) {
 		a.tellParkedDropped(ctx, slackChannel, threadID, mutedAt, sender)
 	}
 	return !rejects
@@ -134,8 +134,8 @@ func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID,
 	}
 }
 
-// dropParked removes the messages parked in threadID, for consent and for
-// sign-in, from the process and from the thread's row, and the messages
+// dropParked removes messages at or before cutoffTS parked in threadID for
+// consent or sign-in, from the process and from the thread's row, and messages
 // queued in its inbox but the one whose turn runs, and returns their senders,
 // each once. It runs after the mute's note, since it waits for the
 // restore of the held state first: a drop before it would leave the row's
@@ -144,7 +144,7 @@ func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID,
 // not leave them there. A sign-in or an Allow that took its messages before
 // the drop replays them through replayDispatch, which drops each one written
 // before the mute (droppedByMute).
-func (a *Adapter) dropParked(ctx context.Context, slackChannel, threadID string) []string {
+func (a *Adapter) dropParked(ctx context.Context, slackChannel, threadID, cutoffTS string) []string {
 	if ch := a.heldRestored.Load(); ch != nil {
 		select {
 		case <-*ch:
@@ -157,30 +157,50 @@ func (a *Adapter) dropParked(ctx context.Context, slackChannel, threadID string)
 
 	a.pendingLoginMu.Lock()
 	for user, threads := range a.pendingLogin {
-		if len(threads[slackThreadKey(slackChannel, threadID)]) == 0 {
-			continue
+		key := slackThreadKey(slackChannel, threadID)
+		remaining := slices.DeleteFunc(threads[key], func(message *pendingLoginReq) bool {
+			if tsAfter(message.msg.MessageID, cutoffTS) {
+				return false
+			}
+			senders[user] = true
+			return true
+		})
+		if len(remaining) == 0 {
+			delete(threads, key)
+		} else {
+			threads[key] = remaining
 		}
-		delete(threads, slackThreadKey(slackChannel, threadID))
 		if len(threads) == 0 {
 			delete(a.pendingLogin, user)
 		}
-		senders[user] = true
 	}
 	a.pendingLoginMu.Unlock()
 
 	a.pendingAccessMu.Lock()
-	for user, queue := range a.pendingAccess[slackThreadKey(slackChannel, threadID)] {
-		if len(queue) > 0 {
+	key := slackThreadKey(slackChannel, threadID)
+	for user, queue := range a.pendingAccess[key] {
+		remaining := slices.DeleteFunc(queue, func(message *pendingAccessReq) bool {
+			if tsAfter(message.msg.MessageID, cutoffTS) {
+				return false
+			}
 			senders[user] = true
+			return true
+		})
+		if len(remaining) == 0 {
+			delete(a.pendingAccess[key], user)
+		} else {
+			a.pendingAccess[key][user] = remaining
 		}
 	}
-	delete(a.pendingAccess, slackThreadKey(slackChannel, threadID))
+	if len(a.pendingAccess[key]) == 0 {
+		delete(a.pendingAccess, key)
+	}
 	a.pendingAccessMu.Unlock()
 
 	running := a.queuedRunning(slackThreadKey(slackChannel, threadID))
 	queued := map[string]bool{}
 	err := a.writeHeldKeeping(ctx, slackChannel, threadID, func(m queuedMessage) bool {
-		if m.Msg.MessageID == running {
+		if (running != "" && m.Msg.MessageID == running) || tsAfter(m.Msg.MessageID, cutoffTS) {
 			return true
 		}
 		queued[m.Msg.Subject] = true

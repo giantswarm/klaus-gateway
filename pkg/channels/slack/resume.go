@@ -117,6 +117,9 @@ func (a *Adapter) Open() {
 	a.heldRestored.Store(&restored)
 	a.background(a.restoreHeld)
 	a.background(a.recoverTurns)
+	if a.Locker != nil {
+		a.background(a.takeOverTurns)
+	}
 	if a.socketMode != nil {
 		a.background(a.socketMode.run)
 	}
@@ -153,14 +156,11 @@ func (a *Adapter) recoverTurns(ctx context.Context) {
 // notice promised an automatic post this process could not make.
 func (a *Adapter) recoverTurn(ctx context.Context, turn channels.InFlightTurn) {
 	for again := recoverBackoff(); ; {
-		token, outcome := a.recoveryToken(ctx, turn.Msg.Resume[resumeKeyUser], "")
-		if outcome == recoverDone {
-			if !a.acquireThread(turn.Msg.ChannelID, turn.Msg.ThreadID) {
-				return // another turn holds the thread; the reply path delivers
-			}
-			outcome = a.deliverInFlight(ctx, turn, token)
-			a.releaseThread(turn.Msg.ChannelID, turn.Msg.ThreadID)
+		if !a.acquireThread(ctx, turn.Msg.ChannelID, turn.Msg.ThreadID) {
+			return
 		}
+		outcome := a.deliverInFlight(ctx, turn)
+		a.releaseThread(turn.Msg.ChannelID, turn.Msg.ThreadID)
 		switch {
 		case outcome == recoverDone || ctx.Err() != nil:
 			return
@@ -190,49 +190,35 @@ func (a *Adapter) postResumeOnReplyNote(ctx context.Context, turn channels.InFli
 // deliverLeftoverTurn delivers the result of a turn a previous process left
 // running on msg's thread, when the record of one exists, before the reply
 // that found it is handled. The caller holds the thread's slot; the delivery
-// runs under the recorded user's identity when their token can be minted, and
-// under the reply's otherwise. Best effort: a failure leaves the record for a
-// later reply.
-func (a *Adapter) deliverLeftoverTurn(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) {
+// runs under the recorded user's identity. A failure leaves the record and
+// queued input pending for a later attempt.
+func (a *Adapter) deliverLeftoverTurn(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) recoverOutcome {
 	lctx, cancel := context.WithTimeout(ctx, recoverLookupTimeout)
 	turn, found, err := a.gw.InFlightTurn(lctx, msg)
 	cancel()
 	if err != nil {
 		a.Logger.Warn("slack: lookup of a turn left running on the thread failed", "thread", msg.ThreadID, "error", err)
-		return
+		return recoverRetry
 	}
 	if !found {
-		return
+		return recoverDone
 	}
-	token, outcome := a.recoveryToken(ctx, turn.Msg.Resume[resumeKeyUser], msg.BearerToken)
-	if outcome != recoverDone {
-		return
-	}
-	a.deliverInFlight(ctx, turn, token)
+	return a.deliverInFlight(ctx, turn)
 }
 
 // recoveryToken is the token a left-running turn's delivery runs under: the
-// recorded user's, minted afresh; fallback (a reply's own token) when they are
-// signed out or the mint fails. Without account linking there is no token to
-// mint and fallback is what there is. A signed-out user with no fallback is a
-// skip (their next reply carries a token); a failed mint with no fallback may
-// clear and is a retry.
-func (a *Adapter) recoveryToken(ctx context.Context, slackUser, fallback string) (string, recoverOutcome) {
+// recorded user's, minted afresh. An unavailable identity leaves the task pending.
+func (a *Adapter) recoveryToken(ctx context.Context, slackUser string) (string, recoverOutcome) {
 	if a.OBO == nil {
-		return fallback, recoverDone
+		return "", recoverDone
 	}
 	if slackUser == "" {
-		if fallback == "" {
-			return "", recoverSkip
-		}
-		return fallback, recoverDone
+		return "", recoverSkip
 	}
 	token, err := a.OBO.TokenFor(ctx, slackUser)
 	switch {
 	case err == nil:
 		return token, recoverDone
-	case fallback != "":
-		return fallback, recoverDone
 	case errors.Is(err, musterlink.ErrNotLinked):
 		a.Logger.Info("slack: user of a turn left running is signed out; delivered on their next reply", "user", slackUser)
 		return "", recoverSkip
@@ -250,14 +236,38 @@ func (a *Adapter) recoveryToken(ctx context.Context, slackUser, fallback string)
 // (turn.Delivered). The caller holds the thread's slot. The thread is marked
 // active under the recorded user, so plain replies into it are served again
 // after the restart.
-func (a *Adapter) deliverInFlight(ctx context.Context, turn channels.InFlightTurn, token string) recoverOutcome {
+func (a *Adapter) deliverInFlight(ctx context.Context, turn channels.InFlightTurn) recoverOutcome {
+	ctx, done := a.registerTurn(ctx, turn.Msg.ChannelID, turn.Msg.ThreadID)
+	defer done()
+	if a.waitHeldRestored(ctx) != nil {
+		if channels.PreserveTurnRecord(ctx) {
+			return recoverRetry
+		}
+		return recoverSkip
+	}
+	lookupContext, cancelLookup := context.WithTimeout(ctx, recoverLookupTimeout)
+	current, found, lookupErr := a.gw.InFlightTurn(lookupContext, turn.Msg)
+	cancelLookup()
+	if lookupErr != nil {
+		a.Logger.Warn("slack: refresh of the recorded turn failed", "thread", turn.Msg.ThreadID, "error", lookupErr)
+		return recoverRetry
+	}
+	if !found || current.TaskID != turn.TaskID {
+		return recoverDone
+	}
+	turn = current
 	slackUser := turn.Msg.Resume[resumeKeyUser]
+	token, outcome := a.recoveryToken(ctx, slackUser)
+	if outcome != recoverDone {
+		return outcome
+	}
 	triggerTS := turn.Msg.Resume[resumeKeyMessage]
 	slackChannel := turn.Msg.ChannelID
 	threadID := turn.Msg.ThreadID
 	msg := turn.Msg
 	msg.Subject = slackUser
 	msg.BearerToken = token
+	msg.TaskID = turn.TaskID
 	msg.MessageID = triggerTS
 	a.unqueueTurn(ctx, slackChannel, threadID, triggerTS)
 	var initiator string
@@ -268,13 +278,12 @@ func (a *Adapter) deliverInFlight(ctx context.Context, turn channels.InFlightTur
 		a.applySessionOwner(ctx, &msg, threadID, slackUser)
 	}
 
-	turnCtx, done := a.registerTurn(ctx, slackChannel, threadID)
-	defer done()
-
 	client := a.agentClient(pkga2a.WithForwardedToken(ctx, token), msg.AgentRef)
-	deltas, err := a.gw.ResumeTurn(turnCtx, msg, turn.TaskID)
+	deltas, err := a.gw.ResumeTurn(ctx, msg, turn.TaskID)
 	if err != nil {
 		switch {
+		case channels.PreserveTurnRecord(ctx):
+			return recoverRetry
 		case ctx.Err() != nil:
 			return recoverSkip
 		case errors.Is(err, a2apkg.ErrTaskNotFound), pkga2a.IsNotFound(err):
@@ -290,7 +299,10 @@ func (a *Adapter) deliverInFlight(ctx context.Context, turn channels.InFlightTur
 		"record", "turn_resume", "agent", msg.AgentRef, "slack_user", slackUser,
 		"channel_id", msg.ChannelID, "thread_id", threadID, "task_id", turn.TaskID,
 		"delivered_text_len", turn.Delivered.TextLen)
-	err = a.streamResponse(turnCtx, client, deltas, msg, slackUser, slackChannel, threadID, triggerTS, initiator, channels.TurnUsage{}, turn.Delivered, nil)
+	err = a.streamResponse(ctx, client, deltas, msg, slackUser, slackChannel, threadID, triggerTS, initiator, channels.TurnUsage{}, turn.Delivered, nil)
+	if channels.PreserveTurnRecord(ctx) {
+		return recoverRetry
+	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		a.Logger.Warn("slack: delivery of a turn left running failed", "thread", threadID, "task", turn.TaskID, "error", err)
 	}
@@ -300,5 +312,11 @@ func (a *Adapter) deliverInFlight(ctx context.Context, turn channels.InFlightTur
 		a.takePendingTask(slackChannel, threadID)
 		a.recoverCorruptSession(ctx, msg, slackChannel)
 	}
+	remaining, found, lookupErr := a.gw.InFlightTurn(ctx, msg)
+	if lookupErr != nil || (found && remaining.TaskID == turn.TaskID) {
+		return recoverRetry
+	}
 	return recoverDone
 }
+
+var errTurnRecoveryPending = errors.New("slack: turn delivery recovery pending")
