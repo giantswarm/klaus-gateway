@@ -9,6 +9,14 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next - account-link prompt recovery
+
+Ordinary account-link cards and thread notices now persist in the routing row and retry
+unfinished Slack updates after restart. Existing rows need no migration; cards posted by an
+older gateway have no recoverable message reference. Rolling back can discard the new
+presentation sections, while existing parked-message sections retain their encoding.
+The chart still requires one Slack replica with Recreate updates.
+
 ## Next - Slack prompt request binding
 
 Approval and question controls identify the exact HITL request, including repeated

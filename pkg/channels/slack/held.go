@@ -26,9 +26,11 @@ import (
 // The row is the only copy: every section is changed in it through
 // updateHeld, by whichever process a message, a click or a sign-in reaches.
 type heldState struct {
-	AwaitingLink   parkedBySender `json:"login,omitempty"`
-	AwaitingAccess parkedBySender `json:"access,omitempty"`
-	Interrupted    *heldTask      `json:"pending,omitempty"`
+	AccountLinkPrompts map[string]accountLinkPrompt `json:"account_link_prompts,omitempty"`
+	AccountLinkNotice  *accountLinkNotice           `json:"account_link_notice,omitempty"`
+	AwaitingLink       parkedBySender               `json:"login,omitempty"`
+	AwaitingAccess     parkedBySender               `json:"access,omitempty"`
+	Interrupted        *heldTask                    `json:"pending,omitempty"`
 	// AwaitingWorkspace keeps its messages in arrival order, the thread's first one
 	// first.
 	AwaitingWorkspace       *workspacePrompt `json:"workspace,omitempty"`
@@ -164,7 +166,7 @@ func (h heldState) interrupted(now time.Time) *interruptedTask {
 }
 
 func (h heldState) empty() bool {
-	return len(h.AwaitingLink) == 0 && len(h.AwaitingAccess) == 0 && h.Interrupted == nil && h.AwaitingWorkspace == nil && len(h.AwaitingWorkspaceAccess) == 0 && len(h.Inbox) == 0
+	return len(h.AccountLinkPrompts) == 0 && h.AccountLinkNotice == nil && len(h.AwaitingLink) == 0 && len(h.AwaitingAccess) == 0 && h.Interrupted == nil && h.AwaitingWorkspace == nil && len(h.AwaitingWorkspaceAccess) == 0 && len(h.Inbox) == 0
 }
 
 // heldOf decodes held state for inspection; unreadable state is treated as empty.
@@ -322,6 +324,7 @@ func (a *Adapter) kickQueuedInboxes(ctx context.Context) {
 		}
 	}
 	a.resumeThreadInboxes(ctx, rows)
+	a.reconcileAccountLinkPrompts(ctx, rows, "", false)
 }
 
 func (a *Adapter) resumeThreadInboxes(ctx context.Context, rows []store.KeyEntry) {
@@ -407,6 +410,7 @@ func (a *Adapter) reconcileHeldState(ctx context.Context, now time.Time) {
 		a.expireInterruptedTask(ctx, row.Key, now)
 	}
 	a.resumeThreadInboxes(ctx, rows)
+	a.reconcileAccountLinkPrompts(ctx, rows, "", false)
 }
 
 // expireParked drops from h the parked messages older than heldTTL and

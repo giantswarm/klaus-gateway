@@ -1298,3 +1298,22 @@ POST /channels/slack/commands      the slash command
 Every endpoint verifies the `x-slack-signature` HMAC header using the signing secret and acks
 within Slack's 3-second window before doing any work. The events endpoint also answers
 `url_verification` challenges with the `challenge` value.
+
+## Account-link prompt recovery
+
+Ordinary account-link cards and the shared thread notice are recorded in the thread row.
+The gateway can update them after restart, or when another process serves account linking.
+Unfinished updates retry at startup and during the 10-minute held-state pass, even after the
+parked messages have run. Prompts expire after 24 hours; their nudge timing remains tied to
+the sign-in link lifetime, with earlier ephemeral reissues in channel threads.
+
+Account linking and message admission do not depend on these Slack updates succeeding.
+The recorded state contains message references and delivery progress, without tokens or
+sign-in URLs. A click's short-lived `response_url` stays in the receiving process; ephemeral
+replacement is best effort. Real DM cards and the public thread notice provide durable
+confirmation, without putting sign-in links in public messages.
+
+A crash after Slack accepts a new post but before its timestamp is recorded can leave a
+repeated card. Updates converge after transient errors; delivery is not exactly once.
+Session Connect continuations and URL elicitation have their own lifecycle. The chart
+continues to require one Slack replica with `Recreate` updates.

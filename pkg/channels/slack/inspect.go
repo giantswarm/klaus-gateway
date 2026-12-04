@@ -237,11 +237,11 @@ func (a *Adapter) postInspection(ctx context.Context, slackChannel, threadID, sl
 	entries, dropped := a.toolLogSnapshot(slackChannel, threadID)
 	notice := ""
 	if len(entries) == 0 {
-		notice = a.inspectEmptyNotice(slackChannel, threadID)
+		notice = a.inspectEmptyNotice(ctx, slackChannel, threadID)
 	}
 
 	if triggerID != "" {
-		view := inspectionView(slackChannel, threadID, nil, a.inspectionModalBlocks(slackChannel, threadID, nil))
+		view := inspectionView(slackChannel, threadID, nil, a.inspectionModalBlocks(ctx, slackChannel, threadID, nil))
 		err := client.viewsOpen(ctx, triggerID, view)
 		if err == nil {
 			return
@@ -267,8 +267,8 @@ func (a *Adapter) postInspection(ctx context.Context, slackChannel, threadID, sl
 
 // inspectEmptyNotice is what the inspection says of a thread with no retained
 // tool activity.
-func (a *Adapter) inspectEmptyNotice(slackChannel, threadID string) string {
-	if a.threadEngaged(slackChannel, threadID) {
+func (a *Adapter) inspectEmptyNotice(ctx context.Context, slackChannel, threadID string) string {
+	if a.threadEngaged(ctx, slackChannel, threadID) {
 		return inspectRetainedElsewhereHint
 	}
 	return inspectNothingRetainedNotice
@@ -276,10 +276,10 @@ func (a *Adapter) inspectEmptyNotice(slackChannel, threadID string) string {
 
 // inspectionModalBlocks renders threadID's current log for the modal, the
 // calls expanded names open with their details.
-func (a *Adapter) inspectionModalBlocks(slackChannel, threadID string, expanded []int) []any {
+func (a *Adapter) inspectionModalBlocks(ctx context.Context, slackChannel, threadID string, expanded []int) []any {
 	entries, dropped := a.toolLogSnapshot(slackChannel, threadID)
 	if len(entries) == 0 {
-		return []any{sectionBlock(a.inspectEmptyNotice(slackChannel, threadID))}
+		return []any{sectionBlock(a.inspectEmptyNotice(ctx, slackChannel, threadID))}
 	}
 	return inspectionBlocks(entries, dropped, expanded, true)
 }
@@ -327,7 +327,7 @@ func (a *Adapter) handleInspectToggle(ctx context.Context, payload interactionPa
 	} else {
 		state.Expanded = append(state.Expanded, id)
 	}
-	view := inspectionView(state.Channel, state.Thread, state.Expanded, a.inspectionModalBlocks(state.Channel, state.Thread, state.Expanded))
+	view := inspectionView(state.Channel, state.Thread, state.Expanded, a.inspectionModalBlocks(ctx, state.Channel, state.Thread, state.Expanded))
 	if err := a.apiClient().viewsUpdate(ctx, payload.View.ID, payload.View.Hash, view); err != nil {
 		a.Logger.Warn("slack: redraw the inspection modal failed", "thread", state.Thread, "user", payload.User.ID, "error", err)
 	}
