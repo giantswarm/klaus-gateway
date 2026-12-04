@@ -9,6 +9,11 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## 4.22.1 - canonical Muster metadata keys
+
+Run Muster 5.68.1 or later, or 6.0.0-rc.25 or later on the 6.0 candidate line.
+The gateway reads tool identity from `io.giantswarm.muster/tool` only.
+
 ## 4.22.0 - Muster metadata keys
 
 The gateway accepts both `io.giantswarm.muster/tool` and the legacy
