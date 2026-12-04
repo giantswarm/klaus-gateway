@@ -62,7 +62,7 @@ func TestUsage_CarriesAcrossApprovalPause(t *testing.T) {
 
 // A resume that fails before its stream starts re-stores the pending task, so
 // the paused A2A task is not stranded and a retry still resumes it.
-func TestTypedResume_FailureKeepsPendingTask(t *testing.T) {
+func TestTypedResume_FailureKeepsInterruptedTask(t *testing.T) {
 	fake := newFakeSlackAPI()
 	var mu sync.Mutex
 	var dispatched []channels.InboundMessage
@@ -132,7 +132,7 @@ func TestTypedResume_FailureKeepsPendingTask(t *testing.T) {
 // task: the buffered prose may be gone, but a later typed reply still resumes
 // the task instead of starting a fresh one (which would leave the paused task
 // dangling with an open tool call).
-func TestPromptFlushFailure_KeepsPendingTask(t *testing.T) {
+func TestPromptFlushFailure_KeepsInterruptedTask(t *testing.T) {
 	fake := newFakeSlackAPI()
 	fake.setFail("reactions.add", "missing_scope") // no reaction to clear at the handoff
 	fake.setFail(pathStartStream, "fatal_error")
@@ -251,7 +251,7 @@ func TestStop_CancelClearsWorkingReactionSilently(t *testing.T) {
 // become a decision (empty text would silently reject a generic prompt or
 // blank-approve an ask_user one): the task stays pending, the user is asked
 // for a text reply, and a later typed approval still resumes the original task.
-func TestAttachmentOnlyReply_LeavesPendingTaskAndAsksForText(t *testing.T) {
+func TestAttachmentOnlyReply_LeavesInterruptedTaskAndAsksForText(t *testing.T) {
 	fake := newFakeSlackAPI()
 	var mu sync.Mutex
 	var dispatched []channels.InboundMessage

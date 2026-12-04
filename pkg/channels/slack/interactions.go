@@ -545,8 +545,8 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	// Peek without consuming: the completeness gate and the human-token gate both
 	// run before the task is taken, so an incomplete form or a failed mint leaves
 	// the pending task (and its buttons) intact. The thread lock is held, so the
-	// task cannot be consumed between this peek and takePendingTask below.
-	pending := a.peekPendingTask(slackChannel, threadID)
+	// task cannot be consumed between this peek and takeInterruptedTask below.
+	pending := a.peekInterruptedTask(slackChannel, threadID)
 	if pending == nil {
 		// Nothing pending: already answered, the TTL dropped it, or a restart
 		// lost it. Tidy up the buttons, and hand the session back as idle —
@@ -599,9 +599,9 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 		return nil
 	}
 
-	// takePendingTask clears the entry atomically — if the user also typed a
+	// takeInterruptedTask clears the entry atomically — if the user also typed a
 	// reply the first one wins and the other starts a fresh task.
-	task := a.takePendingTask(slackChannel, threadID)
+	task := a.takeInterruptedTask(slackChannel, threadID)
 	if task == nil {
 		// A concurrent reply consumed it between the peek and here.
 		_ = retirePrompt(ctx, client, slackChannel, messageTS, act, promptAnsweredNotice)

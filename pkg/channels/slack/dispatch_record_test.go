@@ -204,7 +204,7 @@ func TestDispatch_TurnDispatchRecord_Resume(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T3", "agent-1"))
-	a.storePendingTask("T3", &pendingTask{TaskID: "task-9", AgentRef: "agent-1", Channel: "D1", ChannelID: "D1"})
+	a.storeInterruptedTask("T3", &interruptedTask{TaskID: "task-9", AgentRef: "agent-1", Channel: "D1", ChannelID: "D1"})
 
 	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T3", MessageID: "M3", SenderID: "U3", Text: "approve"}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))

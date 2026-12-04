@@ -25,7 +25,7 @@ func (transientOBO) Unlink(string) error   { return nil }
 // A typed reply that aborts on a transient OBO token error must not consume the
 // thread's paused input-required task, or the pending A2A task would dangle
 // (a later button click finds nothing to resume).
-func TestDispatch_TransientOBOError_PreservesPendingTask(t *testing.T) {
+func TestDispatch_TransientOBOError_PreservesInterruptedTask(t *testing.T) {
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"ts":"1.2"}`))
@@ -43,12 +43,12 @@ func TestDispatch_TransientOBOError_PreservesPendingTask(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", "agent"))
-	a.storePendingTask("T1", &pendingTask{TaskID: "task-1", AgentRef: "agent", Channel: "D1", ChannelID: "D1"})
+	a.storeInterruptedTask("T1", &interruptedTask{TaskID: "task-1", AgentRef: "agent", Channel: "D1", ChannelID: "D1"})
 
 	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", SenderID: "U1", Text: "my answer"}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 
-	require.NotNil(t, a.takePendingTask("D1", "T1"), "transient OBO error must not consume the paused task")
+	require.NotNil(t, a.takeInterruptedTask("D1", "T1"), "transient OBO error must not consume the paused task")
 }
 
 // A message arriving while another turn holds the thread slot pays the

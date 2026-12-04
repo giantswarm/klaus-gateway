@@ -280,7 +280,7 @@ func (a *Adapter) deliverRecordedTurn(ctx context.Context, turn channels.TurnDel
 	// streamResponse leaves a corrupt-history failure to the caller's recovery,
 	// as runTurn's deferred one does for a turn this process started.
 	if isCorruptSessionErr(err) {
-		a.takePendingTask(slackChannel, threadID)
+		a.takeInterruptedTask(slackChannel, threadID)
 		a.recoverCorruptSession(ctx, msg, slackChannel)
 	}
 	remaining, found, lookupErr := a.gw.TurnDeliveryRecord(ctx, msg)

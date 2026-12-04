@@ -53,7 +53,7 @@ type inboxState struct {
 	// paused is set when the drainer stopped with messages left behind a
 	// prompt the thread waits on: the end of a turn starts it again
 	// since that turn may have answered the prompt, and so does
-	// expiry, once the oldest of them has waited pendingTTL, so its sender is
+	// expiry, once the oldest of them has waited heldTTL, so its sender is
 	// told even when nobody answers the prompt.
 	paused bool
 	expiry *time.Timer
@@ -108,7 +108,7 @@ func (a *Adapter) appendQueued(ctx context.Context, msg channels.InboundMessage,
 				outcome = queueDuplicate
 				return false
 			}
-			if m.Msg.MessageID != running && now.Sub(m.StoredAt) <= pendingTTL {
+			if m.Msg.MessageID != running && now.Sub(m.StoredAt) <= heldTTL {
 				waiting++
 			}
 			if prompted && m.StoredAt.After(promptAt) {
@@ -302,7 +302,7 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 			continue
 		}
 		if ctx.Err() != nil {
-			if a.heldSnapshot(slackChannel, threadID).parks(next.Msg.MessageID) {
+			if a.heldSnapshot(slackChannel, threadID).isParked(next.Msg.MessageID) {
 				a.settleQueued(ctx, slackChannel, threadID, next.Msg.MessageID)
 			}
 			return
@@ -337,7 +337,7 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 		kept := make([]queuedMessage, 0, len(h.Inbox))
 		for _, m := range h.Inbox {
 			switch {
-			case now.Sub(m.StoredAt) > pendingTTL:
+			case now.Sub(m.StoredAt) > heldTTL:
 				a.Logger.Info("slack: queued message expired", "record", "message_queue_expired",
 					"thread_id", threadID, "slack_user", m.Msg.SenderID, "message_id", m.Msg.MessageID)
 				expired = append(expired, m.Msg.SenderID)
@@ -357,9 +357,9 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 			}
 		}
 		if !ok && len(kept) > 0 {
-			behindUntil = kept[0].StoredAt.Add(pendingTTL)
+			behindUntil = kept[0].StoredAt.Add(heldTTL)
 			for _, m := range kept[1:] {
-				if until := m.StoredAt.Add(pendingTTL); until.Before(behindUntil) {
+				if until := m.StoredAt.Add(heldTTL); until.Before(behindUntil) {
 					behindUntil = until
 				}
 			}
@@ -415,18 +415,18 @@ func (a *Adapter) settleQueued(ctx context.Context, slackChannel, threadID, ts s
 	}
 }
 
-// parks reports whether h keeps the message at ts parked: for a sign-in, a
+// isParked reports whether h keeps the message at ts parked: for a sign-in, a
 // consent, a workspace prompt.
-func (h heldState) parks(ts string) bool {
+func (h heldState) isParked(ts string) bool {
 	is := func(m heldMessage) bool { return m.Msg.MessageID == ts }
-	for _, byUser := range []map[string][]heldMessage{h.Login, h.Access, h.WorkspaceConnect} {
+	for _, byUser := range []map[string][]heldMessage{h.AwaitingLink, h.AwaitingAccess, h.AwaitingWorkspaceReader} {
 		for _, held := range byUser {
 			if slices.ContainsFunc(held, is) {
 				return true
 			}
 		}
 	}
-	return h.Workspace != nil && slices.ContainsFunc(h.Workspace.Messages, is)
+	return h.AwaitingWorkspace != nil && slices.ContainsFunc(h.AwaitingWorkspace.Messages, is)
 }
 
 // unqueueTurn takes the message at ts out of threadID's inbox once its turn is

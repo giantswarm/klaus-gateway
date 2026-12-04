@@ -45,7 +45,7 @@ const (
 // way; only the note differs.
 //
 // The messages parked in the thread — for the initiator's consent or for
-// their sender's sign-in — are dropped (dropParked), so one written before
+// their sender's sign-in — are dropped (dropBeforeMute), so one written before
 // the mute does not run a turn in it later.
 func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, threadID string, note, ephemeral func(string)) bool {
 	st, err := a.gw.ThreadState(ctx, ChannelName, slackChannel, threadID)
@@ -65,7 +65,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// A thread already muted is answered as such, a question open or not: it
 	// can be busy all the same, since the turn that resumes a rejected task
 	// runs in it and may ask again.
-	if task := a.peekPendingTask(slackChannel, threadID); st.Entry.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
+	if task := a.peekInterruptedTask(slackChannel, threadID); st.Entry.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
 		ephemeral(muteQuestionOpenNotice)
 		return true
 	}
@@ -102,7 +102,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// and a click that takes the approval before dispatch does leaves "mute"
 	// to reach the agent as text, which keeps the mute.
 	stopped := a.stopThread(ctx, slackChannel, threadID)
-	task := a.peekPendingTask(slackChannel, threadID)
+	task := a.peekInterruptedTask(slackChannel, threadID)
 	rejects := !stopped && task != nil && task.Prompt != nil && !task.Prompt.IsAskUser()
 	a.Logger.Info("slack: thread muted", "record", "thread_muted", "channel_id", slackChannel, "thread", threadID,
 		"user", slackUser, "already", already, "stopped_turn", stopped, "rejects_approval", rejects)
@@ -114,7 +114,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	default:
 		note(muteNotice)
 	}
-	for _, sender := range a.dropParked(ctx, slackChannel, threadID, ts) {
+	for _, sender := range a.dropBeforeMute(ctx, slackChannel, threadID, ts) {
 		a.tellParkedDropped(ctx, slackChannel, threadID, mutedAt, sender)
 	}
 	return !rejects
@@ -126,7 +126,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 // messages hears it once.
 func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID, mutedAt, sender string) {
 	key := sender + "\x00" + slackThreadKey(slackChannel, threadID).String() + "\x00" + mutedAt
-	if !markOnce(&a.mutedDropNoticedMu, &a.mutedDropNoticed, key, pendingTTL) {
+	if !markOnce(&a.mutedDropNoticedMu, &a.mutedDropNoticed, key, heldTTL) {
 		return
 	}
 	if err := a.apiClient().postEphemeralText(ctx, slackChannel, sender, threadID, muteParkedDroppedNotice); err != nil {
@@ -134,7 +134,7 @@ func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID,
 	}
 }
 
-// dropParked removes messages at or before cutoffTS parked in threadID for
+// dropBeforeMute removes messages at or before cutoffTS parked in threadID for
 // consent or sign-in, from the process and from the thread's row, and messages
 // queued in its inbox but the one whose turn runs, and returns their senders,
 // each once. It runs after the mute's note, since it waits for the
@@ -144,7 +144,7 @@ func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID,
 // not leave them there. A sign-in or an Allow that took its messages before
 // the drop replays them through replayDispatch, which drops each one written
 // before the mute (droppedByMute).
-func (a *Adapter) dropParked(ctx context.Context, slackChannel, threadID, cutoffTS string) []string {
+func (a *Adapter) dropBeforeMute(ctx context.Context, slackChannel, threadID, cutoffTS string) []string {
 	if ch := a.heldRestored.Load(); ch != nil {
 		select {
 		case <-*ch:

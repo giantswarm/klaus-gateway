@@ -333,7 +333,7 @@ func questionAnsweredBlocks(p *channels.HitlPrompt, answers [][]string, user str
 // posted for a status without a structured prompt has no decision to name:
 // the reply goes to the agent as text, so the card only says who answered.
 // Best-effort: the decision runs either way.
-func (a *Adapter) markPromptDecided(ctx context.Context, slackChannel string, task *pendingTask, decision *channels.HitlDecision, slackUser string) {
+func (a *Adapter) markPromptDecided(ctx context.Context, slackChannel string, task *interruptedTask, decision *channels.HitlDecision, slackUser string) {
 	if task.PromptTS == "" || (task.Prompt != nil && decision == nil) {
 		return
 	}

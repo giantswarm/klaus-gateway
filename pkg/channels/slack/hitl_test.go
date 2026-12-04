@@ -361,8 +361,8 @@ func TestPostHitlPrompt_FallsBackToTextOnBlockKitFailure(t *testing.T) {
 // answer and a fresh turn hand none.
 func TestApprovedCalls(t *testing.T) {
 	tools := []channels.HitlTool{{ID: "a1", CallID: "c1", Name: "call_tool"}}
-	approval := &pendingTask{Prompt: &channels.HitlPrompt{ToolName: "call_tool", Tools: tools}}
-	question := &pendingTask{Prompt: &channels.HitlPrompt{ToolName: channels.AskUserToolName}}
+	approval := &interruptedTask{Prompt: &channels.HitlPrompt{ToolName: "call_tool", Tools: tools}}
+	question := &interruptedTask{Prompt: &channels.HitlPrompt{ToolName: channels.AskUserToolName}}
 	approve := &channels.HitlDecision{Type: channels.DecisionApprove}
 	reject := &channels.HitlDecision{Type: channels.DecisionReject}
 
@@ -495,9 +495,9 @@ func TestTypedAnswerRewritesTheQuestion(t *testing.T) {
 	a := &Adapter{APIBase: srv.URL, Secrets: Secrets{BotToken: "t"}, Logger: slog.New(slog.DiscardHandler)}
 
 	prompt := askUserPrompt(false, "gazelle", "graveler")
-	a.storePendingTask("T1", &pendingTask{TaskID: "task-1", Prompt: prompt, Channel: "C1"})
+	a.storeInterruptedTask("T1", &interruptedTask{TaskID: "task-1", Prompt: prompt, Channel: "C1"})
 	require.NoError(t, a.postHitlPrompt(t.Context(), a.apiClient(), "C1", "T1", "U1", &channels.OutboundDelta{TaskID: "task-1", Prompt: prompt}))
-	task := a.takePendingTask("C1", "T1")
+	task := a.takeInterruptedTask("C1", "T1")
 	require.Equal(t, "555.000", task.PromptTS, "the posted question is recorded on its task")
 
 	a.markPromptDecided(t.Context(), "C1", task, decisionFromText(prompt, "graveler"), "U1")
@@ -551,9 +551,9 @@ func TestTypedDecisionRewritesTheApprovalCard(t *testing.T) {
 			mu.Lock()
 			updates = nil
 			mu.Unlock()
-			a.storePendingTask("T1", &pendingTask{TaskID: "task-2", Prompt: tc.prompt, PromptText: "Delete the pod?", Channel: "C1"})
+			a.storeInterruptedTask("T1", &interruptedTask{TaskID: "task-2", Prompt: tc.prompt, PromptText: "Delete the pod?", Channel: "C1"})
 			require.NoError(t, a.postHitlPrompt(t.Context(), a.apiClient(), "C1", "T1", "U1", &channels.OutboundDelta{TaskID: "task-2", Prompt: tc.prompt, Content: "Delete the pod?"}))
-			task := a.takePendingTask("C1", "T1")
+			task := a.takeInterruptedTask("C1", "T1")
 			require.Equal(t, "556.000", task.PromptTS, "the posted card is recorded on its task")
 
 			a.markPromptDecided(t.Context(), "C1", task, decisionFromText(tc.prompt, tc.reply), "U1")

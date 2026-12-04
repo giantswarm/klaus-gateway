@@ -65,15 +65,15 @@ func newSuspendTestAdapter(t *testing.T) (*Adapter, *suspendAPIRecorder) {
 // A prompt the TTL sweep drops is dead: its buttons lead nowhere, and the
 // thread nobody answered gets no next turn to correct the session, so the
 // sweep itself hands that thread back as idle.
-func TestStorePendingTask_SweptPromptReleasesTheSession(t *testing.T) {
+func TestStoreInterruptedTask_SweptPromptReleasesTheSession(t *testing.T) {
 	a, rec := newSuspendTestAdapter(t)
 
-	a.storePendingTask("1.0", &pendingTask{TaskID: "old", Channel: "C-old"})
+	a.storeInterruptedTask("1.0", &interruptedTask{TaskID: "old", Channel: "C-old"})
 	a.threadsMu.Lock()
-	a.threads[slackThreadKey("C-old", "1.0")].pending.storedAt = time.Now().Add(-pendingTTL - time.Minute)
+	a.threads[slackThreadKey("C-old", "1.0")].pending.storedAt = time.Now().Add(-heldTTL - time.Minute)
 	a.threadsMu.Unlock()
 
-	a.storePendingTask("2.0", &pendingTask{TaskID: "new", Channel: "C-new"})
+	a.storeInterruptedTask("2.0", &interruptedTask{TaskID: "new", Channel: "C-new"})
 
 	require.Eventually(t, func() bool { return len(rec.snapshot()) == 1 },
 		flowWait, 10*time.Millisecond, "expected the swept thread's session to be released")
@@ -99,7 +99,7 @@ func TestHandleDecision_DeadPromptReleasesTheSession(t *testing.T) {
 func TestHandleDecision_SupersededPromptKeepsTheSession(t *testing.T) {
 	a, rec := newSuspendTestAdapter(t)
 	a.accessPolicy().SetInitiator(t.Context(), "C1", "1.0", "U1")
-	a.storePendingTask("1.0", &pendingTask{TaskID: "task-2", Channel: "C1"})
+	a.storeInterruptedTask("1.0", &interruptedTask{TaskID: "task-2", Channel: "C1"})
 
 	require.NoError(t, a.handleDecision(t.Context(), "C1", "1.0", "msg-1", "U1",
 		hitlAction{kind: hitlApprove, taskID: "task-1"}))

@@ -27,11 +27,11 @@ type threadState struct {
 	// slot is non-nil while a turn holds the thread's single in-flight slot.
 	slot *turnSlot
 	// pending is the paused input-required task awaiting resume.
-	pending *pendingTask
+	pending *interruptedTask
 	// idleWaiters are deferred replays, run when the slot frees.
 	idleWaiters []func()
 	// workspace is the open workspace prompt and the messages it holds.
-	workspace *workspacePrompt
+	workspace *workspaceChoice
 	// workspaceConnect holds, by collaborator, the messages that wait for them
 	// to connect a provider the thread's workspace needs.
 	workspaceConnect map[string][]heldMessage
@@ -65,8 +65,8 @@ type turn struct {
 	cancel context.CancelFunc
 }
 
-// pendingTask records the A2A task paused at input-required for a thread.
-type pendingTask struct {
+// interruptedTask records the A2A task interrupted at input-required or auth-required for a thread.
+type interruptedTask struct {
 	TaskID    string
 	AgentRef  string
 	Channel   string // Slack channel ID for posting the resumed response
@@ -85,14 +85,14 @@ type pendingTask struct {
 	// the whole turn, not just its tail.
 	Usage channels.TurnUsage
 
-	storedAt time.Time // set by storePendingTask; drives the TTL sweep
+	storedAt time.Time // set by storeInterruptedTask; drives the TTL sweep
 }
 
 // withThread runs fn with threadID's state under threadsMu, creating the
 // entry on demand and dropping it when fn leaves it empty, so the map stays
 // bounded by live threads and read-only calls on untracked threads never
 // touch it. fn must not call other thread methods: threadsMu is not
-// reentrant. storePendingTask open-codes this lock to also sweep expired
+// reentrant. storeInterruptedTask open-codes this lock to also sweep expired
 // entries map-wide.
 func (a *Adapter) withThread(slackChannel, threadID string, fn func(st *threadState)) {
 	a.threadsMu.Lock()
@@ -263,10 +263,10 @@ func (a *Adapter) registerTurn(ctx context.Context, slackChannel, threadID strin
 // the sweep hands the session back as idle.
 type sweptPrompt struct{ channel, thread string }
 
-// storePendingTask records a paused input-required task for a thread.
+// storeInterruptedTask records a thread's interrupted task.
 // Any existing pending task for that thread is replaced. Abandoned entries are
 // swept opportunistically so the map does not grow for the process lifetime.
-func (a *Adapter) storePendingTask(threadID string, task *pendingTask) {
+func (a *Adapter) storeInterruptedTask(threadID string, task *interruptedTask) {
 	slackChannel := task.Channel
 	var swept []sweptPrompt
 	a.threadsMu.Lock()
@@ -281,7 +281,7 @@ func (a *Adapter) storePendingTask(threadID string, task *pendingTask) {
 	task.storedAt = time.Now()
 	st.pending = task
 	for thread, other := range a.threads {
-		if other.pending != nil && time.Since(other.pending.storedAt) > pendingTTL {
+		if other.pending != nil && time.Since(other.pending.storedAt) > heldTTL {
 			if other.pending.Channel != "" {
 				swept = append(swept, sweptPrompt{channel: other.pending.Channel, thread: thread.ThreadID})
 			}
@@ -319,10 +319,10 @@ func (a *Adapter) notePromptTS(slackChannel, threadID, taskID, ts string) {
 	}
 }
 
-// takePendingTask atomically retrieves and removes a pending task for a thread.
+// takeInterruptedTask atomically retrieves and removes a thread's interrupted task.
 // Returns nil when no task is pending.
-func (a *Adapter) takePendingTask(slackChannel, threadID string) *pendingTask {
-	var task *pendingTask
+func (a *Adapter) takeInterruptedTask(slackChannel, threadID string) *interruptedTask {
+	var task *interruptedTask
 	a.withThread(slackChannel, threadID, func(st *threadState) {
 		task = st.pending
 		st.pending = nil
@@ -333,8 +333,8 @@ func (a *Adapter) takePendingTask(slackChannel, threadID string) *pendingTask {
 	return task
 }
 
-// hasPendingTask reports whether a thread has a pending input-required task.
-func (a *Adapter) hasPendingTask(slackChannel, threadID string) bool {
+// hasInterruptedTask reports whether a thread has an interrupted task.
+func (a *Adapter) hasInterruptedTask(slackChannel, threadID string) bool {
 	ok := false
 	a.withThread(slackChannel, threadID, func(st *threadState) {
 		ok = st.pending != nil
@@ -342,11 +342,11 @@ func (a *Adapter) hasPendingTask(slackChannel, threadID string) bool {
 	return ok
 }
 
-// peekPendingTask returns a thread's pending task without removing it, or nil
+// peekInterruptedTask returns a thread's interrupted task without removing it, or nil
 // when none is pending. A caller that relies on the task still being pending on
-// a later takePendingTask must hold the thread slot across both.
-func (a *Adapter) peekPendingTask(slackChannel, threadID string) *pendingTask {
-	var task *pendingTask
+// a later takeInterruptedTask must hold the thread slot across both.
+func (a *Adapter) peekInterruptedTask(slackChannel, threadID string) *interruptedTask {
+	var task *interruptedTask
 	a.withThread(slackChannel, threadID, func(st *threadState) {
 		task = st.pending
 	})

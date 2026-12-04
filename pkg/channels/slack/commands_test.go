@@ -451,19 +451,19 @@ func TestHandleCommand_LogoutStoreDownReportsFailure(t *testing.T) {
 // instead of staying armed after the "Stopped." reply.
 func TestHandleCommand_Stop_PausedThreadFallsThroughToDispatch(t *testing.T) {
 	a, srv := newTestAdapter(t)
-	a.storePendingTask("T001", &pendingTask{TaskID: "task-1", AgentRef: "worker", ChannelID: "C001", Channel: "C001"})
+	a.storeInterruptedTask("T001", &interruptedTask{TaskID: "task-1", AgentRef: "worker", ChannelID: "C001", Channel: "C001"})
 
 	cmd := &command{Name: "stop"}
 	consumed := a.handleCommand(t.Context(), cmd, "U001", "C001", "T001")
 	require.False(t, consumed, "/stop on a paused thread must be dispatched as a deny")
-	require.NotNil(t, a.takePendingTask("C001", "T001"), "the pending task is resolved by dispatch, not the command handler")
+	require.NotNil(t, a.takeInterruptedTask("C001", "T001"), "the pending task is resolved by dispatch, not the command handler")
 	require.Equal(t, int32(0), srv.posts.Load())
 }
 
 // While a turn is in flight, /stop cancels it even when a pending task exists.
 func TestHandleCommand_Stop_RunningTurnStillCancels(t *testing.T) {
 	a, srv := newTestAdapter(t)
-	a.storePendingTask("T001", &pendingTask{TaskID: "task-1", AgentRef: "worker", ChannelID: "C001", Channel: "C001"})
+	a.storeInterruptedTask("T001", &interruptedTask{TaskID: "task-1", AgentRef: "worker", ChannelID: "C001", Channel: "C001"})
 
 	cancelled := make(chan struct{})
 	a.threadsMu.Lock()

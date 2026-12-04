@@ -27,12 +27,12 @@ type turnHooks struct {
 
 // runTurn requires the thread's slot and the sender's credentials. A taken
 // pending task is restored if dispatch fails before streaming begins.
-func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slackChannel, triggerTS, initiator string, task *pendingTask, agentSource string, hooks turnHooks) (err error) {
+func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slackChannel, triggerTS, initiator string, task *interruptedTask, agentSource string, hooks turnHooks) (err error) {
 	ctx, done := a.registerTurn(ctx, msg.ChannelID, msg.ThreadID)
 	defer done()
 	if ctx.Err() != nil {
 		if task != nil {
-			a.storePendingTask(msg.ThreadID, task)
+			a.storeInterruptedTask(msg.ThreadID, task)
 		}
 		return ctx.Err()
 	}
@@ -45,7 +45,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 		if !isCorruptSessionErr(err) {
 			return
 		}
-		a.takePendingTask(msg.ChannelID, msg.ThreadID)
+		a.takeInterruptedTask(msg.ChannelID, msg.ThreadID)
 		a.recoverCorruptSession(ctx, msg, slackChannel)
 	}()
 
@@ -55,7 +55,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// refused when the turn asks for its share.
 	if a.refuseCollaboratorWorkspace(ctx, msg, slackChannel, slackUser) {
 		if task != nil {
-			a.storePendingTask(msg.ThreadID, task)
+			a.storeInterruptedTask(msg.ThreadID, task)
 		}
 		return nil
 	}
@@ -76,7 +76,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// retry or button click can still resume it.
 	restoreTask := func() {
 		if task != nil {
-			a.storePendingTask(msg.ThreadID, task)
+			a.storeInterruptedTask(msg.ThreadID, task)
 		}
 	}
 
@@ -129,7 +129,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 
 // approvedCalls returns the tool calls a decision approves, which run in the
 // resumed turn: none for a fresh turn, a denial or an ask_user answer.
-func approvedCalls(task *pendingTask, decision *channels.HitlDecision) []channels.HitlTool {
+func approvedCalls(task *interruptedTask, decision *channels.HitlDecision) []channels.HitlTool {
 	if task == nil || task.Prompt == nil || task.Prompt.IsAskUser() || decision == nil || decision.Type != channels.DecisionApprove {
 		return nil
 	}

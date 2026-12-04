@@ -13,25 +13,26 @@ import (
 
 // heldState is what the adapter holds for one thread between turns, persisted
 // in the thread's row (store.Entry.Held) so a gateway restart loses none of
-// it: the messages parked while their sender signs in (Login) or while the
-// initiator decides on them (Access), each by sender in arrival order, the
-// task paused on a prompt (Pending), the workspace prompt with the messages it
-// holds (Workspace), and the messages of collaborators who connect a provider
-// the thread's workspace needs first (WorkspaceConnect), each by sender. Every entry keeps the time it was stored,
-// so pendingTTL runs on across a restart.
+// it. The parked messages are named after what lets them through: the
+// sender's account link (AwaitingLink), the initiator's Allow (AwaitingAccess),
+// a workspace choice (AwaitingWorkspace), and a collaborator's pass of the
+// workspace check (AwaitingWorkspaceReader); the sections keyed by sender keep
+// each sender's messages in arrival order. Interrupted is the A2A task stopped
+// at input-required or auth-required on a prompt. Every entry keeps the time
+// it was stored, so heldTTL runs on across a restart.
 //
 // The process's maps stay the working copy; the row is written after every
 // change to them and read back once at start (restoreHeld). The thread's
 // inbox (Inbox, inbox.go) is the exception: the row is its only copy, written
 // before Slack is answered, and every write of the rest keeps it.
 type heldState struct {
-	Login   map[string][]heldMessage `json:"login,omitempty"`
-	Access  map[string][]heldMessage `json:"access,omitempty"`
-	Pending *heldTask                `json:"pending,omitempty"`
-	// Workspace keeps its messages in arrival order, the thread's first one
+	AwaitingLink   map[string][]heldMessage `json:"login,omitempty"`
+	AwaitingAccess map[string][]heldMessage `json:"access,omitempty"`
+	Interrupted    *heldTask                `json:"pending,omitempty"`
+	// AwaitingWorkspace keeps its messages in arrival order, the thread's first one
 	// first.
-	Workspace        *workspacePrompt         `json:"workspace,omitempty"`
-	WorkspaceConnect map[string][]heldMessage `json:"workspace_connect,omitempty"`
+	AwaitingWorkspace       *workspaceChoice         `json:"workspace,omitempty"`
+	AwaitingWorkspaceReader map[string][]heldMessage `json:"workspace_connect,omitempty"`
 	// Inbox keeps the messages that wait for the thread's turn, in arrival
 	// order.
 	Inbox []queuedMessage `json:"inbox,omitempty"`
@@ -44,14 +45,14 @@ type heldMessage struct {
 	StoredAt     time.Time               `json:"stored_at"`
 }
 
-// heldTask is a paused task as the row keeps it.
+// heldTask is an interrupted task as the row keeps it.
 type heldTask struct {
-	Task     pendingTask `json:"task"`
-	StoredAt time.Time   `json:"stored_at"`
+	Task     interruptedTask `json:"task"`
+	StoredAt time.Time       `json:"stored_at"`
 }
 
 func (h heldState) empty() bool {
-	return len(h.Login) == 0 && len(h.Access) == 0 && h.Pending == nil && h.Workspace == nil && len(h.WorkspaceConnect) == 0 && len(h.Inbox) == 0
+	return len(h.AwaitingLink) == 0 && len(h.AwaitingAccess) == 0 && h.Interrupted == nil && h.AwaitingWorkspace == nil && len(h.AwaitingWorkspaceReader) == 0 && len(h.Inbox) == 0
 }
 
 // heldOf decodes a row's held state; one that does not decode reads as empty,
@@ -97,10 +98,10 @@ func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 	a.pendingLoginMu.Lock()
 	for user, threads := range a.pendingLogin {
 		for _, r := range threads[slackThreadKey(slackChannel, threadID)] {
-			if h.Login == nil {
-				h.Login = make(map[string][]heldMessage)
+			if h.AwaitingLink == nil {
+				h.AwaitingLink = make(map[string][]heldMessage)
 			}
-			h.Login[user] = append(h.Login[user], heldMessageOf(r.msg, r.slackChannel, r.storedAt))
+			h.AwaitingLink[user] = append(h.AwaitingLink[user], heldMessageOf(r.msg, r.slackChannel, r.storedAt))
 		}
 	}
 	a.pendingLoginMu.Unlock()
@@ -108,10 +109,10 @@ func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 	a.pendingAccessMu.Lock()
 	for user, queue := range a.pendingAccess[slackThreadKey(slackChannel, threadID)] {
 		for _, r := range queue {
-			if h.Access == nil {
-				h.Access = make(map[string][]heldMessage)
+			if h.AwaitingAccess == nil {
+				h.AwaitingAccess = make(map[string][]heldMessage)
 			}
-			h.Access[user] = append(h.Access[user], heldMessageOf(r.msg, r.slackChannel, r.storedAt))
+			h.AwaitingAccess[user] = append(h.AwaitingAccess[user], heldMessageOf(r.msg, r.slackChannel, r.storedAt))
 		}
 	}
 	a.pendingAccessMu.Unlock()
@@ -119,18 +120,18 @@ func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 	a.threadsMu.Lock()
 	if st := a.threads[slackThreadKey(slackChannel, threadID)]; st != nil {
 		if st.pending != nil {
-			h.Pending = &heldTask{Task: *st.pending, StoredAt: st.pending.storedAt}
+			h.Interrupted = &heldTask{Task: *st.pending, StoredAt: st.pending.storedAt}
 		}
 		if st.workspace != nil {
 			p := *st.workspace
 			p.Messages = slices.Clone(p.Messages)
-			h.Workspace = &p
+			h.AwaitingWorkspace = &p
 		}
 		for user, held := range st.workspaceConnect {
-			if h.WorkspaceConnect == nil {
-				h.WorkspaceConnect = make(map[string][]heldMessage)
+			if h.AwaitingWorkspaceReader == nil {
+				h.AwaitingWorkspaceReader = make(map[string][]heldMessage)
 			}
-			h.WorkspaceConnect[user] = slices.Clone(held)
+			h.AwaitingWorkspaceReader[user] = slices.Clone(held)
 		}
 	}
 	a.threadsMu.Unlock()
@@ -203,9 +204,9 @@ func (a *Adapter) writeHeldKeeping(ctx context.Context, slackChannel, threadID s
 }
 
 // restoreHeld reads back what a previous process held for each live thread:
-// the parked messages and the paused prompts, minus what pendingTTL expired
+// the parked messages and the paused prompts, minus what heldTTL expired
 // meanwhile. A message parked here since the start is kept after the restored
-// ones, within maxParkedPerThread. A user whose sign-in completed while
+// ones, within maxParkedPerSender. A user whose sign-in completed while
 // nobody held their messages (on the previous process, or on this one before
 // the read) is linked already: their messages replay now. Inboxes wait for
 // restoration before draining so they see the thread's pending prompts.
@@ -232,7 +233,7 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 	}
 
 	now := time.Now()
-	fresh := func(at time.Time) bool { return now.Sub(at) <= pendingTTL }
+	fresh := func(at time.Time) bool { return now.Sub(at) <= heldTTL }
 	linkUsers := map[string]bool{}
 	var threads, queued []store.Key
 	for _, row := range rows {
@@ -255,7 +256,7 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 		}
 
 		a.pendingLoginMu.Lock()
-		for user, held := range h.Login {
+		for user, held := range h.AwaitingLink {
 			var queue []*pendingLoginReq
 			for _, m := range held {
 				if belongs(m) {
@@ -271,13 +272,13 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			if a.pendingLogin[user] == nil {
 				a.pendingLogin[user] = make(map[store.Key][]*pendingLoginReq)
 			}
-			a.pendingLogin[user][slackThreadKey(slackChannel, threadID)] = lastN(append(queue, a.pendingLogin[user][slackThreadKey(slackChannel, threadID)]...), maxParkedPerThread)
+			a.pendingLogin[user][slackThreadKey(slackChannel, threadID)] = lastN(append(queue, a.pendingLogin[user][slackThreadKey(slackChannel, threadID)]...), maxParkedPerSender)
 			linkUsers[user] = true
 		}
 		a.pendingLoginMu.Unlock()
 
 		a.pendingAccessMu.Lock()
-		for user, held := range h.Access {
+		for user, held := range h.AwaitingAccess {
 			var queue []*pendingAccessReq
 			for _, m := range held {
 				if belongs(m) {
@@ -293,12 +294,12 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			if a.pendingAccess[slackThreadKey(slackChannel, threadID)] == nil {
 				a.pendingAccess[slackThreadKey(slackChannel, threadID)] = make(map[string][]*pendingAccessReq)
 			}
-			a.pendingAccess[slackThreadKey(slackChannel, threadID)][user] = lastN(append(queue, a.pendingAccess[slackThreadKey(slackChannel, threadID)][user]...), maxParkedPerThread)
+			a.pendingAccess[slackThreadKey(slackChannel, threadID)][user] = lastN(append(queue, a.pendingAccess[slackThreadKey(slackChannel, threadID)][user]...), maxParkedPerSender)
 		}
 		a.pendingAccessMu.Unlock()
 
-		if h.Workspace != nil && h.Workspace.SlackChannel == slackChannel && fresh(h.Workspace.StoredAt) && len(h.Workspace.Messages) > 0 {
-			p := h.Workspace
+		if h.AwaitingWorkspace != nil && h.AwaitingWorkspace.SlackChannel == slackChannel && fresh(h.AwaitingWorkspace.StoredAt) && len(h.AwaitingWorkspace.Messages) > 0 {
+			p := h.AwaitingWorkspace
 			a.withThread(row.Key.ChannelID, threadID, func(st *threadState) {
 				if st.workspace == nil {
 					st.workspace = p
@@ -306,7 +307,7 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 			})
 		}
 
-		for user, held := range h.WorkspaceConnect {
+		for user, held := range h.AwaitingWorkspaceReader {
 			held = slices.DeleteFunc(slices.Clone(held), func(m heldMessage) bool { return !belongs(m) })
 			if len(held) == 0 {
 				continue
@@ -315,13 +316,13 @@ func (a *Adapter) restoreHeld(ctx context.Context) {
 				if st.workspaceConnect == nil {
 					st.workspaceConnect = make(map[string][]heldMessage)
 				}
-				st.workspaceConnect[user] = lastN(append(held, st.workspaceConnect[user]...), maxParkedPerThread)
+				st.workspaceConnect[user] = lastN(append(held, st.workspaceConnect[user]...), maxParkedPerSender)
 			})
 		}
 
-		if h.Pending != nil && h.Pending.Task.Channel == slackChannel && fresh(h.Pending.StoredAt) {
-			task := h.Pending.Task
-			task.storedAt = h.Pending.StoredAt
+		if h.Interrupted != nil && h.Interrupted.Task.Channel == slackChannel && fresh(h.Interrupted.StoredAt) {
+			task := h.Interrupted.Task
+			task.storedAt = h.Interrupted.StoredAt
 			a.withThread(row.Key.ChannelID, threadID, func(st *threadState) {
 				if st.pending == nil {
 					st.pending = &task

@@ -20,7 +20,7 @@ import (
 // the thread keeps that workspace; anything else is answered to them alone and
 // asked again on their next turn. A provider they connect first holds their
 // messages (threadState.workspaceConnect, in the thread's row across a
-// restart) for pendingTTL: their next turn that passes runs them, in order,
+// restart) for heldTTL: their next turn that passes runs them, in order,
 // before itself.
 
 // refuseCollaboratorWorkspace refuses slackUser's turn when the thread's
@@ -63,20 +63,20 @@ func (a *Adapter) refuseCollaboratorWorkspace(ctx context.Context, msg channels.
 		a.postRefusal(ctx, slackChannel, slackUser, msg.ThreadID, text)
 		return true
 	}
-	if a.holdForWorkspaceConnect(msg, slackChannel, slackUser) {
+	if a.parkUntilWorkspaceReader(msg, slackChannel, slackUser) {
 		a.notifyParkedDrop(ctx, slackChannel, msg.ThreadID, slackUser)
 	}
 	a.postWorkspaceConnectPrompts(ctx, slackChannel, msg.ThreadID, slackUser, workspace, denial.connect, collaboratorWorkspaceConnectTail)
 	return true
 }
 
-// holdForWorkspaceConnect holds msg of slackUser until they have connected
-// the providers the thread's workspace needs. Past maxParkedPerThread their
+// parkUntilWorkspaceReader parks msg of slackUser until they have connected
+// the providers the thread's workspace needs. Past maxParkedPerSender their
 // oldest held messages go (dropped). Expired holds of every thread are dropped
 // on the way.
-func (a *Adapter) holdForWorkspaceConnect(msg channels.InboundMessage, slackChannel, slackUser string) (dropped bool) {
+func (a *Adapter) parkUntilWorkspaceReader(msg channels.InboundMessage, slackChannel, slackUser string) (dropped bool) {
 	now := time.Now()
-	expired := func(m heldMessage) bool { return now.Sub(m.StoredAt) > pendingTTL }
+	expired := func(m heldMessage) bool { return now.Sub(m.StoredAt) > heldTTL }
 	var swept []store.Key
 	a.threadsMu.Lock()
 	if a.threads == nil {
@@ -104,8 +104,8 @@ func (a *Adapter) holdForWorkspaceConnect(msg channels.InboundMessage, slackChan
 		st.workspaceConnect = make(map[string][]heldMessage)
 	}
 	held := append(st.workspaceConnect[slackUser], heldMessageOf(msg, slackChannel, now))
-	if len(held) > maxParkedPerThread {
-		held, dropped = lastN(held, maxParkedPerThread), true
+	if len(held) > maxParkedPerSender {
+		held, dropped = lastN(held, maxParkedPerSender), true
 	}
 	st.workspaceConnect[slackUser] = held
 	a.threadsMu.Unlock()
@@ -130,7 +130,7 @@ func (a *Adapter) takeWorkspaceConnectHeld(slackChannel, threadID, slackUser str
 	}
 	a.persistHeld(held[0].SlackChannel, threadID)
 	now := time.Now()
-	return slices.DeleteFunc(held, func(m heldMessage) bool { return now.Sub(m.StoredAt) > pendingTTL })
+	return slices.DeleteFunc(held, func(m heldMessage) bool { return now.Sub(m.StoredAt) > heldTTL })
 }
 
 // runWorkspaceConnectHeld runs the messages slackUser's connect held, then

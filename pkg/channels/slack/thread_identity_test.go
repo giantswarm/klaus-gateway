@@ -44,11 +44,11 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	const thread = "100.000"
 	for _, channel := range []string{"C1", "C2"} {
 		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, SenderID: "U1", Text: "input-" + channel}
-		adapter.storePendingTask(thread, &pendingTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
-		adapter.storeWorkspacePrompt(thread, &workspacePrompt{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}})
+		adapter.storeInterruptedTask(thread, &interruptedTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
+		adapter.openWorkspaceChoice(thread, &workspaceChoice{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}})
 		adapter.parkPendingLogin("U1", &pendingLoginReq{msg: message, slackChannel: channel})
-		adapter.storePendingAccess(thread, "U2", &pendingAccessReq{msg: message, slackChannel: channel})
-		adapter.holdForWorkspaceConnect(message, channel, "U1")
+		adapter.parkUntilAllowed(thread, "U2", &pendingAccessReq{msg: message, slackChannel: channel})
+		adapter.parkUntilWorkspaceReader(message, channel, "U1")
 	}
 	for _, channel := range []string{"C1", "C2"} {
 		require.NoError(t, adapter.writeHeld(t.Context(), channel, thread))
@@ -57,24 +57,24 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 		require.True(t, found)
 		var held heldState
 		require.NoError(t, json.Unmarshal(entry.Held, &held))
-		require.Equal(t, "task-"+channel, held.Pending.Task.TaskID)
-		require.Equal(t, "input-"+channel, held.Login["U1"][0].Msg.Text)
-		require.Equal(t, "input-"+channel, held.Access["U2"][0].Msg.Text)
-		require.Equal(t, channel, held.Workspace.SlackChannel)
-		require.Equal(t, channel, held.WorkspaceConnect["U1"][0].SlackChannel)
+		require.Equal(t, "task-"+channel, held.Interrupted.Task.TaskID)
+		require.Equal(t, "input-"+channel, held.AwaitingLink["U1"][0].Msg.Text)
+		require.Equal(t, "input-"+channel, held.AwaitingAccess["U2"][0].Msg.Text)
+		require.Equal(t, channel, held.AwaitingWorkspace.SlackChannel)
+		require.Equal(t, channel, held.AwaitingWorkspaceReader["U1"][0].SlackChannel)
 	}
-	require.Equal(t, "task-C1", adapter.takePendingTask("C1", thread).TaskID)
-	require.True(t, adapter.hasPendingTask("C2", thread))
+	require.Equal(t, "task-C1", adapter.takeInterruptedTask("C1", thread).TaskID)
+	require.True(t, adapter.hasInterruptedTask("C2", thread))
 	require.Len(t, adapter.takePendingAccess("C1", thread, "U2"), 1)
 	require.Len(t, adapter.takePendingAccess("C2", thread, "U2"), 1)
 	require.Len(t, adapter.takePendingLogin("U1"), 2)
 	require.Len(t, adapter.takeWorkspaceConnectHeld("C1", thread, "U1"), 1)
 	require.Len(t, adapter.takeWorkspaceConnectHeld("C2", thread, "U1"), 1)
-	first := adapter.openWorkspacePrompt("C1", thread)
+	first := adapter.peekWorkspaceChoice("C1", thread)
 	require.NotNil(t, first)
-	_, taken := adapter.takeWorkspacePrompt(thread, first)
+	_, taken := adapter.takeWorkspaceChoice(thread, first)
 	require.True(t, taken)
-	require.NotNil(t, adapter.openWorkspacePrompt("C2", thread))
+	require.NotNil(t, adapter.peekWorkspaceChoice("C2", thread))
 }
 
 func TestThreadIdentity_PromptAnchorsAndSessionConnectsAreIndependent(t *testing.T) {
@@ -130,11 +130,11 @@ func TestThreadIdentity_RestorationDiscardsForeignState(t *testing.T) {
 	message := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, SenderID: "U1", Text: "foreign input"}
 	held := heldMessageOf(message, "C2", time.Now())
 	state := heldState{
-		Login:            map[string][]heldMessage{"U1": {held}},
-		Access:           map[string][]heldMessage{"U1": {held}},
-		Pending:          &heldTask{Task: pendingTask{TaskID: "foreign-task", Channel: "C2", ChannelID: "C2"}, StoredAt: time.Now()},
-		Workspace:        &workspacePrompt{SlackChannel: "C2", StoredAt: time.Now(), Messages: []heldMessage{held}},
-		WorkspaceConnect: map[string][]heldMessage{"U1": {held}},
+		AwaitingLink:            map[string][]heldMessage{"U1": {held}},
+		AwaitingAccess:          map[string][]heldMessage{"U1": {held}},
+		Interrupted:             &heldTask{Task: interruptedTask{TaskID: "foreign-task", Channel: "C2", ChannelID: "C2"}, StoredAt: time.Now()},
+		AwaitingWorkspace:       &workspaceChoice{SlackChannel: "C2", StoredAt: time.Now(), Messages: []heldMessage{held}},
+		AwaitingWorkspaceReader: map[string][]heldMessage{"U1": {held}},
 	}
 	raw, err := state.marshal()
 	require.NoError(t, err)
