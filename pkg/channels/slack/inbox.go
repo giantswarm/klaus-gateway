@@ -2,7 +2,6 @@ package slack
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -53,7 +52,7 @@ type inboxState struct {
 	// paused is set when the drainer stopped with messages left behind a
 	// prompt the thread waits on: the end of a turn starts it again
 	// since that turn may have answered the prompt, and so does
-	// expiry, once the oldest of them has waited pendingTTL, so its sender is
+	// expiry, once the oldest of them has waited heldTTL, so its sender is
 	// told even when nobody answers the prompt.
 	paused bool
 	expiry *time.Timer
@@ -92,15 +91,15 @@ func (a *Adapter) prepareQueued(ctx context.Context, msg channels.InboundMessage
 func (a *Adapter) appendQueued(ctx context.Context, msg channels.InboundMessage, slackChannel, eventID string) queueOutcome {
 	threadID := msg.ThreadID
 	busy, running := a.turnRunning(slackChannel, threadID), a.queuedRunning(slackThreadKey(slackChannel, threadID))
-	promptAt, prompted := a.promptStoredAt(slackChannel, threadID)
 	now := time.Now()
 	outcome := queueFailed
-	err := a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+	err := a.updateHeld(ctx, slackChannel, threadID, func(e store.Entry, found bool, h *heldState) bool {
+		outcome = queueFailed
+		promptAt, prompted := h.promptStoredAt(now)
 		if (!found || e.AgentRef == "") && !prompted {
 			outcome = queueNoConversation
 			return false
 		}
-		h := a.heldOf(threadID, e.Held)
 		answers := prompted && !busy
 		waiting := 0
 		for _, m := range h.Inbox {
@@ -108,7 +107,7 @@ func (a *Adapter) appendQueued(ctx context.Context, msg channels.InboundMessage,
 				outcome = queueDuplicate
 				return false
 			}
-			if m.Msg.MessageID != running && now.Sub(m.StoredAt) <= pendingTTL {
+			if m.Msg.MessageID != running && now.Sub(m.StoredAt) <= heldTTL {
 				waiting++
 			}
 			if prompted && m.StoredAt.After(promptAt) {
@@ -120,13 +119,6 @@ func (a *Adapter) appendQueued(ctx context.Context, msg channels.InboundMessage,
 			return false
 		}
 		h.Inbox = append(h.Inbox, queuedMessage{heldMessage: heldMessageOf(msg, slackChannel, now), EventID: eventID})
-		held, err := h.marshal()
-		if err != nil {
-			a.Logger.Warn("slack: encode held thread state failed", "thread", threadID, "error", err)
-			outcome = queueFailed
-			return false
-		}
-		e.Held = held
 		outcome = queueRunsNext
 		if busy || (waiting > 0 && !answers) {
 			outcome = queueWaits
@@ -180,7 +172,7 @@ func (a *Adapter) tellSender(ctx context.Context, msg channels.InboundMessage, s
 // logDispatchError logs what dispatch refused or failed on.
 func (a *Adapter) logDispatchError(slackChannel, threadID string, err error) {
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, errInputMoved):
 	case channels.ClassifyRefusal(err) != channels.TurnNotRefused:
 		a.Logger.Info("slack: turn refused", "channel", slackChannel, "thread", threadID, "refusal", channels.ClassifyRefusal(err), "error", err)
 	case !errors.Is(err, context.Canceled):
@@ -274,13 +266,16 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 		}
 		err = a.dispatch(ctx, next.Msg, next.SlackChannel)
 		a.setInboxRunning(key, "")
-		if errors.Is(err, errTurnRecoveryPending) {
+		if errors.Is(err, errTurnRecoveryPending) || errors.Is(err, errHeldUnavailable) {
 			if retry == nil {
 				retry = recoverBackoff()
 			}
 			if !retry(ctx) {
 				return
 			}
+			continue
+		}
+		if errors.Is(err, errInputMoved) {
 			continue
 		}
 		if errors.Is(err, errThreadBusy) {
@@ -302,7 +297,7 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 			continue
 		}
 		if ctx.Err() != nil {
-			if a.heldSnapshot(slackChannel, threadID).parks(next.Msg.MessageID) {
+			if a.parkedNow(ctx, slackChannel, threadID, next.Msg.MessageID) {
 				a.settleQueued(ctx, slackChannel, threadID, next.Msg.MessageID)
 			}
 			return
@@ -324,20 +319,19 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 // and the one a previous process turned into the turn the row records in
 // flight: the restart's recovery delivers that one.
 func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string) (next queuedMessage, ok bool, behindUntil time.Time, err error) {
-	promptAt, prompted := a.promptStoredAt(slackChannel, threadID)
 	now := time.Now()
 	var expired, muted []string
 	mutedAt := ""
-	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+	err = a.updateHeld(ctx, slackChannel, threadID, func(e store.Entry, found bool, h *heldState) bool {
 		next, ok, behindUntil, expired, muted, mutedAt = queuedMessage{}, false, time.Time{}, nil, nil, e.MutedAt
 		if !found {
 			return false
 		}
-		h := a.heldOf(threadID, e.Held)
+		promptAt, prompted := h.promptStoredAt(now)
 		kept := make([]queuedMessage, 0, len(h.Inbox))
 		for _, m := range h.Inbox {
 			switch {
-			case now.Sub(m.StoredAt) > pendingTTL:
+			case now.Sub(m.StoredAt) > heldTTL:
 				a.Logger.Info("slack: queued message expired", "record", "message_queue_expired",
 					"thread_id", threadID, "slack_user", m.Msg.SenderID, "message_id", m.Msg.MessageID)
 				expired = append(expired, m.Msg.SenderID)
@@ -357,9 +351,9 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 			}
 		}
 		if !ok && len(kept) > 0 {
-			behindUntil = kept[0].StoredAt.Add(pendingTTL)
+			behindUntil = kept[0].StoredAt.Add(heldTTL)
 			for _, m := range kept[1:] {
-				if until := m.StoredAt.Add(pendingTTL); until.Before(behindUntil) {
+				if until := m.StoredAt.Add(heldTTL); until.Before(behindUntil) {
 					behindUntil = until
 				}
 			}
@@ -368,12 +362,6 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 			return false
 		}
 		h.Inbox = kept
-		held, err := h.marshal()
-		if err != nil {
-			a.Logger.Warn("slack: encode held thread state failed", "thread", threadID, "error", err)
-			return false
-		}
-		e.Held = held
 		return true
 	})
 	if err != nil {
@@ -415,18 +403,28 @@ func (a *Adapter) settleQueued(ctx context.Context, slackChannel, threadID, ts s
 	}
 }
 
-// parks reports whether h keeps the message at ts parked: for a sign-in, a
+// parkedNow reports whether the message at ts is parked, in this process's
+// memory or in the thread's row.
+func (a *Adapter) parkedNow(ctx context.Context, slackChannel, threadID, ts string) bool {
+	if a.heldSnapshot(slackChannel, threadID).isParked(ts) {
+		return true
+	}
+	h, err := a.readHeld(context.WithoutCancel(ctx), slackChannel, threadID)
+	return err == nil && h.isParked(ts)
+}
+
+// isParked reports whether h keeps the message at ts parked: for a sign-in, a
 // consent, a workspace prompt.
-func (h heldState) parks(ts string) bool {
+func (h heldState) isParked(ts string) bool {
 	is := func(m heldMessage) bool { return m.Msg.MessageID == ts }
-	for _, byUser := range []map[string][]heldMessage{h.Login, h.Access, h.WorkspaceConnect} {
+	for _, byUser := range []map[string][]heldMessage{h.AwaitingLink, h.AwaitingAccess, h.AwaitingWorkspaceAccess} {
 		for _, held := range byUser {
 			if slices.ContainsFunc(held, is) {
 				return true
 			}
 		}
 	}
-	return h.Workspace != nil && slices.ContainsFunc(h.Workspace.Messages, is)
+	return h.AwaitingWorkspace != nil && slices.ContainsFunc(h.AwaitingWorkspace.Messages, is)
 }
 
 // unqueueTurn takes the message at ts out of threadID's inbox once its turn is
@@ -439,14 +437,11 @@ func (a *Adapter) unqueueTurn(ctx context.Context, slackChannel, threadID, ts st
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inboxWriteTimeout)
 	defer cancel()
-	err := a.gw.UpdateThreadRecord(wctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+	err := a.updateHeld(wctx, slackChannel, threadID, func(e store.Entry, found bool, h *heldState) bool {
 		if !found || e.TaskID == "" || e.Recovery[recoveryKeyMessage] != ts {
 			return false
 		}
-		if err := removeQueuedInput(e, ts); err != nil {
-			a.Logger.Warn("slack: encode held thread state failed", "thread", threadID, "error", err)
-			return false
-		}
+		h.unqueue(ts)
 		return true
 	})
 	if err != nil {
@@ -454,15 +449,14 @@ func (a *Adapter) unqueueTurn(ctx context.Context, slackChannel, threadID, ts st
 	}
 }
 
+// removeQueuedInput takes the message at messageID out of entry's inbox, in
+// the write of the turn's task record.
 func removeQueuedInput(entry *store.Entry, messageID string) error {
-	var held heldState
-	if len(entry.Held) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(entry.Held, &held); err != nil {
+	held, err := unmarshalHeld(entry.Held)
+	if err != nil {
 		return err
 	}
-	held.Inbox = slices.DeleteFunc(held.Inbox, func(message queuedMessage) bool { return message.Msg.MessageID == messageID })
+	held.unqueue(messageID)
 	raw, err := held.marshal()
 	if err == nil {
 		entry.Held = raw
@@ -470,16 +464,18 @@ func removeQueuedInput(entry *store.Entry, messageID string) error {
 	return err
 }
 
-// promptStoredAt is when the prompt threadID waits on was stored; ok is false
-// when it waits on none. It reads under the thread lock: a task a failed
-// resume puts back is stored again.
-func (a *Adapter) promptStoredAt(slackChannel, threadID string) (at time.Time, ok bool) {
-	a.withThread(slackChannel, threadID, func(st *threadState) {
-		if pending := st.pending; pending != nil {
-			at, ok = pending.storedAt, true
-		}
-	})
-	return at, ok
+// unqueue takes the message at messageID out of h's inbox.
+func (h *heldState) unqueue(messageID string) {
+	h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool { return m.Msg.MessageID == messageID })
+}
+
+// promptStoredAt is when the prompt the thread waits on was stored; ok is
+// false when it waits on none.
+func (h heldState) promptStoredAt(now time.Time) (at time.Time, ok bool) {
+	if task := h.interrupted(now); task != nil {
+		return task.storedAt, true
+	}
+	return time.Time{}, false
 }
 
 // claimInbox makes the caller threadID's drainer, unless one runs: that one

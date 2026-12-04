@@ -435,7 +435,11 @@ repositories as read-only mirrors beside it.
   *platform*, chosen by @…", or "Working without a workspace…"). The choice is written to
   the thread's row with its Session (`store.Entry.Workspace`), so the later turns of the
   thread run on that Session without asking. Messages written while the prompt was open are
-  held with it and follow the first message in order.
+  held with it and follow the first message in order. Selection uses the thread's turn lock
+  and atomically moves every held message into the inbox. The first carries the workspace
+  name, never its grant; dispatch authorizes it again as the initiator and obtains the grant
+  for `start_session`. A process can stop between selection and dispatch without losing
+  the messages or storing credentials.
 - **Collaborators.** A collaborator's turn runs on the initiator's Session, whose directory
   holds clones of repositories the initiator may read. Their first turn on a thread with a
   workspace asks `authorize_workspace` as them on the thread's workspace. A pass is
@@ -448,8 +452,8 @@ repositories as read-only mirrors beside it.
 - **A collaborator connecting.** Behind the connect prompt the collaborator's messages are
   held for a day, their last five, in the thread's row (`held.workspace_connect`, by person),
   and the prompt says so; past five they are told the oldest went. Their first turn that
-  passes the check, typically their mention once connected, runs the held messages in order
-  and then itself, logging `record=workspace_collaborator_held_run`. Any other answer drops
+  passes the check, typically their mention once connected, moves the held messages and
+  itself into the inbox in one compare-and-set. They run in that order. Any other answer drops
   what is held and says so; a collaborator who never connects has no turn run. The initiator's "allowed" on such a thread says
   the person still needs access to the workspace. Each refusal logs
   `record=workspace_collaborator_refused` beside the outcome's own record. The initiator and
@@ -594,7 +598,9 @@ so on a persistent store (`routing.store: valkey` or `bolt`) a restart changes n
 agent, same initiator, same grants, and the same messages held for the thread — those parked
 while their sender signs in or while the initiator decides on a newcomer, those queued in the
 thread's inbox, and the prompt a paused task waits on. The adapter keeps that held state in the
-row's `held` field, rewrites it after every change and reads it back at start, so a sign-in, an
+row's `held` field. Account-link and Allow queues are mirrored from process memory and restored
+at startup. Interrupted tasks, workspace prompts, collaborator workspace-access queues and the
+inbox are read and changed directly in the row through compare-and-set. A sign-in, an
 Allow or an Approve after a restart replays or resumes as it would have before it, a sign-in
 completed while the gateway was down replays at start, and the queued messages run at start, in
 order (see [Message flow](#message-flow)); a `mute` drops the thread's parked and queued

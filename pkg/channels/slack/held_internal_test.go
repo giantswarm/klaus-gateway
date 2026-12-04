@@ -18,57 +18,55 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
-func TestStorePendingTask_SweepsExpiredEntries(t *testing.T) {
+func TestInterruptedTask_ExpiredReadsAsNone(t *testing.T) {
 	a := &Adapter{}
-	a.storePendingTask("t-old", &pendingTask{TaskID: "old"})
-	a.threadsMu.Lock()
-	a.threads[slackThreadKey("", "t-old")].pending.storedAt = time.Now().Add(-pendingTTL - time.Minute)
-	a.threadsMu.Unlock()
+	a.gw = newMemoryRecorder()
+	storeTask(t, a, "t-old", &interruptedTask{TaskID: "old"})
+	backdateTask(t, a, "", "t-old", time.Now().Add(-heldTTL-time.Minute))
+	storeTask(t, a, "t-new", &interruptedTask{TaskID: "new"})
 
-	a.storePendingTask("t-new", &pendingTask{TaskID: "new"})
-
-	require.False(t, a.hasPendingTask("", "t-old"), "expired pending task must be swept")
-	require.True(t, a.hasPendingTask("", "t-new"))
+	require.False(t, a.hasInterruptedTask(t.Context(), "", "t-old"), "an expired interrupted task reads as none")
+	require.True(t, a.hasInterruptedTask(t.Context(), "", "t-new"))
 }
 
-func TestStorePendingAccess_SweepsExpiredEntries(t *testing.T) {
+func TestParkUntilAllowed_SweepsExpiredEntries(t *testing.T) {
 	a := &Adapter{}
-	a.storePendingAccess("t1", "U-old", &pendingAccessReq{msg: channels.InboundMessage{Text: "old"}})
+	a.parkUntilAllowed("t1", "U-old", &pendingAccessReq{msg: channels.InboundMessage{Text: "old"}})
 	a.pendingAccessMu.Lock()
-	a.pendingAccess[slackThreadKey("", "t1")]["U-old"][0].storedAt = time.Now().Add(-pendingTTL - time.Minute)
+	a.pendingAccess[slackThreadKey("", "t1")]["U-old"][0].storedAt = time.Now().Add(-heldTTL - time.Minute)
 	a.pendingAccessMu.Unlock()
 
-	a.storePendingAccess("t2", "U-new", &pendingAccessReq{msg: channels.InboundMessage{Text: "new"}})
+	a.parkUntilAllowed("t2", "U-new", &pendingAccessReq{msg: channels.InboundMessage{Text: "new"}})
 
 	require.Empty(t, a.takePendingAccess("", "t1", "U-old"), "expired parked request must be swept")
 	require.Len(t, a.takePendingAccess("", "t2", "U-new"), 1)
 }
 
-// storePendingAccess reports new only for the first parked request per (thread,
+// parkUntilAllowed reports new only for the first parked request per (thread,
 // user), so a burst replayed after sign-in posts the consent prompt once.
-func TestStorePendingAccess_ReportsNewOnlyOnce(t *testing.T) {
+func TestParkUntilAllowed_ReportsNewOnlyOnce(t *testing.T) {
 	a := &Adapter{}
-	first, _ := a.storePendingAccess("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: "m1"}})
+	first, _ := a.parkUntilAllowed("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: "m1"}})
 	require.True(t, first, "first parked request for a (thread, user) is new")
 
-	second, _ := a.storePendingAccess("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: "m2"}})
+	second, _ := a.parkUntilAllowed("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: "m2"}})
 	require.False(t, second, "a repeat before approval must not re-prompt")
 
-	other, _ := a.storePendingAccess("t1", "U2", &pendingAccessReq{msg: channels.InboundMessage{Text: "m3"}})
+	other, _ := a.parkUntilAllowed("t1", "U2", &pendingAccessReq{msg: channels.InboundMessage{Text: "m3"}})
 	require.True(t, other, "a different user in the same thread is prompted independently")
 }
 
 // The pending-access queue keeps every message a newcomer sends before the
-// grant, in order, bounded by maxParkedPerThread (oldest dropped).
-func TestStorePendingAccess_QueueOrderAndCap(t *testing.T) {
+// grant, in order, bounded by maxParkedMessages (oldest dropped).
+func TestParkUntilAllowed_QueueOrderAndCap(t *testing.T) {
 	a := &Adapter{}
-	for i := 1; i <= maxParkedPerThread+2; i++ {
-		_, dropped := a.storePendingAccess("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: fmt.Sprintf("m%d", i)}})
-		require.Equal(t, i > maxParkedPerThread, dropped, "an eviction is reported exactly when the cap overflows (message %d)", i)
+	for i := 1; i <= maxParkedMessages+2; i++ {
+		_, dropped := a.parkUntilAllowed("t1", "U1", &pendingAccessReq{msg: channels.InboundMessage{Text: fmt.Sprintf("m%d", i)}})
+		require.Equal(t, i > maxParkedMessages, dropped, "an eviction is reported exactly when the cap overflows (message %d)", i)
 	}
 
 	got := a.takePendingAccess("", "t1", "U1")
-	require.Len(t, got, maxParkedPerThread, "the queue is capped")
+	require.Len(t, got, maxParkedMessages, "the queue is capped")
 	var texts []string
 	for _, r := range got {
 		texts = append(texts, r.msg.Text)
@@ -77,14 +75,14 @@ func TestStorePendingAccess_QueueOrderAndCap(t *testing.T) {
 	require.Empty(t, a.takePendingAccess("", "t1", "U1"), "take clears the queue")
 }
 
-// takePendingLogin drops entries older than pendingTTL, so a sign-in completed
+// takePendingLogin drops entries older than heldTTL, so a sign-in completed
 // long after the message was parked does not replay a stale question.
 func TestTakePendingLogin_DropsExpiredEntries(t *testing.T) {
 	a := &Adapter{}
 	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T1", Text: "stale"}})
 	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T1", Text: "fresh"}})
 	a.pendingLoginMu.Lock()
-	a.pendingLogin["U1"][slackThreadKey("", "T1")][0].storedAt = time.Now().Add(-pendingTTL - time.Minute)
+	a.pendingLogin["U1"][slackThreadKey("", "T1")][0].storedAt = time.Now().Add(-heldTTL - time.Minute)
 	a.pendingLoginMu.Unlock()
 
 	got := a.takePendingLogin("U1")
@@ -157,13 +155,13 @@ func queuedAt(text, ts string, at time.Time) queuedMessage {
 	return queuedMessage{heldMessage: heldMessageOf(msg, "C1", at)}
 }
 
-// A message that waited in a thread's inbox longer than pendingTTL is not run
+// A message that waited in a thread's inbox longer than heldTTL is not run
 // when a new process reads the inbox back, and its sender is told; the fresh
 // one beside it runs, and both leave the row.
 func TestRecoverTurns_ExpiredQueuedMessageIsNotRun(t *testing.T) {
 	h := newInboxHarness(t)
 	h.queue(t,
-		queuedAt("stale", "100.001", time.Now().Add(-pendingTTL-time.Minute)),
+		queuedAt("stale", "100.001", time.Now().Add(-heldTTL-time.Minute)),
 		queuedAt("fresh", "100.002", time.Now()),
 	)
 
@@ -181,13 +179,13 @@ func TestRecoverTurns_ExpiredQueuedMessageIsNotRun(t *testing.T) {
 }
 
 // A message that waits behind a prompt nobody answers expires on time: its
-// sender is told when it has waited pendingTTL, with no further event in the
+// sender is told when it has waited heldTTL, with no further event in the
 // thread, and it leaves the row without running.
 func TestQueue_MessageBehindAnUnansweredPromptExpiresOnTime(t *testing.T) {
 	h := newInboxHarness(t)
 	const expiresIn = 300 * time.Millisecond
-	h.queue(t, queuedAt("before the prompt", "100.001", time.Now().Add(-pendingTTL+expiresIn)))
-	h.adapter.storePendingTask("100.000", &pendingTask{TaskID: "task-1", AgentRef: "worker", Channel: "C1", ChannelID: "C1"})
+	h.queue(t, queuedAt("before the prompt", "100.001", time.Now().Add(-heldTTL+expiresIn)))
+	storeTask(t, h.adapter, "100.000", &interruptedTask{TaskID: "task-1", AgentRef: "worker", Channel: "C1", ChannelID: "C1"})
 
 	h.adapter.kickInbox("C1", "100.000")
 

@@ -9,6 +9,13 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next - Slack prompt request binding
+
+Approval and question controls identify the exact HITL request, including repeated
+interruptions of one A2A task. Older public controls are accepted only from their recorded
+Slack message. An older URL elicitation's **Not now** control may be rejected because it
+cannot identify its request; reply `Not now` in the thread or use a newly posted prompt.
+
 ## 4.22.1 - canonical Muster metadata keys
 
 Run Muster 5.68.1 or later, or 6.0.0-rc.25 or later on the 6.0 candidate line.

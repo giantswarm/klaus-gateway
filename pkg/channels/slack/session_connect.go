@@ -14,7 +14,7 @@ import (
 // waiting line everyone sees and the card in the person's DM, in a DM
 // conversation the latest card, a message of the conversation. A re-issued
 // prompt refreshes the line and the DM card in place, and the settled
-// consent rewrites them. Kept for pendingTTL, the lifetime of a parked
+// consent rewrites them. Kept for heldTTL, the lifetime of a parked
 // message: the link's own expiry only ends its click's continuation.
 type sessionConnectSurfaces struct {
 	channel  string // the thread's channel
@@ -66,7 +66,7 @@ func (a *Adapter) recordSessionConnect(slackUser, threadID string, s sessionConn
 		a.sessionConnects = make(map[userThread]ttlEntry[sessionConnectSurfaces])
 	}
 	sweepExpired(a.sessionConnects, now)
-	a.sessionConnects[sessionConnectKey(s.channel, slackUser, threadID)] = ttlEntry[sessionConnectSurfaces]{value: s, expires: now.Add(pendingTTL)}
+	a.sessionConnects[sessionConnectKey(s.channel, slackUser, threadID)] = ttlEntry[sessionConnectSurfaces]{value: s, expires: now.Add(heldTTL)}
 }
 
 // takeSessionConnect returns and forgets the surfaces of (slackUser,

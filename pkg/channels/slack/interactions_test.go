@@ -203,7 +203,7 @@ func TestInteractionsHandler_Approve(t *testing.T) {
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
 
 	// Seed a pending task.
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -242,7 +242,7 @@ func TestInteractionsHandler_Approve(t *testing.T) {
 	require.True(t, strings.HasPrefix(gotText.(string), "Approved by <@U001> · <!date^"), "the card names who approved, and when: %v", gotText)
 
 	// Pending task should be cleared.
-	require.Nil(t, a.takePendingTask("C001", "T001"))
+	require.Nil(t, takeTask(t, a, "C001", "T001"))
 }
 
 // linkedOBO returns a fixed token for one linked Slack user and
@@ -296,7 +296,7 @@ func newDecisionAdapter(t *testing.T, gw channels.Gateway, obo OBOTokenSource) (
 	// The clicker must be permitted; the first user to interact becomes the
 	// thread initiator.
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -395,7 +395,7 @@ func newCorruptDecisionAdapter(t *testing.T, gw channels.Gateway, obo OBOTokenSo
 	require.NoError(t, a.Start(t.Context(), gw))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
 	return a, func() []string {
 		mu.Lock()
 		defer mu.Unlock()
@@ -437,7 +437,7 @@ func TestHandleDecision_CorruptSessionResetsUnderTurnIdentity(t *testing.T) {
 		"the reset deletes the initiator's session under the initiator's token")
 	require.Contains(t, strings.Join(posts(), "\n"), "The session is reset",
 		"the thread is told the session was reset")
-	require.False(t, a.hasPendingTask("C001", "T001"),
+	require.False(t, a.hasInterruptedTask(t.Context(), "C001", "T001"),
 		"a task inside the deleted session must not stay pending")
 }
 
@@ -446,7 +446,7 @@ func TestHandleDecision_CorruptSessionResetsUnderTurnIdentity(t *testing.T) {
 // branch re-stores it, but the recovery deletes the session it points into,
 // so the handle is dropped and the retry-inviting failure note is replaced by
 // the reset notice.
-func TestHandleDecision_CorruptSessionPreStreamDropsPendingTask(t *testing.T) {
+func TestHandleDecision_CorruptSessionPreStreamDropsInterruptedTask(t *testing.T) {
 	gw := &fakeGateway{Facade: newMemoryRecorder(),
 		sendErr:        errCorruptHistoryUnit,
 		onResetSession: func(channels.InboundMessage) (bool, error) { return true, nil },
@@ -456,7 +456,7 @@ func TestHandleDecision_CorruptSessionPreStreamDropsPendingTask(t *testing.T) {
 	err := a.handleDecision(t.Context(), "C001", "T001", "MSG001", "U001", hitlAction{kind: hitlApprove})
 	require.Error(t, err)
 
-	require.False(t, a.hasPendingTask("C001", "T001"),
+	require.False(t, a.hasInterruptedTask(t.Context(), "C001", "T001"),
 		"the re-stored task points into the deleted session and must be dropped")
 	all := strings.Join(posts(), "\n")
 	require.Contains(t, all, "The session is reset", "the reset notice is posted")
@@ -478,14 +478,14 @@ func TestSignInClickIsBareAck(t *testing.T) {
 	}
 	require.NoError(t, a.Start(t.Context(), &fakeGateway{Facade: newMemoryRecorder()}))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
-	a.storePendingTask("T001", &pendingTask{TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
 
 	serveInteraction(t, a, secret, oboSignIn, "T001", "C001", "MSG001", "U001")
 
 	time.Sleep(100 * time.Millisecond)
 	posts, updates, ephemeral := sink.counts()
 	require.Zero(t, posts+updates+ephemeral, "a sign-in click must trigger no Slack call")
-	require.True(t, a.hasPendingTask("C001", "T001"), "a sign-in click must not consume the pending task")
+	require.True(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "a sign-in click must not consume the pending task")
 }
 
 // A button decision that fails before the stream starts must tell the thread:
@@ -497,7 +497,7 @@ func TestHandleDecision_ResumeFailurePostsNote(t *testing.T) {
 
 	err := a.handleDecision(t.Context(), "C001", "T001", "MSG001", "U001", hitlAction{kind: hitlApprove})
 	require.Error(t, err)
-	require.NotNil(t, a.takePendingTask("C001", "T001"), "the task must be re-stored so a typed reply can retry")
+	require.NotNil(t, takeTask(t, a, "C001", "T001"), "the task must be re-stored so a typed reply can retry")
 	require.Contains(t, paths(), "/chat.postMessage", "a failure note must reach the thread")
 }
 
@@ -631,7 +631,7 @@ func TestHandleDecision_OBO_TokenMintFailurePreservesTask(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U_OTHER") // clicker owns the thread; isolate the token gate
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -657,7 +657,7 @@ func TestHandleDecision_OBO_TokenMintFailurePreservesTask(t *testing.T) {
 	}
 	sink.mu.Unlock()
 	require.Len(t, threadPosts, 1, "the thread notice must be the only message posted in the thread (no resume placeholder)")
-	require.True(t, a.hasPendingTask("C001", "T001"), "pending task must be preserved for retry")
+	require.True(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "pending task must be preserved for retry")
 	require.Zero(t, gw.sendCount(), "the paused task must not be resumed on token-mint failure")
 }
 
@@ -679,7 +679,7 @@ func TestHandleDecision_OBO_SuccessResumes(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U_LINKED") // clicker owns the thread
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -693,7 +693,7 @@ func TestHandleDecision_OBO_SuccessResumes(t *testing.T) {
 	}, flowWait, 10*time.Millisecond, "a linked clicker must resume the paused task")
 
 	require.True(t, slices.ContainsFunc(sink.updateTexts(), func(s string) bool { return strings.HasPrefix(s, "Approved by <@U_LINKED> · ") }), "success path must rewrite the card to name who approved")
-	require.False(t, a.hasPendingTask("C001", "T001"), "resumed task must be consumed")
+	require.False(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "resumed task must be consumed")
 	require.Equal(t, "human-token", gw.lastCompletion().BearerToken, "the resume must carry the clicker's human token")
 	require.NotNil(t, gw.lastCompletion().Decision, "the resume carries the decision")
 }
@@ -733,7 +733,7 @@ func TestInteractionsHandler_OnlookerCannotDecide(t *testing.T) {
 
 	// U001 owns the thread; a pending tool call awaits a decision.
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
 
 	// An onlooker (U999) clicks Approve.
 	serveInteraction(t, a, secret, "hitl_approve", "T001", "C001", "MSG001", "U999")
@@ -750,7 +750,7 @@ func TestInteractionsHandler_OnlookerCannotDecide(t *testing.T) {
 	mu.Lock()
 	require.Zero(t, resumes, "an onlooker click must not resume or cancel the task")
 	mu.Unlock()
-	require.NotNil(t, a.takePendingTask("C001", "T001"), "pending task left intact for the owner")
+	require.NotNil(t, takeTask(t, a, "C001", "T001"), "pending task left intact for the owner")
 }
 
 func TestSelectedChoiceIndices(t *testing.T) {
@@ -825,7 +825,7 @@ func TestHandleDecision_FormResumesWithTypedAnswer(t *testing.T) {
 			}
 			require.NoError(t, a.Start(t.Context(), gw))
 			a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-			a.storePendingTask("T001", &pendingTask{
+			storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 				TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 				Prompt: &channels.HitlPrompt{
 					ToolName: channels.AskUserToolName,
@@ -885,7 +885,7 @@ func TestHandleDecision_FormResumesWithPerQuestionAnswers(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), gw))
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -950,7 +950,7 @@ func TestHandleDecision_FormIncompleteNudges(t *testing.T) {
 	}
 	require.NoError(t, a.Start(t.Context(), gw))
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: &channels.HitlPrompt{
 			ToolName: channels.AskUserToolName,
@@ -990,7 +990,7 @@ func TestHandleDecision_FormIncompleteNudges(t *testing.T) {
 		return eph >= 1
 	}, flowWait, 10*time.Millisecond, "incomplete form must nudge the user")
 	require.Zero(t, gw.sendCount(), "incomplete form must not resume the task")
-	require.True(t, a.hasPendingTask("C001", "T001"), "incomplete form must leave the task pending")
+	require.True(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "incomplete form must leave the task pending")
 	require.Contains(t, sink.ephemeralTexts(), formIncompleteNudge, "partial form must use the answer-every-question nudge")
 	posts, updates, _ := sink.counts()
 	require.Zero(t, posts, "incomplete form must not mint a token or prompt sign-in")
@@ -1011,7 +1011,7 @@ func TestHandleDecision_FormEmptyUsesFormNudge(t *testing.T) {
 	}
 	require.NoError(t, a.Start(t.Context(), gw))
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: &channels.HitlPrompt{
 			ToolName: channels.AskUserToolName,
@@ -1029,7 +1029,7 @@ func TestHandleDecision_FormEmptyUsesFormNudge(t *testing.T) {
 		return slices.Contains(sink.ephemeralTexts(), formIncompleteNudge)
 	}, flowWait, 10*time.Millisecond, "empty form must use the answer-every-question nudge")
 	require.Zero(t, gw.sendCount(), "empty form must not resume the task")
-	require.True(t, a.hasPendingTask("C001", "T001"), "empty form must leave the task pending")
+	require.True(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "empty form must leave the task pending")
 }
 
 // A Submit whose selected indices are all out of range for the pending prompt
@@ -1047,7 +1047,7 @@ func TestHandleDecision_FormStaleSelectionNudges(t *testing.T) {
 	}
 	require.NoError(t, a.Start(t.Context(), gw))
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: &channels.HitlPrompt{
 			ToolName: channels.AskUserToolName,
@@ -1090,7 +1090,7 @@ func TestHandleDecision_FormStaleSelectionNudges(t *testing.T) {
 		return slices.Contains(sink.ephemeralTexts(), formIncompleteNudge)
 	}, flowWait, 10*time.Millisecond, "stale form selection must nudge, not resume")
 	require.Zero(t, gw.sendCount(), "stale form selection must not resume the task")
-	require.True(t, a.hasPendingTask("C001", "T001"), "stale form selection must leave the task pending")
+	require.True(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "stale form selection must leave the task pending")
 }
 
 // A Submit click on a multi-select ask_user widget resumes the paused task with
@@ -1109,7 +1109,7 @@ func TestHandleDecision_SubmitResumesWithSelectedAnswers(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-abc",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -1169,7 +1169,7 @@ func TestHandleDecision_SubmitWithNoSelectionIsNudged(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), gw))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: askUserPrompt(false, "A", "B"),
 	})
@@ -1183,7 +1183,7 @@ func TestHandleDecision_SubmitWithNoSelectionIsNudged(t *testing.T) {
 	}, flowWait, 10*time.Millisecond, "empty submit must nudge the user")
 	require.Contains(t, sink.ephemeralTexts(), choiceSelectNudge, "the nudge asks for a choice")
 	require.Zero(t, gw.sendCount(), "empty submit must not resume the task")
-	require.True(t, a.hasPendingTask("C001", "T001"), "empty submit must leave the task pending")
+	require.True(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "empty submit must leave the task pending")
 }
 
 // An onlooker clicking Submit with nothing selected must be refused by the
@@ -1203,7 +1203,7 @@ func TestHandleDecision_OnlookerEmptySubmitIsRefused(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), gw))
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 		Prompt: askUserPrompt(false, "A", "B"),
 	})
@@ -1218,7 +1218,7 @@ func TestHandleDecision_OnlookerEmptySubmitIsRefused(t *testing.T) {
 	require.Contains(t, sink.ephemeralTexts(), accessDecisionRefusal, "onlooker must be refused, not nudged")
 	require.NotContains(t, sink.ephemeralTexts(), choiceSelectNudge, "onlooker must not see the choice-select nudge")
 	require.Zero(t, gw.sendCount(), "onlooker submit must not resume the task")
-	require.True(t, a.hasPendingTask("C001", "T001"), "onlooker submit must leave the task pending")
+	require.True(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "onlooker submit must leave the task pending")
 }
 
 func TestThreadGate_Active(t *testing.T) {
@@ -1240,9 +1240,9 @@ func TestThreadGate_Active(t *testing.T) {
 	require.True(t, active("T001"))
 
 	// Pending task on a different thread.
-	a.storePendingTask("T002", &pendingTask{TaskID: "x", Channel: "C001"})
+	storeTask(t, a, "T002", &interruptedTask{TaskID: "x", Channel: "C001"})
 	require.True(t, active("T002"))
-	require.False(t, a.hasPendingTask("C002", "T002"))
+	require.False(t, a.hasInterruptedTask(t.Context(), "C002", "T002"))
 	require.False(t, active("T003"))
 }
 
@@ -1281,7 +1281,7 @@ func TestThreadReplyDroppedWhenNotInThread(t *testing.T) {
 // oldest), and isolates threads from one another.
 func TestParkPendingLogin_OrderedAndCappedPerThread(t *testing.T) {
 	a := &Adapter{}
-	for i := 1; i <= maxParkedPerThread+2; i++ {
+	for i := 1; i <= maxParkedMessages+2; i++ {
 		a.parkPendingLogin("U1", &pendingLoginReq{
 			msg: channels.InboundMessage{ThreadID: "T1", Text: fmt.Sprintf("m%d", i)},
 		})
@@ -1289,7 +1289,7 @@ func TestParkPendingLogin_OrderedAndCappedPerThread(t *testing.T) {
 	a.parkPendingLogin("U1", &pendingLoginReq{msg: channels.InboundMessage{ThreadID: "T2", Text: "other"}})
 
 	got := a.takePendingLogin("U1")
-	require.Len(t, got[slackThreadKey("", "T1")], maxParkedPerThread, "each thread's queue is capped")
+	require.Len(t, got[slackThreadKey("", "T1")], maxParkedMessages, "each thread's queue is capped")
 	var texts []string
 	for _, r := range got[slackThreadKey("", "T1")] {
 		texts = append(texts, r.msg.Text)
@@ -1569,7 +1569,7 @@ func TestHandleDecision_StaleSubmitRefusedAsSuperseded(t *testing.T) {
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
 	// The thread's CURRENT pending prompt (task-B): one question, choices x/y.
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID:    "task-B",
 		AgentRef:  "worker",
 		Channel:   "C001",
@@ -1588,7 +1588,7 @@ func TestHandleDecision_StaleSubmitRefusedAsSuperseded(t *testing.T) {
 		"channel":   map[string]any{"id": "C001"},
 		"container": map[string]any{"message_ts": "MSG-OLD-FORM"},
 		"message":   map[string]any{"thread_ts": "T001"},
-		"actions":   []any{map[string]any{"action_id": hitlSubmit, "value": encodeHitlValue("T001", "task-A")}},
+		"actions":   []any{map[string]any{"action_id": hitlSubmit, "value": encodeHitlValue("T001", "task-A", "")}},
 		"state": map[string]any{"values": map[string]any{
 			hitlQGroupPrefix + "_0": map[string]any{hitlGroup: map[string]any{
 				"selected_option": map[string]any{"value": "0"},
@@ -1614,7 +1614,7 @@ func TestHandleDecision_StaleSubmitRefusedAsSuperseded(t *testing.T) {
 		return false
 	}, flowWait, 10*time.Millisecond, "the stale prompt message is rewritten as superseded")
 	require.Zero(t, gw.sendCount(), "a stale click must not resume the newer pending task")
-	require.True(t, a.hasPendingTask("C001", "T001"), "the pending task stays resumable")
+	require.True(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "the pending task stays resumable")
 }
 
 // A legacy button value (raw threadID, no task binding) still routes: the
@@ -1633,7 +1633,7 @@ func TestHandleDecision_LegacyRawValueStillRoutes(t *testing.T) {
 	require.NoError(t, a.Start(t.Context(), gw))
 
 	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U001")
-	a.storePendingTask("T001", &pendingTask{
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001",
 		TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001",
 	})
 
@@ -1642,4 +1642,63 @@ func TestHandleDecision_LegacyRawValueStillRoutes(t *testing.T) {
 	require.Eventually(t, func() bool { return gw.sendCount() == 1 },
 		flowWait, 10*time.Millisecond, "the legacy approve click resumes the task")
 	require.Equal(t, "task-abc", gw.lastCompletion().TaskID)
+}
+
+// newReplicaPair starts two adapters on one store, as two gateway processes
+// sharing the routing store run, each with its own gateway counting what it
+// resumes.
+func newReplicaPair(t *testing.T, secret string) (a, b *Adapter, gwA, gwB *fakeGateway) {
+	t.Helper()
+	srv, _ := newIxSlackServer(t)
+	shared := newMemoryRecorder()
+	start := func() (*Adapter, *fakeGateway) {
+		gw := &fakeGateway{Facade: shared, deltas: []channels.OutboundDelta{{Content: "done"}, {Done: true}}}
+		replica := &Adapter{
+			APIBase:      srv.URL,
+			Secrets:      Secrets{BotToken: "test-bot-token", SigningSecret: secret}, //nolint:gosec
+			DefaultAgent: "worker",
+			OBO:          linkedOBO{user: "U_LINKED", token: "human-token"},
+		}
+		require.NoError(t, replica.Start(t.Context(), gw))
+		t.Cleanup(func() { _ = replica.Stop(context.Background()) })
+		return replica, gw
+	}
+	a, gwA = start()
+	b, gwB = start()
+	a.accessPolicy().SetInitiator(t.Context(), "C001", "T001", "U_LINKED")
+	return a, b, gwA, gwB
+}
+
+// A click that reaches another process than the one that posted the prompt
+// resumes the task: the interrupted task is the thread's row's, not a
+// process's.
+func TestHandleDecision_ClickOnAnotherReplicaResumes(t *testing.T) {
+	const secret = "test-secret"
+	a, b, gwA, gwB := newReplicaPair(t, secret)
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+
+	serveInteraction(t, b, secret, "hitl_approve", "T001", "C001", "MSG001", "U_LINKED")
+
+	require.Eventually(t, func() bool { return gwB.sendCount() == 1 }, flowWait, 10*time.Millisecond,
+		"the replica that got the click resumes the task the other one stored")
+	require.Zero(t, gwA.sendCount())
+	require.False(t, a.hasInterruptedTask(t.Context(), "C001", "T001"), "the resumed task leaves the row for both replicas")
+}
+
+// Two clicks on one prompt, each reaching another process, resume the task
+// once: taking it from the row is a compare-and-set only one of them wins.
+func TestHandleDecision_ClicksOnTwoReplicasResumeOnce(t *testing.T) {
+	const secret = "test-secret"
+	a, b, gwA, gwB := newReplicaPair(t, secret)
+	storeTask(t, a, "T001", &interruptedTask{PromptTS: "MSG001", TaskID: "task-abc", AgentRef: "worker", Channel: "C001", ChannelID: "C001"})
+
+	var clicks sync.WaitGroup
+	for _, replica := range []*Adapter{a, b} {
+		clicks.Go(func() { serveInteraction(t, replica, secret, "hitl_approve", "T001", "C001", "MSG001", "U_LINKED") })
+	}
+	clicks.Wait()
+
+	sends := func() int { return gwA.sendCount() + gwB.sendCount() }
+	require.Eventually(t, func() bool { return sends() == 1 }, flowWait, 10*time.Millisecond, "one click resumes the task")
+	require.Never(t, func() bool { return sends() > 1 }, 200*time.Millisecond, 10*time.Millisecond, "the other click resumes nothing")
 }

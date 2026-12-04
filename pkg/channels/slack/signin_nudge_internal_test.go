@@ -16,12 +16,12 @@ import (
 
 // The sign-in nudge throttle re-arms on signInNudgeTTL (the link URL's state
 // lifetime, musterlink.DefaultStateTTL) while the
-// throttle entry itself lives pendingTTL (24 hours) in its rewrite-anchor
+// throttle entry itself lives heldTTL (24 hours) in its rewrite-anchor
 // role. Suppressing on the entry's own expiry would leave the user parked
 // behind a button whose URL died 15 minutes in.
 func TestShouldPostSignInNudge(t *testing.T) {
 	now := time.Now()
-	require.Less(t, signInNudgeTTL, pendingTTL,
+	require.Less(t, signInNudgeTTL, heldTTL,
 		"the nudge window must be shorter than the anchor retention it is carved out of")
 
 	require.True(t, shouldPostSignInNudge(ttlEntry[signInAnchor]{}, false, now),
@@ -29,14 +29,14 @@ func TestShouldPostSignInNudge(t *testing.T) {
 
 	live := ttlEntry[signInAnchor]{
 		value:   signInAnchor{ts: "1.1", nudgedAt: now.Add(-signInNudgeTTL + time.Minute)},
-		expires: now.Add(pendingTTL),
+		expires: now.Add(heldTTL),
 	}
 	require.False(t, shouldPostSignInNudge(live, true, now),
 		"a prompt whose link is still valid suppresses the nudge")
 
 	deadLink := ttlEntry[signInAnchor]{
 		value:   signInAnchor{ts: "1.1", nudgedAt: now.Add(-signInNudgeTTL)},
-		expires: now.Add(pendingTTL),
+		expires: now.Add(heldTTL),
 	}
 	require.True(t, shouldPostSignInNudge(deadLink, true, now),
 		"a prompt whose link state expired re-nudges even though the anchor entry is retained")
@@ -50,7 +50,7 @@ func TestShouldPostSignInNudge(t *testing.T) {
 
 	burst := ttlEntry[signInAnchor]{
 		value:   signInAnchor{channel: "C1", ephemeral: true, nudgedAt: now.Add(-signInReissueAfter + time.Second)},
-		expires: now.Add(pendingTTL),
+		expires: now.Add(heldTTL),
 	}
 	require.False(t, shouldPostSignInNudge(burst, true, now),
 		"a burst of messages right after a channel prompt prompts once")
@@ -62,7 +62,7 @@ func TestShouldPostSignInNudge(t *testing.T) {
 
 	dmLater := ttlEntry[signInAnchor]{
 		value:   signInAnchor{channel: "D1", ts: "1.1", nudgedAt: now.Add(-signInReissueAfter)},
-		expires: now.Add(pendingTTL),
+		expires: now.Add(heldTTL),
 	}
 	require.False(t, shouldPostSignInNudge(dmLater, true, now),
 		"a DM prompt is a message that stays, so its live link is not re-issued")
@@ -80,7 +80,7 @@ func TestMaybePostSignIn_RepromptsAfterLinkExpiry(t *testing.T) {
 	a.signInPrompted = map[userThread]ttlEntry[signInAnchor]{
 		userThreadKey("D1", "T1", "U1"): {
 			value:   signInAnchor{channel: "D1", ts: "old.000", nudgedAt: staleAt},
-			expires: time.Now().Add(pendingTTL),
+			expires: time.Now().Add(heldTTL),
 		},
 	}
 	a.signInPromptedMu.Unlock()
@@ -356,7 +356,7 @@ func TestSignInPromptBody_Trigger(t *testing.T) {
 // A parked message is replayed once the link completes, so its card says so;
 // a bare "login" is parked too but dropped at replay, so its card promises
 // nothing.
-func TestParkForLogin_TriggerFollowsTheMessage(t *testing.T) {
+func TestParkUntilLinked_TriggerFollowsTheMessage(t *testing.T) {
 	for _, tc := range []struct {
 		text     string
 		promises bool
@@ -368,7 +368,7 @@ func TestParkForLogin_TriggerFollowsTheMessage(t *testing.T) {
 		t.Run(tc.text, func(t *testing.T) {
 			a, srv := newTestAdapter(t)
 			a.OBO = deadLinkOBO{}
-			a.parkForLogin(t.Context(), channels.InboundMessage{ThreadID: "T1", Text: tc.text}, "C1", "U1")
+			a.parkUntilLinked(t.Context(), channels.InboundMessage{ThreadID: "T1", Text: tc.text}, "C1", "U1")
 			srv.mu.Lock()
 			defer srv.mu.Unlock()
 			require.Len(t, srv.ephemeralTexts, 1)
@@ -399,7 +399,7 @@ func TestMaybePostSignIn_SupersededChannelPromptWarnsOnTheFreshOne(t *testing.T)
 	a.signInPrompted = map[userThread]ttlEntry[signInAnchor]{
 		userThreadKey("C1", "T1", "U1"): {
 			value:   signInAnchor{channel: "C1", ephemeral: true, nudgedAt: staleAt},
-			expires: time.Now().Add(pendingTTL),
+			expires: time.Now().Add(heldTTL),
 		},
 	}
 	a.signInPromptedMu.Unlock()

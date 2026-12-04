@@ -55,7 +55,7 @@ func TestDefaultWorkspace_MentionStartsInTheDefaultWithoutAPrompt(t *testing.T) 
 	require.Contains(t, turns[1], "and on staging?")
 	require.Empty(t, workspacePrompts(fake), "nobody is asked")
 	require.Zero(t, wm.calls("list_workspaces"), "nothing is listed")
-	require.Equal(t, []string{"Bearer tok1"}, authorizeBearers(wm), "authorized as the initiator, once")
+	require.Equal(t, []string{"Bearer tok1", "Bearer tok1"}, authorizeBearers(wm), "authorized as the initiator for selection and queued dispatch")
 	require.Contains(t, allText(fake.pathCalls("chat.postMessage")),
 		"Working in workspace *platform*, this agent's default. To work in another, start with `/swarmgeist` and pick it.")
 

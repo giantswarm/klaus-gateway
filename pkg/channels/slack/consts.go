@@ -445,6 +445,13 @@ const busyNotice = "Still answering the previous message. Send this one again on
 // could not record the thread, so the turn was not run. Ephemeral, in-thread.
 const storeUnavailableNotice = "The thread state could not be read, so your message was not sent to the agent. Try again in a moment."
 
+// answerStoreUnavailableNotice tells a person who clicked a prompt that the
+// thread's row could not be read or written, so their answer did not reach
+// the agent; the prompt stays as it is.
+const answerStoreUnavailableNotice = "The thread state could not be accessed, so your answer was not sent to the agent. Try again in a moment."
+
+const promptNotReadyNotice = "This prompt is not ready to accept an answer. Try again in a moment."
+
 const tokenErrorNotice = "Your Giant Swarm sign-in could not be refreshed. Try again in a moment. If it keeps failing, mention the bot with `login` to sign in again."
 
 // loginRefreshFailedNotice is shown (ephemerally) before the sign-in prompt
@@ -539,7 +546,7 @@ const (
 // that starts a conversation of their own (%s), collaboratorWorkspaceUnavailableNote says why the check could
 // not decide (%s), collaboratorWorkspaceCheckFailedNote is the answer when
 // nobody could be asked, and collaboratorWorkspaceConnectTail follows the
-// connect prompt, whose message is held for pendingTTL;
+// connect prompt, whose message is held for heldTTL;
 // collaboratorWorkspaceHeldDroppedTail follows any other answer that drops
 // the messages held meanwhile. collaboratorWorkspaceAllowedTail follows the
 // initiator's
@@ -570,7 +577,7 @@ const accessDeniedNewcomerNotice = "The thread owner declined, so the agent does
 
 // parkedDropNotice is shown (ephemerally) to a user whose parked messages
 // overflowed the per-thread cap, so the drop is visible and the user knows to
-// resend. %d is maxParkedPerThread.
+// resend. %d is maxParkedMessages.
 const parkedDropNotice = "Only your last %d messages are held here; earlier ones were dropped. Send them again when the agent can act on your messages."
 
 // parkedDropNoticeTTL bounds how often the parked-drop notice repeats per

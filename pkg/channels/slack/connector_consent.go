@@ -27,6 +27,7 @@ type SignInAnswerer interface {
 // elicitation's id, is the accept of the URL elicitation, and the first one
 // runs the continuation. Later ones continue nothing.
 type connectorCompletion struct {
+	requestID string
 	slackUser string // raw Slack user ID (U…) the prompt is for
 	channel   string // Slack channel the prompt was posted in
 	threadTS  string // thread root ("" for a channel-level prompt)
@@ -324,8 +325,18 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion
 // resumeSignInTask resumes a task paused on a runtime's sign-in with accept,
 // if it is still paused on it.
 func (a *Adapter) resumeSignInTask(ctx context.Context, entry connectorCompletion) {
-	if a.pendingSignIn(entry.channel, entry.threadTS, entry.signInTask) == nil {
+	task, err := a.interruptedOnURLElicitation(ctx, entry.channel, entry.threadTS, entry.signInTask)
+	if err != nil {
+		a.Logger.Warn("slack: URL elicitation state unavailable, accept not sent", "thread", entry.threadTS, "error", err)
+		a.postResumeFailureNote(ctx, a.apiClient(), entry.channel, entry.threadTS, err)
+		return
+	}
+	if task == nil {
 		a.Logger.Info("slack: Done for a task no longer paused on it", "user", entry.slackUser, "thread", entry.threadTS, "task", entry.signInTask)
+		return
+	}
+	if entry.requestID == "" || entry.requestID != task.Prompt.RequestID || entry.elicitationID != task.Prompt.SignIn.ElicitationID {
+		a.Logger.Info("slack: Done for a superseded URL elicitation", "thread", entry.threadTS, "task", entry.signInTask)
 		return
 	}
 	msg := channels.InboundMessage{
@@ -334,6 +345,8 @@ func (a *Adapter) resumeSignInTask(ctx context.Context, entry connectorCompletio
 		ThreadID:  entry.threadTS,
 		Text:      signInResumeText,
 		SenderID:  entry.slackUser,
+		TaskID:    task.TaskID,
+		Decision:  &channels.HitlDecision{Type: channels.DecisionApprove, RequestID: entry.requestID},
 	}
 	if err := a.replayDispatch(ctx, msg, entry.channel); err != nil && !errors.Is(err, context.Canceled) {
 		a.Logger.Log(ctx, failureLogLevel(err), "slack: resume after Done failed", "user", entry.slackUser, "thread", entry.threadTS, "failure_class", channels.ClassifyFailure(err), "error", err)
