@@ -45,6 +45,7 @@ _Avoid_: Authorization, elicitation completion
 
 **Account-link notice**:
 A thread's shared message naming the people awaiting account linking and those who have linked their accounts.
+Its linked users describe completed account links, not current token validity or thread access. Prompt identities and delivery revisions are local presentation records, not OAuth grants, MCP elicitation identities or A2A task states.
 
 **Slack message reference**:
 The channel ID and message timestamp that together identify a Slack message.

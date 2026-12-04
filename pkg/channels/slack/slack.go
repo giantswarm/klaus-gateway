@@ -397,11 +397,8 @@ const userEmailCacheTTL = time.Hour
 // and account linking, or per thread for workspace selection.
 const maxParkedMessages = 5
 
-// heldTTL bounds how long anything a thread holds is kept: a parked message,
-// a queued one, an interrupted task, a workspace choice. An entry this old is
-// abandoned: the interrupted A2A task has long been resumable by nobody. The
-// Account-link prompts and notices live as
-// long, so they outlast the messages they serve.
+// heldTTL bounds parked and queued messages, interrupted tasks, workspace
+// choices and account-link presentation records.
 const heldTTL = 24 * time.Hour
 
 // localStore owns the fallback review and delivery records until Stop.

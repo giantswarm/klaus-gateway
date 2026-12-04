@@ -240,7 +240,9 @@ or `helm/`. Add a line when a review finds a new one.
   retry unfinished delivery, including rows with no parked input. A successful account link is
   independent of Slack availability. Authorization URLs, credentials and `response_url` handles
   are not stored in held state. A crash between a Slack post and its reference write can leave a
-  duplicate; lock loss can allow stale delivery until reconciliation restores the latest state.
+  duplicate; lock loss can allow stale Slack writes even when their acknowledgment is rejected.
+  A successful channel ephemeral settles delivery when its optional DM is unavailable. An
+  expired thread notice is updated before its message reference is discarded.
 
 ## Tests
 

@@ -3,10 +3,13 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,9 +17,102 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
-
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
+
+func TestAccountLinkUnavailableDMDoesNotRepeatEphemeral(t *testing.T) {
+	adapter, sink := newTestAdapter(t)
+	adapter.OBO = deadLinkOBO{}
+	fallback := sink.handler()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if strings.HasSuffix(request.URL.Path, "chat.postMessage") {
+			var body map[string]any
+			if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+				http.Error(writer, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if body["channel"] == "U1" {
+				writer.Header().Set("Content-Type", "application/json")
+				_, _ = writer.Write([]byte(`{"ok":false,"error":"channel_not_found"}`))
+				return
+			}
+			encoded, err := json.Marshal(body)
+			if err != nil {
+				http.Error(writer, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			request.Body = io.NopCloser(strings.NewReader(string(encoded)))
+		}
+		fallback.ServeHTTP(writer, request)
+	}))
+	t.Cleanup(server.Close)
+	adapter.APIBase = server.URL
+	adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	adapter.reconcileHeldState(t.Context(), time.Now())
+	adapter.reconcileHeldState(t.Context(), time.Now())
+	require.EqualValues(t, 1, sink.ephemerals.Load())
+	held, err := adapter.readHeld(t.Context(), "C1", "T1")
+	require.NoError(t, err)
+	require.Equal(t, []string{"U1"}, held.AccountLinkNotice.UsersWithoutDM)
+	prompt := held.AccountLinkPrompts["U1"]
+	require.Equal(t, prompt.Revision, prompt.DeliveredRevision)
+}
+
+func TestAccountLinkExpiredNoticeRetriesBeforeRemoval(t *testing.T) {
+	for _, linked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("linked=%t", linked), func(t *testing.T) {
+			adapter, sink := newTestAdapter(t)
+			adapter.OBO = deadLinkOBO{}
+			adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+			if linked {
+				adapter.postSignIn(t.Context(), "C1", "T1", "U2", false, signInForMessage)
+				adapter.reconcileLinkedAccountPrompts(t.Context(), "U2")
+			}
+			require.NoError(t, adapter.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, held *heldState) bool {
+				for user, prompt := range held.AccountLinkPrompts {
+					prompt.ExpiresAt = time.Now().Add(-time.Second)
+					held.AccountLinkPrompts[user] = prompt
+				}
+				held.AccountLinkNotice.ExpiresAt = time.Now().Add(-time.Second)
+				return true
+			}))
+			var fail atomic.Bool
+			fail.Store(true)
+			fallback := sink.handler()
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				if strings.HasSuffix(request.URL.Path, "chat.update") && fail.Load() {
+					writer.Header().Set("Content-Type", "application/json")
+					_, _ = writer.Write([]byte(`{"ok":false,"error":"internal_error"}`))
+					return
+				}
+				fallback.ServeHTTP(writer, request)
+			}))
+			t.Cleanup(server.Close)
+			adapter.APIBase = server.URL
+			adapter.reconcileHeldState(t.Context(), time.Now())
+			held, err := adapter.readHeld(t.Context(), "C1", "T1")
+			require.NoError(t, err)
+			require.NotNil(t, held.AccountLinkNotice)
+			require.NotEqual(t, held.AccountLinkNotice.Revision, held.AccountLinkNotice.DeliveredRevision)
+			fail.Store(false)
+			other, _ := newTestAdapter(t)
+			other.gw, other.APIBase, other.OBO = adapter.gw, server.URL, deadLinkOBO{}
+			other.kickQueuedInboxes(t.Context())
+			held, err = other.readHeld(t.Context(), "C1", "T1")
+			require.NoError(t, err)
+			require.Nil(t, held.AccountLinkNotice)
+			sink.mu.Lock()
+			defer sink.mu.Unlock()
+			last := sink.updateTexts[len(sink.updateTexts)-1]
+			if linked {
+				require.Contains(t, last, "<@U2> signed in")
+				require.NotContains(t, last, "U1")
+			} else {
+				require.Contains(t, last, "expired")
+			}
+		})
+	}
+}
 
 func TestAccountLinkNudgeLifetime(t *testing.T) {
 	now := time.Now()
@@ -29,6 +125,90 @@ func TestAccountLinkNudgeLifetime(t *testing.T) {
 	require.True(t, shouldPostAccountLinkPrompt(prompt, now))
 }
 
+func TestAccountLinkFailedPromptCanRetryImmediately(t *testing.T) {
+	for _, channel := range []string{"D1", "C1"} {
+		t.Run(channel, func(t *testing.T) {
+			adapter, sink := newTestAdapter(t)
+			adapter.OBO = deadLinkOBO{}
+			var fail atomic.Bool
+			fail.Store(true)
+			fallback := sink.handler()
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				primary := channel == "D1" && strings.HasSuffix(request.URL.Path, "chat.postMessage") || channel == "C1" && strings.HasSuffix(request.URL.Path, "chat.postEphemeral")
+				if primary && fail.Swap(false) {
+					writer.Header().Set("Content-Type", "application/json")
+					_, _ = writer.Write([]byte(`{"ok":false,"error":"internal_error"}`))
+					return
+				}
+				fallback.ServeHTTP(writer, request)
+			}))
+			t.Cleanup(server.Close)
+			adapter.APIBase = server.URL
+			adapter.maybePostSignIn(t.Context(), channel, "T1", "U1", signInForMessage)
+			held, err := adapter.readHeld(t.Context(), channel, "T1")
+			require.NoError(t, err)
+			require.NotEqual(t, held.AccountLinkPrompts["U1"].Revision, held.AccountLinkPrompts["U1"].DeliveredRevision)
+			original := held.AccountLinkPrompts["U1"]
+			adapter.maybePostSignIn(t.Context(), channel, "T1", "U1", signInForMessage)
+			held, err = adapter.readHeld(t.Context(), channel, "T1")
+			require.NoError(t, err)
+			require.Equal(t, held.AccountLinkPrompts["U1"].Revision, held.AccountLinkPrompts["U1"].DeliveredRevision)
+			require.Equal(t, original.PromptID, held.AccountLinkPrompts["U1"].PromptID)
+			require.Equal(t, original.Revision, held.AccountLinkPrompts["U1"].Revision)
+			adapter.maybePostSignIn(t.Context(), channel, "T1", "U1", signInForMessage)
+			if channel == "D1" {
+				require.EqualValues(t, 1, sink.posts.Load())
+			} else {
+				require.EqualValues(t, 1, sink.ephemerals.Load())
+			}
+		})
+	}
+}
+
+func TestAccountLinkReissueKeepsExpiredNoticeReference(t *testing.T) {
+	adapter, sink := newTestAdapter(t)
+	adapter.OBO = deadLinkOBO{}
+	adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	require.NoError(t, adapter.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, held *heldState) bool {
+		prompt := held.AccountLinkPrompts["U1"]
+		prompt.ExpiresAt = time.Now().Add(-time.Second)
+		held.AccountLinkPrompts["U1"] = prompt
+		held.AccountLinkNotice.ExpiresAt = time.Now().Add(-time.Second)
+		return true
+	}))
+	adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	require.EqualValues(t, 1, sink.posts.Load())
+	require.EqualValues(t, 1, sink.updates.Load())
+}
+
+func TestAccountLinkNoticeCannotAcknowledgeReplacement(t *testing.T) {
+	adapter, _ := newTestAdapter(t)
+	adapter.OBO = deadLinkOBO{}
+	adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	require.NoError(t, adapter.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, held *heldState) bool {
+		held.AccountLinkNotice.DeliveredRevision = 0
+		return true
+	}))
+	storeErrors := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		storeErrors <- adapter.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, held *heldState) bool {
+			held.AccountLinkNotice.ExpiresAt = held.AccountLinkNotice.ExpiresAt.Add(time.Minute)
+			held.AccountLinkNotice.Message = slackMessageRef{ChannelID: "C1", Timestamp: "replacement"}
+			return true
+		})
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(server.Close)
+	adapter.APIBase = server.URL
+	require.NoError(t, adapter.renderAccountLinkNotice(t.Context(), "C1", "T1"))
+	require.NoError(t, <-storeErrors)
+	held, err := adapter.readHeld(t.Context(), "C1", "T1")
+	require.NoError(t, err)
+	require.Equal(t, "replacement", held.AccountLinkNotice.Message.Timestamp)
+	require.Zero(t, held.AccountLinkNotice.DeliveredRevision)
+}
+
 func TestAccountLinkPromptPrivacyAndSharedNotice(t *testing.T) {
 	a, sink := newTestAdapter(t)
 	a.OBO = deadLinkOBO{}
@@ -38,7 +218,7 @@ func TestAccountLinkPromptPrivacyAndSharedNotice(t *testing.T) {
 	require.EqualValues(t, 2, sink.dms.Load())
 	held, err := a.readHeld(t.Context(), "C1", "T1")
 	require.NoError(t, err)
-	require.Equal(t, []string{"U1", "U2"}, held.AccountLinkNotice.Waiting)
+	require.Equal(t, []string{"U1", "U2"}, held.AccountLinkNotice.WaitingUsers)
 	sink.mu.Lock()
 	bodies := strings.Join(sink.postBodies, "\n")
 	sink.mu.Unlock()
@@ -46,8 +226,8 @@ func TestAccountLinkPromptPrivacyAndSharedNotice(t *testing.T) {
 	a.reconcileLinkedAccountPrompts(t.Context(), "U1")
 	held, err = a.readHeld(t.Context(), "C1", "T1")
 	require.NoError(t, err)
-	require.Equal(t, []string{"U2"}, held.AccountLinkNotice.Waiting)
-	require.Equal(t, []string{"U1"}, held.AccountLinkNotice.SignedIn)
+	require.Equal(t, []string{"U2"}, held.AccountLinkNotice.WaitingUsers)
+	require.Equal(t, []string{"U1"}, held.AccountLinkNotice.LinkedUsers)
 	before := sink.updates.Load()
 	a.reconcileLinkedAccountPrompts(t.Context(), "U1")
 	require.Equal(t, before, sink.updates.Load())
@@ -68,7 +248,7 @@ func TestAccountLinkCallbackOnAnotherReplica(t *testing.T) {
 	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	held, err := a.readHeld(t.Context(), "D1", "T1")
 	require.NoError(t, err)
-	require.NotEmpty(t, held.AccountLinkPrompts["U1"].Card.Timestamp)
+	require.NotEmpty(t, held.AccountLinkPrompts["U1"].Message.Timestamp)
 	require.NoError(t, a.Stop(context.WithoutCancel(t.Context())))
 	b.reconcileLinkedAccountPrompts(t.Context(), "U1")
 	held, err = b.readHeld(t.Context(), "D1", "T1")
@@ -218,8 +398,8 @@ func TestAccountLinkConcurrentReplicasOnValkey(t *testing.T) {
 	b.kickQueuedInboxes(t.Context())
 	held, err := b.readHeld(t.Context(), "C1", "T1")
 	require.NoError(t, err)
-	require.Empty(t, held.AccountLinkNotice.Waiting)
-	require.Equal(t, []string{"U1"}, held.AccountLinkNotice.SignedIn)
+	require.Empty(t, held.AccountLinkNotice.WaitingUsers)
+	require.Equal(t, []string{"U1"}, held.AccountLinkNotice.LinkedUsers)
 	prompt := held.AccountLinkPrompts["U1"]
 	require.True(t, prompt.Linked)
 	require.Equal(t, prompt.Revision, prompt.DeliveredRevision)
@@ -272,11 +452,11 @@ func TestAccountLinkLostOwnershipAndStaleReferenceCannotCommit(t *testing.T) {
 	require.NoError(t, err)
 	previous := held.AccountLinkPrompts["U1"]
 	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
-	previous.Card = slackMessageRef{"D-other", "stale"}
-	require.NoError(t, a.saveAccountLinkCard(t.Context(), "D1", "T1", "U1", previous))
+	previous.Message = slackMessageRef{"D-other", "stale"}
+	require.NoError(t, a.saveAccountLinkMessage(t.Context(), "D1", "T1", "U1", previous))
 	held, err = a.readHeld(t.Context(), "D1", "T1")
 	require.NoError(t, err)
-	require.NotEqual(t, previous.Card, held.AccountLinkPrompts["U1"].Card)
+	require.NotEqual(t, previous.Message, held.AccountLinkPrompts["U1"].Message)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, a.updateAccountLinkState(ctx, "D1", "T1", func(_ store.Entry, _ bool, h *heldState) bool { delete(h.AccountLinkPrompts, "U1"); return true }), context.Canceled)

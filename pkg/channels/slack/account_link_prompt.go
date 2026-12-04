@@ -17,37 +17,45 @@ type slackMessageRef struct {
 	Timestamp string `json:"timestamp"`
 }
 
+// accountLinkPrompt records application presentation, independent of OAuth
+// grants and MCP elicitations. Ephemeral names the primary Slack surface;
+// Message addresses an ordinary Slack message, including the companion DM.
 type accountLinkPrompt struct {
-	PromptID          string          `json:"prompt_id"`
-	ExpiresAt         time.Time       `json:"expires_at"`
-	NudgedAt          time.Time       `json:"nudged_at"`
-	Card              slackMessageRef `json:"card"`
-	Ephemeral         bool            `json:"ephemeral,omitempty"`
-	Trigger           signInTrigger   `json:"trigger"`
-	Revision          uint64          `json:"revision"`
-	DeliveredRevision uint64          `json:"delivered_revision"`
-	Linked            bool            `json:"linked,omitempty"`
+	PromptID  string          `json:"prompt_id"`
+	ExpiresAt time.Time       `json:"expires_at"`
+	NudgedAt  time.Time       `json:"nudged_at"`
+	Message   slackMessageRef `json:"message"`
+	Ephemeral bool            `json:"ephemeral,omitempty"`
+	Trigger   signInTrigger   `json:"trigger"`
+	Revision  uint64          `json:"revision"`
+	// Initial companion DM delivery is optional; updating a recorded DM is
+	// retried after linking. Ephemeral link confirmation is best effort.
+	DeliveredRevision uint64 `json:"delivered_revision"`
+	Linked            bool   `json:"linked,omitempty"`
 }
 
 type accountLinkNotice struct {
 	Message           slackMessageRef `json:"message"`
-	Waiting           []string        `json:"waiting,omitempty"`
-	NoDM              []string        `json:"no_dm,omitempty"`
-	SignedIn          []string        `json:"signed_in,omitempty"`
+	WaitingUsers      []string        `json:"waiting_users,omitempty"`
+	UsersWithoutDM    []string        `json:"users_without_dm,omitempty"`
+	LinkedUsers       []string        `json:"linked_users,omitempty"`
 	ExpiresAt         time.Time       `json:"expires_at"`
 	Revision          uint64          `json:"revision"`
 	DeliveredRevision uint64          `json:"delivered_revision"`
 }
 
 func (n accountLinkNotice) text() string {
-	if len(n.Waiting) > 0 {
-		text := fmt.Sprintf(signInWaitingFormat, joinMentions(n.Waiting))
-		if len(n.NoDM) == 0 {
+	if len(n.WaitingUsers) > 0 {
+		text := fmt.Sprintf(signInWaitingFormat, joinMentions(n.WaitingUsers))
+		if len(n.UsersWithoutDM) == 0 {
 			text += signInWaitingDMHint
 		}
 		return text
 	}
-	return fmt.Sprintf(signInSignedInFormat, joinMentions(n.SignedIn))
+	if len(n.LinkedUsers) == 0 {
+		return signInPromptsExpiredNotice
+	}
+	return fmt.Sprintf(signInSignedInFormat, joinMentions(n.LinkedUsers))
 }
 
 type accountLinkResponse struct {
@@ -97,7 +105,7 @@ func (a *Adapter) lockAccountLink(ctx context.Context, channelID, threadID strin
 }
 
 func shouldPostAccountLinkPrompt(prompt accountLinkPrompt, now time.Time) bool {
-	return prompt.PromptID == "" || !now.Before(prompt.ExpiresAt) || prompt.Linked || now.Sub(prompt.NudgedAt) >= signInNudgeTTL || prompt.Ephemeral && now.Sub(prompt.NudgedAt) >= signInReissueAfter
+	return prompt.PromptID == "" || !now.Before(prompt.ExpiresAt) || prompt.Linked || prompt.DeliveredRevision != prompt.Revision || now.Sub(prompt.NudgedAt) >= signInNudgeTTL || prompt.Ephemeral && now.Sub(prompt.NudgedAt) >= signInReissueAfter
 }
 
 func (a *Adapter) postSignIn(ctx context.Context, channelID, threadID, userID string, supersedes bool, trigger signInTrigger) {
@@ -135,9 +143,13 @@ func (a *Adapter) postAccountLinkPrompt(ctx context.Context, channelID, threadID
 	if throttle && !shouldPostAccountLinkPrompt(previous, now) {
 		return false
 	}
-	prompt := accountLinkPrompt{PromptID: rand.Text(), ExpiresAt: now.Add(heldTTL), NudgedAt: now, Ephemeral: !isDMChannelID(channelID), Trigger: trigger, Revision: previous.Revision + 1}
-	if now.Before(previous.ExpiresAt) {
-		prompt.Card = previous.Card
+	prompt := previous
+	retryPending := throttle && previous.PromptID != "" && now.Before(previous.ExpiresAt) && !previous.Linked && previous.DeliveredRevision != previous.Revision
+	if !retryPending {
+		prompt = accountLinkPrompt{PromptID: rand.Text(), ExpiresAt: now.Add(heldTTL), NudgedAt: now, Ephemeral: !isDMChannelID(channelID), Trigger: trigger, Revision: previous.Revision + 1}
+		if now.Before(previous.ExpiresAt) {
+			prompt.Message = previous.Message
+		}
 	}
 	if a.OBO == nil {
 		return false
@@ -166,8 +178,8 @@ func (a *Adapter) postAccountLinkPrompt(ctx context.Context, channelID, threadID
 func (a *Adapter) renderAccountLinkPrompt(ctx context.Context, channelID, threadID, userID string, prompt accountLinkPrompt, supersedes bool) error {
 	client := a.apiClient()
 	if prompt.Linked {
-		if prompt.Card.Timestamp != "" {
-			if err := client.chatUpdateMarkdown(ctx, prompt.Card.ChannelID, prompt.Card.Timestamp, signedInNotice); err != nil && !hasErrorCode(err, "message_not_found") {
+		if prompt.Message.Timestamp != "" {
+			if err := client.chatUpdateMarkdown(ctx, prompt.Message.ChannelID, prompt.Message.Timestamp, signedInNotice); err != nil && !hasErrorCode(err, "message_not_found") {
 				return err
 			}
 		}
@@ -179,56 +191,53 @@ func (a *Adapter) renderAccountLinkPrompt(ctx context.Context, channelID, thread
 		}
 		if prompt.Ephemeral {
 			origin := a.signInOrigin(ctx, client, channelID, threadID)
-			var cardErr error
-			if prompt.Card.Timestamp != "" {
-				cardErr = client.updateSignInPromptDM(ctx, userID, prompt.Card.ChannelID, prompt.Card.Timestamp, link, origin, prompt.Trigger)
+			var dmError error
+			if prompt.Message.Timestamp != "" {
+				dmError = client.updateSignInPromptDM(ctx, userID, prompt.Message.ChannelID, prompt.Message.Timestamp, link, origin, prompt.Trigger)
 			}
-			if prompt.Card.Timestamp == "" || hasErrorCode(cardErr, "message_not_found") {
-				prompt.Card = slackMessageRef{}
-				cardChannel, stamp, err := client.postSignInPromptDM(ctx, userID, link, origin, prompt.Trigger)
+			if prompt.Message.Timestamp == "" || hasErrorCode(dmError, "message_not_found") {
+				prompt.Message = slackMessageRef{}
+				dmChannelID, stamp, err := client.postSignInPromptDM(ctx, userID, link, origin, prompt.Trigger)
 				if err == nil {
-					prompt.Card = slackMessageRef{cardChannel, stamp}
+					prompt.Message = slackMessageRef{dmChannelID, stamp}
 				}
-				cardErr = err
+				dmError = err
 			}
-			if cardErr != nil {
-				a.Logger.Warn("slack: account-link DM unavailable", "user", userID, "error", cardErr)
+			if dmError != nil {
+				a.Logger.Warn("slack: account-link DM unavailable", "user", userID, "error", dmError)
 			}
-			if err := a.saveAccountLinkCard(ctx, channelID, threadID, userID, prompt); err != nil {
+			if err := a.saveAccountLinkMessage(ctx, channelID, threadID, userID, prompt); err != nil {
 				return err
 			}
 			if threadID != "" {
-				if err := a.updateAccountLinkNotice(ctx, channelID, threadID, userID, prompt.Card.Timestamp != "", false); err != nil {
+				if err := a.updateAccountLinkNotice(ctx, channelID, threadID, userID, dmError == nil && prompt.Message.Timestamp != "", false); err != nil {
 					return err
 				}
 			}
 			if err := client.postSignInPromptEphemeral(ctx, channelID, threadID, userID, link, prompt.PromptID, supersedes, prompt.Trigger); err != nil {
 				return err
 			}
-			if cardErr != nil {
-				return cardErr
-			}
 		} else {
-			if prompt.Card.Timestamp != "" {
+			if prompt.Message.Timestamp != "" {
 				body := signInPromptBody(channelID, threadID, link, "", false, prompt.Trigger)
 				blocks, _ := body[paramBlocks].([]any)
 				text, _ := body[paramText].(string)
-				err := client.chatUpdate(ctx, prompt.Card.ChannelID, prompt.Card.Timestamp, text, blocks)
+				err := client.chatUpdate(ctx, prompt.Message.ChannelID, prompt.Message.Timestamp, text, blocks)
 				if err != nil && !hasErrorCode(err, "message_not_found") {
 					return err
 				}
 				if err != nil {
-					prompt.Card = slackMessageRef{}
+					prompt.Message = slackMessageRef{}
 				}
 			}
-			if prompt.Card.Timestamp == "" {
+			if prompt.Message.Timestamp == "" {
 				stamp, err := client.postSignInPrompt(ctx, channelID, threadID, link, prompt.Trigger)
 				if err != nil {
 					return err
 				}
-				prompt.Card = slackMessageRef{channelID, stamp}
+				prompt.Message = slackMessageRef{channelID, stamp}
 			}
-			if err := a.saveAccountLinkCard(ctx, channelID, threadID, userID, prompt); err != nil {
+			if err := a.saveAccountLinkMessage(ctx, channelID, threadID, userID, prompt); err != nil {
 				return err
 			}
 		}
@@ -247,7 +256,7 @@ func (a *Adapter) renderAccountLinkPrompt(ctx context.Context, channelID, thread
 	})
 }
 
-func (a *Adapter) saveAccountLinkCard(ctx context.Context, channelID, threadID, userID string, prompt accountLinkPrompt) error {
+func (a *Adapter) saveAccountLinkMessage(ctx context.Context, channelID, threadID, userID string, prompt accountLinkPrompt) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -256,37 +265,39 @@ func (a *Adapter) saveAccountLinkCard(ctx context.Context, channelID, threadID, 
 		if current.PromptID != prompt.PromptID || current.Revision != prompt.Revision {
 			return false
 		}
-		current.Card = prompt.Card
+		current.Message = prompt.Message
 		h.AccountLinkPrompts[userID] = current
 		return true
 	})
 }
 
-func (a *Adapter) updateAccountLinkNotice(ctx context.Context, channelID, threadID, userID string, dmed, linked bool) error {
+func (a *Adapter) updateAccountLinkNotice(ctx context.Context, channelID, threadID, userID string, dmDelivered, linked bool) error {
 	err := a.updateAccountLinkState(ctx, channelID, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
-		if h.AccountLinkNotice == nil || !time.Now().Before(h.AccountLinkNotice.ExpiresAt) {
+		if h.AccountLinkNotice == nil {
 			h.AccountLinkNotice = &accountLinkNotice{}
+		} else if !time.Now().Before(h.AccountLinkNotice.ExpiresAt) {
+			h.AccountLinkNotice = &accountLinkNotice{Message: h.AccountLinkNotice.Message, Revision: h.AccountLinkNotice.Revision}
 		}
 		notice := h.AccountLinkNotice
 		before := notice.text()
 		remove := func(user string) bool { return user == userID }
 		if linked {
-			if !slices.Contains(notice.Waiting, userID) {
+			if !slices.Contains(notice.WaitingUsers, userID) {
 				return false
 			}
-			notice.Waiting = slices.DeleteFunc(notice.Waiting, remove)
-			notice.NoDM = slices.DeleteFunc(notice.NoDM, remove)
-			if !slices.Contains(notice.SignedIn, userID) {
-				notice.SignedIn = append(notice.SignedIn, userID)
+			notice.WaitingUsers = slices.DeleteFunc(notice.WaitingUsers, remove)
+			notice.UsersWithoutDM = slices.DeleteFunc(notice.UsersWithoutDM, remove)
+			if !slices.Contains(notice.LinkedUsers, userID) {
+				notice.LinkedUsers = append(notice.LinkedUsers, userID)
 			}
 		} else {
-			if !slices.Contains(notice.Waiting, userID) {
-				notice.Waiting = append(notice.Waiting, userID)
+			if !slices.Contains(notice.WaitingUsers, userID) {
+				notice.WaitingUsers = append(notice.WaitingUsers, userID)
 			}
-			notice.SignedIn = slices.DeleteFunc(notice.SignedIn, remove)
-			notice.NoDM = slices.DeleteFunc(notice.NoDM, remove)
-			if !dmed {
-				notice.NoDM = append(notice.NoDM, userID)
+			notice.LinkedUsers = slices.DeleteFunc(notice.LinkedUsers, remove)
+			notice.UsersWithoutDM = slices.DeleteFunc(notice.UsersWithoutDM, remove)
+			if !dmDelivered {
+				notice.UsersWithoutDM = append(notice.UsersWithoutDM, userID)
 			}
 		}
 		notice.ExpiresAt = time.Now().Add(heldTTL)
@@ -337,7 +348,7 @@ func (a *Adapter) renderAccountLinkNotice(ctx context.Context, channelID, thread
 	}
 	return a.updateAccountLinkState(ctx, channelID, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
 		current := h.AccountLinkNotice
-		if current == nil || current.Revision != notice.Revision {
+		if current == nil || current.Revision != notice.Revision || !current.ExpiresAt.Equal(notice.ExpiresAt) {
 			return false
 		}
 		current.Message = message
@@ -436,14 +447,11 @@ func (a *Adapter) reconcileAccountLinkThread(ctx context.Context, key store.Key,
 		if !time.Now().Before(prompt.ExpiresAt) {
 			if err := a.updateAccountLinkState(ctx, key.ChannelID, key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
 				delete(h.AccountLinkPrompts, sender)
-				if notice := h.AccountLinkNotice; notice != nil && slices.Contains(notice.Waiting, sender) {
+				if notice := h.AccountLinkNotice; notice != nil && slices.Contains(notice.WaitingUsers, sender) {
 					remove := func(user string) bool { return user == sender }
-					notice.Waiting = slices.DeleteFunc(notice.Waiting, remove)
-					notice.NoDM = slices.DeleteFunc(notice.NoDM, remove)
+					notice.WaitingUsers = slices.DeleteFunc(notice.WaitingUsers, remove)
+					notice.UsersWithoutDM = slices.DeleteFunc(notice.UsersWithoutDM, remove)
 					notice.Revision++
-					if len(notice.Waiting) == 0 && len(notice.SignedIn) == 0 {
-						h.AccountLinkNotice = nil
-					}
 				}
 				return true
 			}); err != nil {
@@ -482,7 +490,28 @@ func (a *Adapter) reconcileAccountLinkThread(ctx context.Context, key store.Key,
 		return err
 	}
 	if held.AccountLinkNotice != nil && !time.Now().Before(held.AccountLinkNotice.ExpiresAt) {
-		return a.updateAccountLinkState(ctx, key.ChannelID, key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool { h.AccountLinkNotice = nil; return true })
+		if err := a.updateAccountLinkState(ctx, key.ChannelID, key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
+			notice := h.AccountLinkNotice
+			if notice == nil || len(notice.WaitingUsers) == 0 {
+				return false
+			}
+			notice.WaitingUsers, notice.UsersWithoutDM = nil, nil
+			notice.Revision++
+			return true
+		}); err != nil {
+			return err
+		}
+		if err := a.renderAccountLinkNotice(ctx, key.ChannelID, key.ThreadID); err != nil {
+			return err
+		}
+		return a.updateAccountLinkState(ctx, key.ChannelID, key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
+			notice := h.AccountLinkNotice
+			if notice == nil || time.Now().Before(notice.ExpiresAt) || notice.DeliveredRevision != notice.Revision {
+				return false
+			}
+			h.AccountLinkNotice = nil
+			return true
+		})
 	}
 	return a.renderAccountLinkNotice(ctx, key.ChannelID, key.ThreadID)
 }

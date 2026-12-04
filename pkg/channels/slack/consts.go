@@ -634,9 +634,10 @@ const (
 // person whose Slack client was closed when the ephemeral went out. %s is the
 // people, as mentions.
 const (
-	signInWaitingFormat  = "Waiting for %s to sign in to Giant Swarm"
-	signInWaitingDMHint  = " (the sign-in link is in a direct message from the app)"
-	signInSignedInFormat = "%s signed in to Giant Swarm"
+	signInWaitingFormat        = "Waiting for %s to sign in to Giant Swarm"
+	signInWaitingDMHint        = " (the sign-in link is in a direct message from the app)"
+	signInSignedInFormat       = "%s signed in to Giant Swarm"
+	signInPromptsExpiredNotice = "The sign-in prompts in this thread expired. Send your message again to get a new link."
 )
 
 // The context line that leads a channel prompt's DM card: where the sign-in was

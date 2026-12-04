@@ -272,7 +272,7 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 		// URL button: the browser opens the link itself. A DM prompt is
 		// rewritten by its ts once the link completes; a channel prompt is an
 		// ephemeral, and the click's response_url is the only handle that can
-		// replace it, so it is filed under the prompt's anchor.
+		// replace it, so it is associated with that prompt's identity.
 		a.recordSignInClick(ctx, payload.Channel.ID, payload.User.ID, action.Value, payload.ResponseURL)
 		return
 	case signInDecline:
