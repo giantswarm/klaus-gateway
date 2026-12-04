@@ -366,8 +366,9 @@ func tokenRefused(err error) bool {
 // person), backend_error a backend it could not reach. Every refusal but
 // conflict, not_found, forbidden and backend_error is a
 // pkga2a.StartRefusedError with agent-manager's reason: no other error names
-// its cause. A conflict over the request id of a deleted Session is also
-// pkga2a.ErrRequestOfDeletedSession.
+// its cause. A text without such a code is not agent-manager's refusal and
+// stays a plain failure. A conflict over the request id of a deleted Session
+// is also pkga2a.ErrRequestOfDeletedSession.
 func refusal(ref, text string) error {
 	code, reason, found := strings.Cut(text, ": ")
 	switch code {
@@ -387,15 +388,21 @@ func refusal(ref, text string) error {
 		return &pkga2a.StartRefusedError{Reason: reason, Err: fmt.Errorf("%w: agent-manager: %s", pkga2a.ErrInvalidSessionName, reason)}
 	}
 	failed := fmt.Errorf("agentmanager: start a Session of %s: %s", ref, text)
-	if code == "backend_error" {
+	if !found || code == "backend_error" || !agentManagerCode(code) {
 		// A backend agent-manager could not reach is a failure, classified
-		// by its text: a connection that broke may hold the next time.
+		// by its text: a connection that broke may hold the next time. So is
+		// a text that is not agent-manager's answer, such as muster's own in
+		// the tool's envelope ("Server '…' refused a token issued moments
+		// ago: … retry the call in a minute").
 		return failed
 	}
-	if !found {
-		reason = text
-	}
 	return &pkga2a.StartRefusedError{Reason: reason, Err: failed}
+}
+
+// agentManagerCode reports whether code has the shape of agent-manager's
+// error codes: one lowercase snake_case word.
+func agentManagerCode(code string) bool {
+	return code != "" && strings.Trim(code, "abcdefghijklmnopqrstuvwxyz_") == ""
 }
 
 // requestOfDeletedSession reports whether a conflict's reason says that the

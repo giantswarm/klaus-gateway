@@ -420,8 +420,9 @@ func TestStartSession_MapsRefusals(t *testing.T) {
 // sentence as the reason, which the thread shows the person: a caller it
 // cannot act as (muster refused the bind of the Session's sandbox), a start it
 // cannot make, an invalid start. A backend it could not reach is a failure,
-// and a refusal another error names (an Agent that cannot run) carries no
-// such reason.
+// and so is a text that is not agent-manager's "<code>: <reason>" (muster's
+// own answer in the tool's envelope, which a resend may get past); a refusal
+// another error names (an Agent that cannot run) carries no such reason.
 func TestStartSession_ARefusalForACauseOfAgentManagersCarriesIt(t *testing.T) {
 	for name, tc := range map[string]struct {
 		answer string
@@ -441,6 +442,14 @@ func TestStartSession_ARefusalForACauseOfAgentManagersCarriesIt(t *testing.T) {
 		},
 		"backend unreachable": {
 			answer: "backend_error: binding session s-1's sandbox to you in muster failed, so the session was not started: dial tcp 10.0.0.5:8090: connect: connection refused",
+		},
+		"muster's retry of a fresh token": {
+			// muster's refusedFreshForward (internal/aggregator/fresh_token_forward.go).
+			answer: "Server 'agent-manager' refused a token issued moments ago: it may not know the identity provider's new signing key yet. The session stays connected; retry the call in a minute.",
+		},
+		"muster without a session": {
+			// muster's errMissingSession (internal/aggregator/connection_helper.go).
+			answer: "Error: authentication context missing — no active session",
 		},
 		"agent not runnable": {
 			answer: "conflict: kagent: a session of agent kagent/sre-agent: Agent has no ready revision",
