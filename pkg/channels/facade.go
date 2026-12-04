@@ -741,11 +741,10 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 		recorded := known != ""
 		mapper := newEventMapper()
 		mapper.joined = known != ""
-		// terminal is set once the task reached a terminal or waiting state: the
-		// agent is not working any more, whether or not the channel is still
-		// listening. delivered is set once the channel received that state or
-		// the stream's failure.
-		terminal, delivered := false, false
+		// Waiting and terminal task states both stop active work. Emitting a
+		// result only queues it for the adapter; CompleteDelivery acknowledges
+		// its rendering or persisted pending prompt.
+		taskWaitingOrFinished, resultEmitted := false, false
 		// retry spaces the attempts to pick the task up again and to read its
 		// answer back, across the turn.
 		var retry backoff
@@ -764,7 +763,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 				}
 			}
 			if streamErr != nil {
-				delivered = f.emit(ctx, out, OutboundDelta{TaskID: string(taskID), Err: streamErr})
+				resultEmitted = f.emit(ctx, out, OutboundDelta{TaskID: string(taskID), Err: streamErr})
 				break
 			}
 			if !more {
@@ -777,9 +776,9 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 				if !f.rememberTask(ctx, key, taskID, resume, updateTaskRecord) {
 					switch event := event.(type) {
 					case *a2apkg.Task:
-						terminal = terminalOrInterrupted(event.Status.State)
+						taskWaitingOrFinished = terminalOrInterrupted(event.Status.State)
 					case *a2apkg.TaskStatusUpdateEvent:
-						terminal = terminalOrInterrupted(event.Status.State)
+						taskWaitingOrFinished = terminalOrInterrupted(event.Status.State)
 					}
 					break
 				}
@@ -800,7 +799,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 					continue // the tail that streams is not the answer; it is read back at completion
 				}
 				if delta.Err != nil || delta.Done || delta.Kind == DeltaPrompt {
-					terminal = true
+					taskWaitingOrFinished = true
 					timer.Mark(PhaseTaskDone)
 				}
 				if mapper.joined && !whole && delta.Done {
@@ -817,19 +816,19 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 				if !f.emit(ctx, out, delta) {
 					break
 				}
-				if terminal {
-					delivered = true
+				if taskWaitingOrFinished {
+					resultEmitted = true
 					break
 				}
 			}
-			if terminal || ctx.Err() != nil {
+			if taskWaitingOrFinished || ctx.Err() != nil {
 				break
 			}
 			event, streamErr, more = next()
 		}
 		if PreserveTurnRecord(ctx) {
 			recordName := "task_delivery_preserved"
-			if taskID != "" && !terminal {
+			if taskID != "" && !taskWaitingOrFinished {
 				recordName = "task_left_running"
 			}
 			slog.Info("a2a: task record preserved for delivery recovery", "record", recordName,
@@ -839,14 +838,14 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 		if ctx.Err() != nil {
 			// Explicit cancellation stops running tasks; terminal delivery is
 			// acknowledged by the adapter after rendering.
-			if taskID != "" && !terminal {
+			if taskID != "" && !taskWaitingOrFinished {
 				f.forgetTask(ctx, key, taskID)
 				f.cancelTask(ctx, sessionID, taskID)
 				return
 			}
 			return
 		}
-		if !delivered {
+		if !resultEmitted {
 			f.emit(ctx, out, OutboundDelta{TaskID: string(taskID), Err: errStreamEnded})
 		}
 	}()

@@ -22,7 +22,7 @@ The Valkey user needs `EVAL`, `EVALSHA`, `SET`,
 the Slack adapter as one replica. The new `lock_lost` outcome of `klaus_gateway_turn_total`
 counts turns a process gave up after losing the lock.
 The lifecycle log record remains `task_left_running` for a running task preserved through
-shutdown or lock loss. A terminal task whose delivery journal is preserved uses
+shutdown or lock loss. A waiting or terminal task whose delivery journal is preserved uses
 `task_delivery_preserved`.
 
 This coordinates delivery through one Valkey primary; it does not provide fencing or
