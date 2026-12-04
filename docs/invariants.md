@@ -13,9 +13,9 @@ or `helm/`. Add a line when a review finds a new one.
   channels must remain independent. Inspection modals carry their source channel; a modal
   without that metadata must be reopened (#653).
 - **Nothing a person waits on lives only in memory.** A message parked for a sign-in or an
-  approval and an interrupted task are written to the thread's row (`Entry.Held`) on every
-  change, and what a process keeps of them in memory is read back at start; the sign-in's PKCE verifier is derived from its signed
-  state. A new piece of per-thread state a restart must not lose goes there too (#132).
+  approval and an interrupted task live in the thread's row (`Entry.Held`) and nowhere else;
+  the sign-in's PKCE verifier is derived from its signed state. A new piece of per-thread
+  state a restart must not lose goes there too (#132, #648).
 - **Conversation input is stored before Slack is acknowledged.** Slack sends nothing
   again after the events `200` or the Socket Mode envelope's acknowledgement, so a message for a
   conversation is written into the thread's inbox (`held.inbox` in its row) before either goes
@@ -153,21 +153,24 @@ or `helm/`. Add a line when a review finds a new one.
   Session is refused.
 - **A thread's mute is the row's `muted_at`, its own field, not part of `held`.** The
   inactive-thread gate reads it from the one row it already reads, so the gate path still costs
-  one store read. Account-link and access queues are mirrored from process memory;
-  their writes preserve the other held sections and the mute (#410).
-- **The row is the only copy of most of `held`.** The inbox, the interrupted task, the workspace
-  choice and a collaborator's parked messages are read from and written to the row, one
-  compare-and-set per change, by whichever process a message or a click reaches (#528, #648).
-  Only the messages parked for a link or an Allow are still rewritten from the adapter's memory,
-  and that rewrite keeps the rest of the row's `held` as it is. A workspace choice is known by the
+  one store read. The mute's write also drops what waited in `held` from before it (#410, #648).
+- **The row is the only copy of `held`.** The inbox, the interrupted task, the workspace choice
+  and every parked message (for a link, an Allow or a workspace check) are read from and written
+  to the row, one compare-and-set per change, by whichever process a message, a click or a
+  sign-in reaches (#528, #648). Parking a message takes it out of the inbox in the same write,
+  and a release moves it back in one write, so the row never holds a message twice; dispatch
+  then returns `errInputMoved` so the inbox does not settle a message a release may already
+  have put back. An Allow writes the grant and the move together. A link callback names a
+  person, not a thread, so the process serving it reads every live row for their parked
+  messages. A workspace choice is known by the
   time it was opened. Workspace selection uses the thread's turn lock and moves all its
   messages into the inbox in one compare-and-set. Only the workspace name is stored;
   dispatch obtains a fresh grant before starting its Session. A collaborator passing the
   workspace check moves their messages and the triggering input into the inbox atomically (#677).
-- **Mute cleanup keeps messages newer than the mute command.** The confirmation can be
-  followed immediately by a new mention while cleanup still runs. Sign-in, consent and inbox
-  queues compare each message timestamp with the command's timestamp; newer input survives,
-  and the current inbox turn keeps its slot (#668).
+- **Mute cleanup keeps messages newer than the mute command.** A new mention can be parked or
+  queued before the mute's write lands. Sign-in, consent and inbox queues compare each message
+  timestamp with the command's timestamp; newer input survives, and the inbox message the
+  muting process runs keeps its slot (#668, #648).
 - **Delivery deduplication records acceptance, not execution.** The `event_id` and the
   message's (channel, ts) are reserved as `store.DedupRecord` entries for 5 s. Successful
   preparation before acknowledgement sets `Accepted` and retains the keys for two hours,

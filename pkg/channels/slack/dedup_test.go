@@ -113,7 +113,6 @@ func TestQueuedInputDoesNotConsumeAnotherChannelsPrompt(t *testing.T) {
 	require.Nil(t, takeTask(t, adapter, "C2", thread))
 	storeTask(t, adapter, thread, &interruptedTask{TaskID: "task-C2", Channel: "C2", ChannelID: "C2"})
 	require.True(t, adapter.settleQueued(t.Context(), "C2", thread, msg.MessageID))
-	require.NoError(t, adapter.writeHeld(t.Context(), "C1", thread))
 	for _, channel := range []string{"C1", "C2"} {
 		entry, _, err := adapter.gw.ThreadRecord(t.Context(), ChannelName, channel, thread)
 		require.NoError(t, err)

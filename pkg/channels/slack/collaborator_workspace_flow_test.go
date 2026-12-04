@@ -217,7 +217,6 @@ func TestCollaboratorWorkspace_HeldMessageSurvivesARestart(t *testing.T) {
 
 	a2, srv2 := newEventsAdapter(t, f.facade, f.fakeURL, withWorkspaces(f.wm), withInfoLog(f.log))
 	a2.Open()
-	a2.WaitHeldRestored()
 	f.wm.connect("tok2")
 	sendEvent(t, srv2, mention("U002", "<@UBOT> connected now", "102.000", "100.000"))
 	require.Eventually(t, func() bool { _, _, turns := f.kagent.state(); return len(turns) == 3 }, flowWait, 20*time.Millisecond)

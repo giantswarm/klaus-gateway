@@ -501,7 +501,6 @@ func TestWorkspace_RestartBetweenPromptAndClickCompletesTheStart(t *testing.T) {
 	gw2, captured := captureDispatch(shared)
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL, withWorkspaces(wm))
 	a2.Open()
-	a2.WaitHeldRestored()
 
 	sendWorkspaceClick(t, srv2, "U001", "100.000", "platform")
 	require.Eventually(t, func() bool { return len(captured()) == 1 }, flowWait, 20*time.Millisecond, "the held message starts the Session after the restart")
@@ -562,7 +561,6 @@ func TestWorkspace_UnpostedPromptIsRecoveredOnNextMessage(t *testing.T) {
 	}))
 	a2, srv2 := newEventsAdapter(t, shared, api.URL, withWorkspaces(wm))
 	a2.Open()
-	a2.WaitHeldRestored()
 	sendEvent(t, srv2, mention("U001", "<@UBOT> second message", "101.000", "100.000"))
 	require.Eventually(t, func() bool { return len(workspacePrompts(fake)) == 2 }, flowWait, 20*time.Millisecond)
 	sendWorkspaceClick(t, srv2, "U001", "100.000", "platform")

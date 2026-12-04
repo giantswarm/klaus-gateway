@@ -238,17 +238,6 @@ type Adapter struct {
 	cmdHandler http.Handler      // slash commands endpoint; nil in socketmode
 	socketMode *socketModeClient // the Socket Mode connection Open runs; nil in Events API mode
 
-	pendingAccessMu sync.Mutex
-	pendingAccess   map[store.Key]map[string][]*pendingAccessReq // routing thread key -> userID -> messages parked (in order) while the initiator decides
-
-	pendingLoginMu sync.Mutex
-	pendingLogin   map[string]map[store.Key][]*pendingLoginReq // slackUserID -> routing thread key -> messages parked (in order) while the user signs in
-
-	// heldRestored closes once restoreHeld has read back what the previous
-	// process held (held.go); nil when no restore runs. persistHeld waits
-	// for it.
-	heldRestored atomic.Pointer[chan struct{}]
-
 	// signInPromptedMu guards signInPrompted, the (user, thread) pairs already
 	// given a parked-message sign-in prompt within the current heldTTL
 	// window, so a burst of parked messages nudges once. Entries carry the
@@ -424,28 +413,6 @@ type emailEntry struct {
 // effectively static, so a long TTL keeps users.info (a Tier-4 rate-limited
 // endpoint) off the per-turn hot path while still picking up the rare change.
 const userEmailCacheTTL = time.Hour
-
-// pendingAccessReq is a newcomer's message parked while the thread initiator is
-// asked to approve them. Parked per (thread, user) as an ordered queue and
-// replayed in order through dispatch on approval.
-type pendingAccessReq struct {
-	msg          channels.InboundMessage
-	slackChannel string
-
-	storedAt time.Time // set by parkUntilAllowed; drives the TTL sweep
-}
-
-// pendingLoginReq is a message parked while its unlinked sender completes the
-// sign-in flow. It is replayed through dispatch when the user links, so the
-// question they typed is answered without them having to send it again. Parked
-// per (user, thread) as an ordered queue: several messages in one thread are
-// kept and replayed in order, and messages in other threads are replayed too.
-type pendingLoginReq struct {
-	msg          channels.InboundMessage
-	slackChannel string
-
-	storedAt time.Time // set by parkPendingLogin; drives the TTL sweep
-}
 
 // maxParkedMessages bounds a parked queue: per sender and thread for access
 // and account linking, or per thread for workspace selection.
@@ -1564,124 +1531,101 @@ func (a *Adapter) threadGate(ctx context.Context, channelID, threadID string) (a
 	return false, false, st.Closed, st.Lifetime, nil
 }
 
-// parkUntilAllowed appends a newcomer's message to their parked queue for the
-// thread while the initiator is asked to approve them. Bounded per (thread,
-// user) by maxParkedMessages (oldest dropped past the cap). first is true when
-// this is the first parked request for the (thread, user), so the caller posts
-// the consent prompt once rather than on every parked message (e.g. a burst
-// replayed after sign-in); dropped is true when the cap evicted a message, so
-// the caller can surface the loss.
-func (a *Adapter) parkUntilAllowed(threadID, userID string, req *pendingAccessReq) (first, dropped bool) {
-	slackChannel := req.slackChannel
-	a.pendingAccessMu.Lock()
-	defer a.pendingAccessMu.Unlock()
-	if a.pendingAccess == nil {
-		a.pendingAccess = make(map[store.Key]map[string][]*pendingAccessReq)
-	}
-	byUser := a.pendingAccess[slackThreadKey(slackChannel, threadID)]
-	if byUser == nil {
-		byUser = make(map[string][]*pendingAccessReq)
-		a.pendingAccess[slackThreadKey(slackChannel, threadID)] = byUser
-	}
-	existed := len(byUser[userID]) > 0
-	req.storedAt = time.Now()
-	queue := append(byUser[userID], req)
-	if len(queue) > maxParkedMessages {
-		queue = queue[len(queue)-maxParkedMessages:]
-		dropped = true
-	}
-	byUser[userID] = queue
-	for thread, users := range a.pendingAccess {
-		for user, q := range users {
-			kept := q[:0]
-			for _, r := range q {
-				if time.Since(r.storedAt) <= heldTTL {
-					kept = append(kept, r)
-				}
-			}
-			if len(kept) == 0 {
-				delete(users, user)
-			} else {
-				users[user] = kept
-			}
-		}
-		if len(users) == 0 {
-			delete(a.pendingAccess, thread)
-		}
-	}
-	a.persistHeld(req.slackChannel, threadID)
-	return !existed, dropped
+// parkUntilAllowed parks a newcomer's message in the thread's row until the
+// initiator decides, and takes it out of the inbox in the same write, so the
+// row never holds it twice. Bounded per (thread, user) by maxParkedMessages
+// (oldest dropped past the cap). first is true when the newcomer had no
+// fresh message parked before this one, so of the processes parking a burst,
+// one posts the consent prompt; dropped is true when the cap evicted a
+// message, so the caller can surface the loss.
+func (a *Adapter) parkUntilAllowed(ctx context.Context, msg channels.InboundMessage, slackChannel, userID string) (first, dropped bool, err error) {
+	now := time.Now()
+	err = a.updateHeld(ctx, slackChannel, msg.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		first = !h.AwaitingAccess.fresh(userID, now)
+		dropped = h.AwaitingAccess.park(userID, heldMessageOf(msg, slackChannel, now))
+		h.unqueue(msg.MessageID)
+		return true
+	})
+	return first, dropped, err
 }
 
-// takePendingAccess atomically retrieves and removes a user's parked messages
-// for the thread, in arrival order. Entries past heldTTL are dropped.
-func (a *Adapter) takePendingAccess(slackChannel string, threadID, userID string) []*pendingAccessReq {
-	a.pendingAccessMu.Lock()
-	defer a.pendingAccessMu.Unlock()
-	byUser := a.pendingAccess[slackThreadKey(slackChannel, threadID)]
-	if byUser == nil {
-		return nil
-	}
-	queue := byUser[userID]
-	delete(byUser, userID)
-	if len(byUser) == 0 {
-		delete(a.pendingAccess, slackThreadKey(slackChannel, threadID))
-	}
-	if len(queue) > 0 {
-		a.persistHeld(queue[0].slackChannel, threadID)
-	}
-	fresh := queue[:0]
-	for _, r := range queue {
-		if time.Since(r.storedAt) <= heldTTL {
-			fresh = append(fresh, r)
+// takeAccessMessages takes a newcomer's parked messages out of the thread's
+// row and returns those not older than heldTTL, in arrival order. Of two
+// processes taking them, one gets them.
+func (a *Adapter) takeAccessMessages(ctx context.Context, slackChannel, threadID, userID string) ([]heldMessage, error) {
+	now := time.Now()
+	var held []heldMessage
+	err := a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		held = nil
+		if len(h.AwaitingAccess[userID]) == 0 {
+			return false
 		}
-	}
-	return fresh
+		held = h.AwaitingAccess.take(userID, now)
+		return true
+	})
+	return held, err
 }
 
-// parkPendingLogin appends a message to the user's parked queue for its thread
-// so it can be replayed once the link completes. Bounded per thread by
+// queueAllowedMessages grants a newcomer the thread and moves their parked
+// messages into its inbox, in one write of the row: a crash between the two
+// would leave them allowed with their messages parked. It reports whether it
+// queued any; of two processes, one does.
+func (a *Adapter) queueAllowedMessages(ctx context.Context, slackChannel, threadID, userID string) (queued bool, err error) {
+	if a.gw == nil {
+		return false, errNoThreadRecords
+	}
+	now := time.Now()
+	var stateErr error
+	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
+		queued, stateErr = false, nil
+		if !found {
+			return false
+		}
+		h, err := unmarshalHeld(e.Held)
+		if err != nil {
+			stateErr = fmt.Errorf("decode held thread state: %w", err)
+			return false
+		}
+		grant(e, userID)
+		hadParked := len(h.AwaitingAccess[userID]) > 0
+		if held := h.AwaitingAccess.take(userID, now); len(held) > 0 {
+			h.prependHeld(held, releasedByAccess)
+			queued = true
+		}
+		if hadParked {
+			raw, err := h.marshal()
+			if err != nil {
+				stateErr = fmt.Errorf("encode held thread state: %w", err)
+				return false
+			}
+			e.Held = raw
+		}
+		return true
+	})
+	if err != nil {
+		return false, errors.Join(errHeldUnavailable, err)
+	}
+	if stateErr != nil {
+		return false, errors.Join(errHeldUnavailable, stateErr)
+	}
+	if queued {
+		a.kickInbox(slackChannel, threadID)
+	}
+	return queued, nil
+}
+
+// parkPendingLogin parks a message in its thread's row until its sender signs
+// in, and takes it out of the inbox in the same write. Bounded per thread by
 // maxParkedMessages (oldest dropped past the cap); dropped reports an
-// eviction so the caller can surface the loss. Abandoned entries are swept
-// opportunistically.
-func (a *Adapter) parkPendingLogin(slackUser string, req *pendingLoginReq) (dropped bool) {
-	a.pendingLoginMu.Lock()
-	defer a.pendingLoginMu.Unlock()
-	if a.pendingLogin == nil {
-		a.pendingLogin = make(map[string]map[store.Key][]*pendingLoginReq)
-	}
-	byThread := a.pendingLogin[slackUser]
-	if byThread == nil {
-		byThread = make(map[store.Key][]*pendingLoginReq)
-		a.pendingLogin[slackUser] = byThread
-	}
-	req.storedAt = time.Now()
-	queue := append(byThread[slackThreadKey(req.slackChannel, req.msg.ThreadID)], req)
-	if len(queue) > maxParkedMessages {
-		queue = queue[len(queue)-maxParkedMessages:]
-		dropped = true
-	}
-	byThread[slackThreadKey(req.slackChannel, req.msg.ThreadID)] = queue
-	for user, threads := range a.pendingLogin {
-		for thread, q := range threads {
-			kept := q[:0]
-			for _, r := range q {
-				if time.Since(r.storedAt) <= heldTTL {
-					kept = append(kept, r)
-				}
-			}
-			if len(kept) == 0 {
-				delete(threads, thread)
-			} else {
-				threads[thread] = kept
-			}
-		}
-		if len(threads) == 0 {
-			delete(a.pendingLogin, user)
-		}
-	}
-	a.persistHeld(req.slackChannel, req.msg.ThreadID)
-	return dropped
+// eviction so the caller can surface the loss.
+func (a *Adapter) parkPendingLogin(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) (dropped bool, err error) {
+	now := time.Now()
+	err = a.updateHeld(ctx, slackChannel, msg.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		dropped = h.AwaitingLink.park(slackUser, heldMessageOf(msg, slackChannel, now))
+		h.unqueue(msg.MessageID)
+		return true
+	})
+	return dropped, err
 }
 
 // notifyParkedDrop tells a user (ephemerally, once per (user, thread) per
@@ -1698,20 +1642,31 @@ func (a *Adapter) notifyParkedDrop(ctx context.Context, slackChannel, threadID, 
 	}
 }
 
-// parkUntilLinked parks msg for replay after sign-in and posts the (throttled)
-// sign-in prompt. The TokenFor miss that brought the caller here and the park
-// are not atomic: a link callback firing in between would find nothing to
-// drain and leave the parked message stranded until the TTL sweep. Re-checking
-// after the park closes that window; when the user turns out to be linked the
-// queue is drained immediately through the normal replay path instead of
-// prompting.
-func (a *Adapter) parkUntilLinked(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) {
-	if a.parkPendingLogin(slackUser, &pendingLoginReq{msg: msg, slackChannel: slackChannel}) {
+// parkUntilLinked parks msg in its thread's row until its sender signs in and
+// posts the (throttled) sign-in prompt. The TokenFor miss that brought the
+// caller here and the park are not atomic: a link callback firing in between
+// would find nothing to move and leave the parked message stranded until it
+// expires. Re-checking after the park closes that window; when the user turns
+// out to be linked their messages are queued at once instead of prompting. A
+// message the row cannot take is not held: its sender is told to send it
+// again, and the result is nil. Otherwise it is errInputMoved: the message
+// left the inbox in the write that parked it, and a release may have put it
+// back already, so the inbox must not settle it.
+func (a *Adapter) parkUntilLinked(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser string) error {
+	dropped, err := a.parkPendingLogin(ctx, msg, slackChannel, slackUser)
+	if err != nil {
+		a.Logger.Warn("slack: message not parked for sign-in", "user", slackUser, "thread", msg.ThreadID, "error", err)
+		if perr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, msg.ThreadID, storeUnavailableNotice); perr != nil {
+			a.Logger.Warn("slack: post store-unavailable notice failed", "user", slackUser, "error", perr)
+		}
+		return nil
+	}
+	if dropped {
 		a.notifyParkedDrop(ctx, slackChannel, msg.ThreadID, slackUser)
 	}
 	if _, err := a.OBO.TokenFor(ctx, slackUser); err == nil {
 		a.OnUserLinked(ctx, slackUser, "")
-		return
+		return errInputMoved
 	}
 	// A bare "login" is parked too, but the completed link drops it rather than
 	// replaying it (OnUserLinked), so its card must not promise a replay.
@@ -1720,77 +1675,80 @@ func (a *Adapter) parkUntilLinked(ctx context.Context, msg channels.InboundMessa
 		trigger = signInForLogin
 	}
 	a.maybePostSignIn(ctx, slackChannel, msg.ThreadID, slackUser, trigger)
+	return errInputMoved
 }
 
-// takePendingLogin atomically retrieves and removes a user's parked messages,
-// grouped by thread and kept in arrival order within each thread. Entries past
-// heldTTL are dropped, so an abandoned sign-in completed a day later does
-// not replay stale questions.
-func (a *Adapter) takePendingLogin(slackUser string) map[store.Key][]*pendingLoginReq {
-	a.pendingLoginMu.Lock()
-	defer a.pendingLoginMu.Unlock()
-	byThread := a.pendingLogin[slackUser]
-	delete(a.pendingLogin, slackUser)
-	for thread, queue := range byThread {
-		if len(queue) > 0 {
-			a.persistHeld(thread.ChannelID, thread.ThreadID)
-		}
-		kept := queue[:0]
-		for _, r := range queue {
-			if time.Since(r.storedAt) <= heldTTL {
-				kept = append(kept, r)
-			}
-		}
-		if len(kept) == 0 {
-			delete(byThread, thread)
-		} else {
-			byThread[thread] = kept
-		}
+// queueLinkedMessages moves the messages slackUser parked until they signed
+// in into their threads' inboxes, wherever they were parked: it reads every
+// live row, since the link callback names the person and not their threads.
+// Each thread's move is one write, so of two processes serving the same link
+// one moves the messages. A bare "login"-style message asked for the sign-in
+// that just completed and is dropped rather than sent to the agent.
+func (a *Adapter) queueLinkedMessages(ctx context.Context, slackUser string) {
+	lctx, cancel := context.WithTimeout(ctx, recoverListTimeout)
+	rows, err := a.gw.ThreadRecords(lctx, ChannelName)
+	cancel()
+	if err != nil {
+		a.Logger.Warn("slack: messages parked for sign-in not read; they wait until they expire", "user", slackUser, "error", err)
+		return
 	}
-	if len(byThread) == 0 {
-		return nil
+	for _, row := range rows {
+		if len(row.Entry.Held) == 0 || len(a.heldOf(row.Key.ThreadID, row.Entry.Held).AwaitingLink[slackUser]) == 0 {
+			continue
+		}
+		a.queueLinkedMessagesIn(ctx, row.Key, slackUser)
 	}
-	return byThread
+}
+
+// queueLinkedMessagesIn moves the messages slackUser parked in the thread at
+// key until they signed in into its inbox, in one write, and runs the inbox.
+func (a *Adapter) queueLinkedMessagesIn(ctx context.Context, key store.Key, slackUser string) {
+	now := time.Now()
+	queued := false
+	err := a.updateHeld(ctx, key.ChannelID, key.ThreadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		queued = false
+		if len(h.AwaitingLink[slackUser]) == 0 {
+			return false
+		}
+		held := slices.DeleteFunc(h.AwaitingLink.take(slackUser, now), func(m heldMessage) bool { return isBareAuthUtterance(m.Msg.Text) })
+		if len(held) > 0 {
+			h.prependHeld(held, releasedBySignIn)
+			queued = true
+		}
+		return true
+	})
+	if err != nil {
+		a.Logger.Warn("slack: messages parked for sign-in not queued; they wait until they expire", "user", slackUser, "thread", key.ThreadID, "error", err)
+		return
+	}
+	if queued {
+		a.Logger.Info("slack: messages parked for sign-in queued", "user", slackUser, "thread", key.ThreadID)
+		a.kickInbox(key.ChannelID, key.ThreadID)
+	}
 }
 
 // OnUserLinked rewrites the sign-in prompt message(s) into a confirmation and
-// replays the messages the user sent before signing in, once their muster
-// identity is linked. Registered as the musterlink OnLinked hook, whose contract
-// is that it must not block: HandleCallback renders the "signed in, close this
-// tab" page only after it returns. So both the prompt rewrite and the replay
-// are dispatched on their own goroutines and this returns promptly. Each thread's
-// queue is replayed in order on its own goroutine (dispatch serializes per
-// thread, so ordering only holds within a sequential drain); threads replay
-// concurrently.
+// queues the messages the user parked before signing in, in whichever process
+// parked them (queueLinkedMessages), once their muster identity is linked.
+// Registered as the musterlink OnLinked hook, whose contract is that it must
+// not block: HandleCallback renders the "signed in, close this tab" page only
+// after it returns. So both the prompt rewrite and the queueing run on their
+// own goroutines and this returns promptly; each thread's inbox runs its
+// messages in order under the thread's turn lock.
 //
 // The background work runs on the adapter lifecycle context, not the OAuth
 // callback context: the callback context is request-scoped, so a shutdown would
 // not cancel work dispatched from it, whereas the lifecycle context (via
 // background) is cancelled and joined by Stop.
 func (a *Adapter) OnUserLinked(_ context.Context, slackUser, _ string) {
-	queues := a.takePendingLogin(slackUser)
 	// updateSignInAnchors does blocking chat.update round-trips; running them
 	// inline would delay the sign-in success page. Ordering against replay is
 	// immaterial: the prompt and the agent's thread reply are independent
 	// messages.
 	a.background(func(ctx context.Context) { a.updateSignInAnchors(ctx, slackUser) })
 	a.background(func(ctx context.Context) { a.offerAuthorizeAfterSignIn(ctx, slackUser) })
-	for _, queue := range queues {
-		a.background(func(ctx context.Context) {
-			for _, req := range queue {
-				// A bare "login"-style message asked for the sign-in that just
-				// completed; replaying it would send a stale request to the agent.
-				if isBareAuthUtterance(req.msg.Text) {
-					a.Logger.Debug("slack: dropping parked sign-in request, link satisfied it",
-						"user", slackUser, "thread", req.msg.ThreadID)
-					continue
-				}
-				if err := a.replayDispatch(ctx, req.msg, req.slackChannel); err != nil && !errors.Is(err, context.Canceled) {
-					a.Logger.Log(ctx, failureLogLevel(err), "slack: replay after sign-in failed", "user", slackUser, "thread", req.msg.ThreadID, "failure_class", channels.ClassifyFailure(err), "error", err)
-					a.postReplayFailureNote(ctx, req.slackChannel, req.msg.ThreadID, err)
-				}
-			}
-		})
+	if a.gw != nil {
+		a.background(func(ctx context.Context) { a.queueLinkedMessages(ctx, slackUser) })
 	}
 }
 
@@ -2305,8 +2263,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 					a.Logger.Info("slack: newcomer not linked, prompting sign-in", "user", slackUser)
 					// Hold the message so signing in resumes it (the replay re-enters
 					// dispatch, now linked, and falls through to the access prompt).
-					a.parkUntilLinked(ctx, msg, slackChannel, slackUser)
-					return nil
+					return a.parkUntilLinked(ctx, msg, slackChannel, slackUser)
 				}
 				// A transient mint failure surfaces to the newcomer now; parking the
 				// message would defer it to a confusing error after the initiator's
@@ -2318,14 +2275,21 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 				return nil
 			}
 		}
-		first, dropped := a.parkUntilAllowed(msg.ThreadID, slackUser, &pendingAccessReq{msg: msg, slackChannel: slackChannel})
+		first, dropped, err := a.parkUntilAllowed(ctx, msg, slackChannel, slackUser)
+		if err != nil {
+			a.Logger.Warn("slack: newcomer's message not parked", "user", slackUser, "thread", msg.ThreadID, "error", err)
+			if perr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, msg.ThreadID, storeUnavailableNotice); perr != nil {
+				a.Logger.Warn("slack: post store-unavailable notice failed", "user", slackUser, "error", perr)
+			}
+			return nil
+		}
 		if dropped {
 			a.notifyParkedDrop(ctx, slackChannel, msg.ThreadID, slackUser)
 		}
 		if first {
 			a.postAccessPrompt(ctx, slackChannel, msg.ThreadID, initiator, slackUser)
 		}
-		return nil
+		return errInputMoved
 	}
 
 	// The turn's agent: the one the message carried, else the thread's, read
@@ -2377,7 +2341,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 		parked := msg
 		parked.SenderID = slackUser
 		parked.AgentRef = ""
-		a.parkUntilLinked(ctx, parked, slackChannel, slackUser)
+		return a.parkUntilLinked(ctx, parked, slackChannel, slackUser)
 	}
 	if !ok {
 		return nil
@@ -2847,9 +2811,6 @@ func (a *Adapter) applySessionOwner(ctx context.Context, msg *channels.InboundMe
 // initiator is the thread's owner as the caller's own access check read it (""
 // when the caller holds none); it names the agent session's starter.
 func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, deltas <-chan channels.OutboundDelta, msg channels.InboundMessage, slackUser, slackChannel, threadID, triggerTS, initiator string, carried channels.TurnUsage, delivered store.DeliveryProgress, approved []channels.HitlTool) (err error) {
-	if err := a.waitHeldRestored(ctx); err != nil {
-		return err
-	}
 	// A turn dispatched here carries its timeline from the events POST on; the
 	// delivery of a turn a previous process left running (deliverRecordedTurn) has
 	// none yet and gets one from here, so it leaves a turn_complete record too.

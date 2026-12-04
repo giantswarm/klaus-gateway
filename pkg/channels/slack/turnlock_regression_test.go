@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http/httptest"
 	"testing"
-	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
@@ -35,48 +34,6 @@ func TestRecoveryRefreshesIdentityBeforeMinting(t *testing.T) {
 	require.Len(t, gateway.resumeMessages, 1)
 	require.Equal(t, "U2", gateway.resumeMessages[0].SenderID)
 	require.Equal(t, "fixture-user-two", gateway.resumeMessages[0].BearerToken)
-}
-
-func TestRecoveryWaitsForHeldRestoration(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		gateway := newTurnGateway()
-		t.Cleanup(func() { _ = gateway.Gateway.(*channels.Facade).Routes.Close() })
-		adapter := &Adapter{gw: gateway, Locker: &memLocker{}, Logger: slog.New(slog.DiscardHandler)}
-		restored := make(chan struct{})
-		adapter.heldRestored.Store(&restored)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		finished := make(chan struct{})
-		go func() {
-			defer close(finished)
-			adapter.retryDeliveryRecovery(ctx, gateway.turn)
-		}()
-		synctest.Wait()
-		require.Zero(t, gateway.resumes())
-		cancel()
-		<-finished
-		require.Zero(t, gateway.resumes())
-	})
-}
-
-func TestLockLossDuringRestorationRemainsRetryable(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		gateway := newTurnGateway()
-		t.Cleanup(func() { _ = gateway.Gateway.(*channels.Facade).Routes.Close() })
-		locker := &memLocker{}
-		adapter := &Adapter{gw: gateway, Locker: locker, Logger: slog.New(slog.DiscardHandler)}
-		restored := make(chan struct{})
-		adapter.heldRestored.Store(&restored)
-		require.True(t, adapter.acquireThread(t.Context(), "C1", "100.000"))
-		defer adapter.releaseThread("C1", "100.000")
-		result := make(chan recoverOutcome, 1)
-		go func() { result <- adapter.deliverRecordedTurn(t.Context(), gateway.turn) }()
-		synctest.Wait()
-		locker.lose(turnLockName("C1", "100.000"))
-		require.Equal(t, recoverRetry, <-result)
-		require.NoError(t, t.Context().Err())
-		require.Zero(t, gateway.resumes())
-	})
 }
 
 type unfinishedDeliveryGateway struct {

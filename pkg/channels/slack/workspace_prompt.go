@@ -344,7 +344,7 @@ func (h *heldState) queueWorkspaceMessages(p *workspacePrompt) (queued bool) {
 	if !h.AwaitingWorkspace.is(p) {
 		return false
 	}
-	h.prependHeld(h.AwaitingWorkspace.Messages)
+	h.prependHeld(h.AwaitingWorkspace.Messages, "")
 	queued, h.AwaitingWorkspace = len(h.AwaitingWorkspace.Messages) > 0, nil
 	return queued
 }

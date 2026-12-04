@@ -35,10 +35,31 @@ const (
 )
 
 // queuedMessage is a message in a thread's inbox, kept as a parked message is
-// kept, with the Slack event it arrived with.
+// kept, with the Slack event it arrived with. ReleasedBy names what let a
+// parked message through to the inbox; such a message runs as a replay
+// (replayDispatch): its failure gets the replay's note.
 type queuedMessage struct {
 	heldMessage
-	EventID string `json:"event_id,omitempty"`
+	EventID    string     `json:"event_id,omitempty"`
+	ReleasedBy releaseKey `json:"released_by,omitempty"`
+}
+
+// releaseKey is what let a parked message through to the inbox.
+type releaseKey string
+
+const (
+	releasedBySignIn releaseKey = "sign_in"
+	releasedByAccess releaseKey = "allow"
+)
+
+// logReplayFailure logs the failed run of a message released from a park, in
+// the words of the replay that ran it before the inbox did.
+func (a *Adapter) logReplayFailure(ctx context.Context, m queuedMessage, err error) {
+	msg := "slack: replay after sign-in failed"
+	if m.ReleasedBy == releasedByAccess {
+		msg = "slack: replay after access grant failed"
+	}
+	a.Logger.Log(ctx, failureLogLevel(err), msg, "user", m.Msg.SenderID, "thread", m.Msg.ThreadID, "failure_class", channels.ClassifyFailure(err), "error", err)
 }
 
 // inboxState is what the process tracks of a thread's inbox.
@@ -235,11 +256,6 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 			a.abandonInbox(key)
 		}
 	}()
-	// A queued message runs beside what the previous process held for the
-	// thread, a paused prompt above all: it waits until that is read back.
-	if a.waitHeldRestored(ctx) != nil {
-		return
-	}
 	var retry func(context.Context) bool
 	for ctx.Err() == nil && !a.stoppingNow() {
 		next, ok, behindUntil, err := a.nextQueued(ctx, slackChannel, threadID)
@@ -264,7 +280,11 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 		next.Msg.UpdateTaskRecord = func(entry *store.Entry) error {
 			return removeQueuedInput(entry, messageID)
 		}
-		err = a.dispatch(ctx, next.Msg, next.SlackChannel)
+		turnCtx := ctx
+		if next.ReleasedBy != "" {
+			turnCtx = context.WithValue(ctx, replayContextKey{}, true)
+		}
+		err = a.dispatch(turnCtx, next.Msg, next.SlackChannel)
 		a.setInboxRunning(key, "")
 		if errors.Is(err, errTurnRecoveryPending) || errors.Is(err, errHeldUnavailable) {
 			if retry == nil {
@@ -302,7 +322,12 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 			}
 			return
 		}
-		a.logDispatchError(next.SlackChannel, threadID, err)
+		if next.ReleasedBy != "" && err != nil {
+			a.logReplayFailure(ctx, next, err)
+			a.postReplayFailureNote(ctx, next.SlackChannel, threadID, err)
+		} else {
+			a.logDispatchError(next.SlackChannel, threadID, err)
+		}
 		if !a.settleQueued(ctx, slackChannel, threadID, next.Msg.MessageID) {
 			return
 		}
@@ -379,16 +404,18 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 	return next, ok, behindUntil, nil
 }
 
-// settleQueued takes a message dispatch is done with out of the inbox, in the
-// write that keeps what the adapter now holds of it (a message parked for a
-// sign-in or a consent, held behind a workspace prompt), so the row never
-// holds it twice or not at all. It retries a store that fails: a message left
-// there runs again. False when it gave up.
+// settleQueued takes a message dispatch is done with out of the inbox. A
+// message dispatch parked left the inbox in the write that parked it. It
+// retries a store that fails: a message left there runs again. False when it
+// gave up.
 func (a *Adapter) settleQueued(ctx context.Context, slackChannel, threadID, ts string) bool {
 	var retry func(context.Context) bool
 	for {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inboxWriteTimeout)
-		err := a.writeHeldKeeping(wctx, slackChannel, threadID, func(m queuedMessage) bool { return m.Msg.MessageID != ts })
+		err := a.updateHeld(wctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+			h.unqueue(ts)
+			return true
+		})
 		cancel()
 		if err == nil {
 			return true
@@ -403,12 +430,8 @@ func (a *Adapter) settleQueued(ctx context.Context, slackChannel, threadID, ts s
 	}
 }
 
-// parkedNow reports whether the message at ts is parked, in this process's
-// memory or in the thread's row.
+// parkedNow reports whether the thread's row keeps the message at ts parked.
 func (a *Adapter) parkedNow(ctx context.Context, slackChannel, threadID, ts string) bool {
-	if a.heldSnapshot(slackChannel, threadID).isParked(ts) {
-		return true
-	}
 	h, err := a.readHeld(context.WithoutCancel(ctx), slackChannel, threadID)
 	return err == nil && h.isParked(ts)
 }
