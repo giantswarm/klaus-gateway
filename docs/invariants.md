@@ -13,8 +13,8 @@ or `helm/`. Add a line when a review finds a new one.
   channels must remain independent. Inspection modals carry their source channel; a modal
   without that metadata must be reopened (#653).
 - **Nothing a person waits on lives only in memory.** A message parked for a sign-in or an
-  approval and a paused prompt are written to the thread's row (`Entry.Held`) on every
-  change and read back at start; the sign-in's PKCE verifier is derived from its signed
+  approval and an interrupted task are written to the thread's row (`Entry.Held`) on every
+  change, and what a process keeps of them in memory is read back at start; the sign-in's PKCE verifier is derived from its signed
   state. A new piece of per-thread state a restart must not lose goes there too (#132).
 - **Conversation input is stored before Slack is acknowledged.** Slack sends nothing
   again after the events `200` or the Socket Mode envelope's acknowledgement, so a message for a
@@ -155,10 +155,13 @@ or `helm/`. Add a line when a review finds a new one.
   inactive-thread gate reads it from the one row it already reads, so the gate path still costs
   one store read; `held` is rewritten from the adapter's memory on every change of a parked
   queue, and a mute kept there would be lost on the next one (#410).
-- **A thread's inbox is the one part of `held` only the row holds.** A rewrite of `held` from the
-  adapter's memory keeps the row's `inbox`, and an inbox write keeps the rest of the row's `held`
-  as it is: the inbox is written before Slack is answered, also before the start-up restore has
-  read the row back (#528).
+- **The row is the only copy of most of `held`.** The inbox, the interrupted task, the workspace
+  choice and a collaborator's parked messages are read from and written to the row, one
+  compare-and-set per change, by whichever process a message or a click reaches (#528, #648).
+  Only the messages parked for a link or an Allow are still rewritten from the adapter's memory,
+  and that rewrite keeps the rest of the row's `held` as it is. A workspace choice is known by the
+  time it was opened, and a click claims it with `choosing_since`, so of two clicks one chooses; a
+  claim whose process died lapses after the workspace check and one turn (#648).
 - **Mute cleanup keeps messages newer than the mute command.** The confirmation can be
   followed immediately by a new mention while cleanup still runs. Sign-in, consent and inbox
   queues compare each message timestamp with the command's timestamp; newer input survives,
@@ -193,11 +196,11 @@ or `helm/`. Add a line when a review finds a new one.
   and a Valkey failover that loses lock keys can admit two holders. Slack delivery and the
   cursor write are separate operations, so exactly-once delivery is not guaranteed. Memory and bolt serve one
   process, whose slot is the lock (#647).
-- **The Slack chart runs one replica with Recreate.** Prompts remain
-  process-local. Inboxes drain after restoration; overlapping gateways are unsupported.
+- **The Slack chart runs one replica with Recreate.** Messages parked for a link or an Allow
+  remain process-local. Inboxes drain after restoration; overlapping gateways are unsupported.
   Valkey `Store.Update` uses
   compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
-  Held prompts in the row (#648) and URL elicitation prompts in the row (#650) are required before
+  Parked messages in the row (#648) and URL elicitation prompts in the row (#650) are required before
   multiple Slack replicas are safe (#651). State that stays
   per pod on purpose, because losing it costs a repeated notice or a cache miss: sign-in card
   anchors (`signInPrompted`, `signInDMs`, `signInNotices`, `sessionConnects`), open
