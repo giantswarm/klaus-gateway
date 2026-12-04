@@ -221,11 +221,6 @@ func (a *Adapter) heldSnapshot(slackChannel, threadID string) heldState {
 		}
 	}
 	a.pendingAccessMu.Unlock()
-
-	a.threadsMu.Lock()
-	if st := a.threads[slackThreadKey(slackChannel, threadID)]; st != nil {
-	}
-	a.threadsMu.Unlock()
 	return h
 }
 
