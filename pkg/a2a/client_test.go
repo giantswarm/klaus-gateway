@@ -939,6 +939,31 @@ func TestClient_StartSession_FallsBackWhenTheNameIsRefused(t *testing.T) {
 	}
 }
 
+// agent-manager refuses a start as invalid when muster refuses the bind of the
+// Session's sandbox to the person as invalid, after it deleted the Session the
+// start created. The start's unnamed retry then meets that Session's request
+// id, so the start ends with the bind's refusal, which names the cause, and
+// with its request id spent: never as the request id of a deleted Session,
+// which would have the conversation start again into the same refusal.
+func TestClient_StartSession_ABindRefusedAsInvalidEndsWithItsCause(t *testing.T) {
+	const cause = "'s sandbox to you in muster failed, so the session was not started: muster: invalid request: the actor token is malformed"
+	f := readyFake(t)
+	f.bindRefusal = "invalid_request: binding session %s" + cause
+	client := f.serve(t, pkga2a.Config{})
+
+	_, err := client.StartSession(asUser(t.Context(), userToken), "sre-agent", "req-1", "what failed on prod?", workspaces.Grant{})
+	require.Len(t, f.deleted, 1, "agent-manager deleted the Session the start created")
+	var refused *pkga2a.StartRefusedError
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, "binding session "+f.deleted[0]+cause, refused.Reason)
+	require.NotErrorIs(t, err, pkga2a.ErrRequestOfDeletedSession)
+	require.ErrorIs(t, err, pkga2a.ErrRequestSpent, "the request id belongs to the deleted Session")
+	calls := f.muster.Calls()
+	require.Len(t, calls, 2, "the start and its unnamed retry")
+	_, named := calls[1].Args["sessionName"]
+	require.False(t, named)
+}
+
 func TestClient_StartSession_RefusesAnUnavailableAgent(t *testing.T) {
 	f := readyFake(t)
 	f.agents = append(f.agents,

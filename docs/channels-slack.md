@@ -232,6 +232,11 @@ creates one, which a turn that switches agents does mid-thread.
   notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
   instead — "An earlier interrupted turn corrupted this conversation's history … I've
   reset the session: please resend your message …" — so the person knows to resend.
+  A session deleted where the row keeps no record of it — agent-manager deletes the
+  session of a start it refused, such as one muster would not bind to the person — is
+  found by the next start: agent-manager refuses its request id, and the start goes
+  again once under a new one, so the turn, or the message a workspace prompt held and
+  replays after the choice, runs without a resend.
 - **The thread's earlier messages go to the agent.** When a conversation opens inside a thread that
   already has messages — the **Ask an agent here** shortcut, a roster row's Select, both of which
   open the picker on that thread — the adapter reads that thread once, on the opening turn, and hands
@@ -959,6 +964,8 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   | `model` | the provider refused the platform's credentials (Anthropic `authentication_error` or `permission_error`, such as an invalid API key) | The model provider refused the platform's credentials … a retry does not help |
   | `policy` | a gateway policy refused the request (authorization, a prompt guard, a rate limit) | A platform policy refused this request … sending it again does not change that |
   | `connection_required` | the agent's model runs on the person's own provider account (a ChatGPT subscription) they have not connected, so the egress refused to lend its credential: kagent's failure reason `connection_required` (`kagent.dev/a2a/failure-reason` on the failed task's status message), or the refusal's text `credential provider <authority> denied` | Connect your ChatGPT subscription in the Dev Portal to talk to this agent, then send the message again. |
+  | `session_start` | agent-manager refused to start the turn's Session for a cause it names and no other note does: a caller it cannot act as, such as muster refusing to bind the Session's sandbox to the person; a start it cannot make or takes as invalid | The agent platform refused to start the conversation: <agent-manager's cause>. Nothing was sent to the agent, and sending the message again does not help until this is fixed. |
+  | `session_deleted` | the start's request id belongs to a Session deleted since, and so did the next one the start went again under ([kagent-a2a.md](kagent-a2a.md)) | This thread's earlier session with the agent was deleted, so the conversation did not start again. … Send your message again to start a new session. |
   | `unknown` | anything else | The turn failed before an answer. Send the message again to retry. |
 
   A fresh turn that fails on `tools` or `platform` before anything of it was shown — the

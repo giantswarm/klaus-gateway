@@ -125,8 +125,11 @@ func (s *Starter) Target(ctx context.Context, bearer, namespace, name string) (p
 // caller muster or the controller does not know onto pkga2a.ErrNoIdentity, an
 // unknown Agent onto pkga2a.ErrAgentUnknown, an Agent the caller may not use
 // onto pkga2a.ErrAgentNotPermitted, a refused name onto
-// pkga2a.ErrInvalidSessionName. The sign-in muster asks for first (the person
-// has not connected a server the start goes through) is a
+// pkga2a.ErrInvalidSessionName; a refusal for a cause no other error names
+// (a failed muster bind) is a pkga2a.StartRefusedError with agent-manager's
+// reason, and one of a request id that belongs to a deleted Session is
+// pkga2a.ErrRequestOfDeletedSession (refusal). The sign-in muster asks for
+// first (the person has not connected a server the start goes through) is a
 // pkga2a.ConnectRequiredError.
 //
 // A target with an organization names the Agent by the organization's name
@@ -354,26 +357,61 @@ func tokenRefused(err error) bool {
 
 // refusal maps start_session's error answer, "<code>: <reason>", onto the a2a
 // errors. The codes are agent-manager's: conflict is the controller's
-// FailedPrecondition (the Agent has no ready revision) or an organization
-// that cannot take Sessions (its Agent Platform is not enabled, or not ready
-// yet), not_found an unknown Agent or organization, forbidden its
-// PermissionDenied (the caller may not use the Agent), unauthenticated and
-// auth_required a caller it cannot act as.
+// FailedPrecondition (the Agent has no ready revision, or the start's request
+// id belongs to a deleted Session) or an organization that cannot take
+// Sessions (its Agent Platform is not enabled, or not ready yet), not_found
+// an unknown Agent or organization, forbidden its PermissionDenied (the
+// caller may not use the Agent), unauthenticated and auth_required a caller
+// it cannot act as (muster refused to bind the Session's sandbox to the
+// person), backend_error a backend it could not reach. Every refusal but
+// conflict, not_found, forbidden and backend_error is a
+// pkga2a.StartRefusedError with agent-manager's reason: no other error names
+// its cause. A text without such a code is not agent-manager's refusal and
+// stays a plain failure. A conflict over the request id of a deleted Session
+// is also pkga2a.ErrRequestOfDeletedSession.
 func refusal(ref, text string) error {
-	code, reason, _ := strings.Cut(text, ": ")
+	code, reason, found := strings.Cut(text, ": ")
 	switch code {
 	case "conflict":
-		return &pkga2a.AgentUnavailableError{Ref: ref, Reason: controllerReason(reason)}
+		unavailable := &pkga2a.AgentUnavailableError{Ref: ref, Reason: controllerReason(reason)}
+		if requestOfDeletedSession(reason) {
+			return fmt.Errorf("%w: %w", pkga2a.ErrRequestOfDeletedSession, unavailable)
+		}
+		return unavailable
 	case "unauthenticated", "auth_required":
-		return fmt.Errorf("%w: agent-manager: %s", pkga2a.ErrNoIdentity, reason)
+		return &pkga2a.StartRefusedError{Reason: reason, Err: fmt.Errorf("%w: agent-manager: %s", pkga2a.ErrNoIdentity, reason)}
 	case "not_found":
 		return &pkga2a.AgentNotFoundError{Ref: ref, Reason: reason}
 	case "forbidden":
 		return fmt.Errorf("%w: agent-manager: %s", pkga2a.ErrAgentNotPermitted, reason)
 	case "invalid_request":
-		return fmt.Errorf("%w: agent-manager: %s", pkga2a.ErrInvalidSessionName, reason)
+		return &pkga2a.StartRefusedError{Reason: reason, Err: fmt.Errorf("%w: agent-manager: %s", pkga2a.ErrInvalidSessionName, reason)}
 	}
-	return fmt.Errorf("agentmanager: start a Session of %s: %s", ref, text)
+	failed := fmt.Errorf("agentmanager: start a Session of %s: %s", ref, text)
+	if !found || code == "backend_error" || !agentManagerCode(code) {
+		// A backend agent-manager could not reach is a failure, classified
+		// by its text: a connection that broke may hold the next time. So is
+		// a text that is not agent-manager's answer, such as muster's own in
+		// the tool's envelope ("Server '…' refused a token issued moments
+		// ago: … retry the call in a minute").
+		return failed
+	}
+	return &pkga2a.StartRefusedError{Reason: reason, Err: failed}
+}
+
+// agentManagerCode reports whether code has the shape of agent-manager's
+// error codes: one lowercase snake_case word.
+func agentManagerCode(code string) bool {
+	return code != "" && strings.Trim(code, "abcdefghijklmnopqrstuvwxyz_") == ""
+}
+
+// requestOfDeletedSession reports whether a conflict's reason says that the
+// start's request id belongs to a Session deleted since: agent-manager's own
+// sentence (4.1.0 and later), or kagent's FailedPrecondition that an older
+// agent-manager passes on.
+func requestOfDeletedSession(reason string) bool {
+	return strings.Contains(reason, "belongs to a session that no longer exists") ||
+		strings.Contains(reason, "request_id belongs to a deleted Session")
 }
 
 // controllerReason is the controller's own sentence out of agent-manager's

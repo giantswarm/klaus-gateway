@@ -137,14 +137,16 @@ or `helm/`. Add a line when a review finds a new one.
 - **The Session request id is `SynthesizeContextID(channel, channelID, "", threadID, agentRef, workspace)`**
   with an empty user slot, and the workspace hashed only when one is chosen. It is the
   controller's idempotency key: change it, and every live thread asks for a session the
-  controller does not hold (#320, #428). Two things move it, and the row's
+  controller does not hold (#320, #428). Three things move it, and the row's
   `request_generations` then names the generation the thread's next start of that agent and
   workspace takes, hashed with the base id; a base without an entry is the request id itself.
-  A start that agent-manager answered with a Session of another Agent (#655), and a Session
-  deleted from under the thread's binding, by a reset or elsewhere: kagent keeps the request id
-  of a Session deleted on request and refuses a start under it (`request_id belongs to a
-  deleted Session`). Its sweeps release only the request ids of the Sessions they delete
-  themselves, so nothing releases the request id of one deleted on request (#662).
+  A start that agent-manager answered with a Session of another Agent (#655), a Session
+  deleted from under the thread's binding, by a reset or elsewhere, and a start agent-manager
+  refused because its request id belongs to a deleted Session the row kept no record of: kagent
+  keeps the request id of a Session deleted on request and refuses a start under it
+  (`request_id belongs to a deleted Session`). Its sweeps release only the request ids of the
+  Sessions they delete themselves, so nothing releases the request id of one deleted on request
+  (#662). The refused start goes again once under the next generation, in the same turn (#579).
 - **An A2A call is routed by its tenant and the message's context id.** The tenant is the
   Agent, `namespace/name`; the context id is the Session's id, which the controller reports as
   its `context_id`. There is no routing header, and a call whose context id names another
