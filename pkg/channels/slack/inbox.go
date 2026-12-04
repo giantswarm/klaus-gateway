@@ -245,12 +245,8 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 	}()
 	// A queued message runs beside what the previous process held for the
 	// thread, a paused prompt above all: it waits until that is read back.
-	if ch := a.heldRestored.Load(); ch != nil {
-		select {
-		case <-*ch:
-		case <-ctx.Done():
-			return
-		}
+	if a.waitHeldRestored(ctx) != nil {
+		return
 	}
 	var retry func(context.Context) bool
 	for ctx.Err() == nil && !a.stoppingNow() {
@@ -278,12 +274,30 @@ func (a *Adapter) drainInbox(ctx context.Context, slackChannel, threadID string)
 		}
 		err = a.dispatch(ctx, next.Msg, next.SlackChannel)
 		a.setInboxRunning(key, "")
+		if errors.Is(err, errTurnRecoveryPending) {
+			if retry == nil {
+				retry = recoverBackoff()
+			}
+			if !retry(ctx) {
+				return
+			}
+			continue
+		}
 		if errors.Is(err, errThreadBusy) {
 			// Another turn holds the thread: a click's resume, a replay, a
 			// turn the restart recovers, a turn on another process. The inbox
 			// waits for it.
-			if a.waitThreadIdle(ctx, slackChannel, threadID) != nil {
-				return
+			if err := a.waitThreadIdle(ctx, slackChannel, threadID); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				a.Logger.Warn("slack: wait for the thread lock failed", "thread", threadID, "error", err)
+				if retry == nil {
+					retry = recoverBackoff()
+				}
+				if !retry(ctx) {
+					return
+				}
 			}
 			continue
 		}

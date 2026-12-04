@@ -15,8 +15,8 @@ const lockSuffix = "lock"
 // Locker takes locks by name across every process sharing the store's
 // server: valkeylock, the Redis distributed lock pattern, with one key per
 // lock (KeyMajority 1, for one server). A lock is held through the context
-// valkeylock returns, extended while it is held and cancelled the moment it
-// is lost; cancelling it releases the lock. Nothing is dialed until the
+// valkeylock returns, extended while it is held and cancelled when loss is
+// detected; cancelling it releases the lock. Nothing is dialed until the
 // first lock, as for the store, so a server that is down at start fails that
 // call rather than the process.
 type Locker struct {

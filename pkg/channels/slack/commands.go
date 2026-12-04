@@ -341,6 +341,10 @@ func (a *Adapter) handleCommand(ctx context.Context, cmd *command, slackUser, sl
 			note(stopStoppedNotice)
 			return true
 		}
+		if a.lockedElsewhere(ctx, slackChannel, threadID) {
+			note(stopUnconfirmedNotice)
+			return true
+		}
 		// A thread paused on input-required has no in-flight turn to cancel; the
 		// paused task must be resolved with a rejection or the tool call dangles.
 		// Falling through to dispatch routes "stop" like a typed "stop" reply,

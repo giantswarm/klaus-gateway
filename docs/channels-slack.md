@@ -1004,6 +1004,20 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   stand — and the thread's next reply delivers it, ahead of that reply's own answer; a task
   the controller no longer has gets a short note instead.
 
+The Valkey lock serializes the gateway's local delivery attempts; it is not an MCP or A2A
+protocol feature. Recovery refreshes the stored task and delivery cursor while holding the
+lock, and a completed task stays recorded until the adapter acknowledges delivery after its
+final flush. A lock error leaves queued input pending. Recovery has no fixed completion bound:
+the 15 s scan follows lock expiry, and store, token or controller failures require retries.
+The lock has no fencing token, and Slack calls and cursor writes are separate operations.
+Clock drift, loss of lock keys during Valkey failover, process pauses and a crash between a
+Slack write and its cursor update can still cause duplicate output. The chart's one-replica
+limit remains until shared prompt state and the shared account-link store are ready.
+Recovery mints credentials only after refreshing the stored resume identity. If that person
+is signed out, their task and later input stay pending; another person's bearer is not substituted.
+Remote cancellation requires a recorded A2A Task ID. During the earlier startup window,
+`stop` reports that cancellation could not be confirmed and can be retried.
+
 The recovery rides on the thread's routing-store binding, which records the task in flight
 while a turn runs, and with it what of the reply has landed (`delivered`: the answer text's
 length in bytes and the streamed message and its length, written after every flush). It

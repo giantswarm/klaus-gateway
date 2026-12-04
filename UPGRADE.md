@@ -14,11 +14,20 @@ stable release tag while a `Next` section with content is left.
 On the `valkey` routing store, a Slack thread's turn now takes a lock under
 `klaus-gateway:lock:` (the routing prefix with `route:` swapped for `lock`), held for 5 s and
 extended while the turn runs. A process that finds the thread held by another one treats it as
-busy, a `stop` or `mute` there cancels the turn's task through the controller, and a turn left by
-a process that stopped or died is taken over within 15 s. The Valkey user needs `EVALSHA`, `SET`,
-`GET`, `DEL` and `PEXPIREAT` on those keys. Nothing else needs to be done; the chart still runs
+busy; a lock error also leaves queued input pending. A `stop` or `mute` on another process
+requests cancellation through the controller. Recovery scans every 15 s and can resume a
+recorded task after its lock expires; token, store and controller failures delay recovery.
+The Valkey user needs `EVAL`, `EVALSHA`, `SET`,
+`GET`, `DEL` and `PEXPIREAT` on those keys. The chart still runs
 the Slack adapter as one replica. The new `lock_lost` outcome of `klaus_gateway_turn_total`
 counts turns a process gave up after losing the lock.
+The lifecycle log record is `task_delivery_preserved` when shutdown or lock loss keeps a
+task's delivery journal, including a task that has already completed.
+
+This coordinates delivery through one Valkey primary; it does not provide fencing or
+exactly-once Slack delivery. Keep pod clocks synchronized and the Valkey lock keys intact.
+The shared `secret` account-link store and the remaining prompt-state work are required
+before lifting the chart's replica limit.
 
 ## Next: Slack events are deduplicated in the routing store
 

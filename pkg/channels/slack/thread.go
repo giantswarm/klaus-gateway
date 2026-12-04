@@ -238,7 +238,11 @@ func (a *Adapter) registerTurn(ctx context.Context, slackChannel, threadID strin
 			cancel()
 		}
 		if st.slot.held != nil {
-			stopWatching = context.AfterFunc(st.slot.held, func() { loseLock(channels.ErrTurnLockLost) })
+			if st.slot.held.Err() != nil {
+				loseLock(channels.ErrTurnLockLost)
+			} else {
+				stopWatching = context.AfterFunc(st.slot.held, func() { loseLock(channels.ErrTurnLockLost) })
+			}
 		}
 	})
 	return turnCtx, func() {

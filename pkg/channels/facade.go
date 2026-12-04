@@ -226,6 +226,10 @@ func (f *Facade) retryUnshown(ctx context.Context, msg InboundMessage, deltas <-
 			if !shown && !retried && ctx.Err() == nil && isTaskFailure(d.Err) && ClassifyFailure(d.Err).Retryable() {
 				retried = true
 				drainDeltas(deltas)
+				if err := f.CompleteDelivery(ctx, msg, d.TaskID); err != nil {
+					f.emit(ctx, out, d)
+					return
+				}
 				noteRetry(ctx, msg, d.Err)
 				next, err := f.sendViaA2A(ctx, msg)
 				if err == nil {
@@ -641,10 +645,30 @@ func (f *Facade) CancelTurn(ctx context.Context, msg InboundMessage, taskID stri
 	}
 	cctx, cancel := context.WithTimeout(ctx, cancelTimeout)
 	defer cancel()
-	if _, err := f.Agent.CancelTask(cctx, a2apkg.TaskID(taskID)); err != nil {
+	task, err := f.Agent.CancelTask(cctx, a2apkg.TaskID(taskID))
+	if err != nil {
 		return fmt.Errorf("channels: cancel task %s: %w", taskID, err)
 	}
+	if task == nil || task.Status.State != a2apkg.TaskStateCanceled {
+		return fmt.Errorf("channels: cancellation of task %s was not confirmed", taskID)
+	}
 	return nil
+}
+
+// CompleteDelivery clears only the delivered task's recovery record.
+func (f *Facade) CompleteDelivery(ctx context.Context, msg InboundMessage, taskID string) error {
+	if f == nil || f.Routes == nil || taskID == "" {
+		return nil
+	}
+	writeContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), bindingWriteTimeout)
+	defer cancel()
+	return f.Routes.Update(writeContext, threadKey(msg.Channel, msg.ChannelID, msg.ThreadID), func(entry *store.Entry, found bool) bool {
+		if !found || entry.TaskID != taskID || PreserveTurnRecord(ctx) {
+			return false
+		}
+		entry.TaskID, entry.Resume, entry.Delivered = "", nil, store.Delivered{}
+		return true
+	})
 }
 
 // taskCaller is ctx carrying msg's identity for a call on taskID, a task of
@@ -664,6 +688,9 @@ func (f *Facade) taskCaller(ctx context.Context, msg InboundMessage, taskID stri
 	if !ok || entry.AgentInstanceID == "" {
 		return nil, store.Key{}, "", fmt.Errorf("channels: thread %s has no session for task %s", msg.ThreadID, taskID)
 	}
+	if entry.TaskID != taskID {
+		return nil, store.Key{}, "", fmt.Errorf("channels: thread no longer records task %s", taskID)
+	}
 	ctx, err = f.withShare(ctx, msg, entry.AgentInstanceID)
 	if err != nil {
 		return nil, store.Key{}, "", err
@@ -676,8 +703,8 @@ func (f *Facade) taskCaller(ctx context.Context, msg InboundMessage, taskID stri
 // returned error; the rest is pumped on a goroutine that also keeps the
 // thread's record of its in-flight task: written once the controller has
 // named the task (a fresh turn learns the id from its first event; known is
-// the id a resubscription already has, whose record exists), cleared when the
-// task quiesces or the turn is stopped. A resubscription joins the stream
+// the id a resubscription already has, whose record exists), retained until
+// delivery is acknowledged or a running task is stopped. A resubscription joins the stream
 // wherever it is, and whatever the agent wrote between the previous process's
 // end and this one's subscription is not replayed — so its answer text is not
 // streamed but posted whole when the task completes, read back from the
@@ -690,8 +717,8 @@ func (f *Facade) taskCaller(ctx context.Context, msg InboundMessage, taskID stri
 // away before a terminal delta stopped the turn: the gateway's shutdown
 // (context cause ErrShutdown) leaves the task running and its record in place
 // for the next process to resubscribe to, a plain cancellation (stop) cancels
-// the task at the controller. A context cancelled after the terminal delta is
-// the turn being torn down and touches the task not at all.
+// the task at the controller. Terminal delivery remains recorded until
+// CompleteDelivery acknowledges the adapter's rendering.
 func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string, known a2apkg.TaskID, resume map[string]string, updateTaskRecord func(*store.Entry) error, events iter.Seq2[a2apkg.Event, error]) (<-chan OutboundDelta, error) {
 	next, stop := iter.Pull2(events)
 	first, err, ok := next()
@@ -704,6 +731,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 		return nil, errors.New("a2a: stream ended without events")
 	}
 	timer := TurnTimerFromContext(ctx)
+	timer.SetTaskID(string(known))
 	timer.Mark(PhaseFirstEvent)
 
 	out := make(chan OutboundDelta, 16)
@@ -738,7 +766,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 				}
 			}
 			if streamErr != nil {
-				delivered = f.emit(ctx, out, OutboundDelta{Err: streamErr})
+				delivered = f.emit(ctx, out, OutboundDelta{TaskID: string(taskID), Err: streamErr})
 				break
 			}
 			if !more {
@@ -769,6 +797,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 				if delta.isZero() {
 					continue
 				}
+				delta.TaskID = string(taskID)
 				if mapper.joined && !whole && delta.Kind == DeltaText && delta.Content != "" {
 					continue // the tail that streams is not the answer; it is read back at completion
 				}
@@ -784,7 +813,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 					if err != nil {
 						// The answer could not be read back: the turn ends with that
 						// failure rather than as a reply that lacks its end.
-						delta = OutboundDelta{Err: err}
+						delta = OutboundDelta{TaskID: string(taskID), Err: err}
 					}
 				}
 				if !f.emit(ctx, out, delta) {
@@ -800,36 +829,23 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 			}
 			event, streamErr, more = next()
 		}
+		if PreserveTurnRecord(ctx) {
+			slog.Info("a2a: task record preserved for delivery recovery", "record", "task_delivery_preserved",
+				"session", sessionID, "task", taskID, "channel", key.Channel, "thread", key.ThreadID, "cause", context.Cause(ctx))
+			return
+		}
 		if ctx.Err() != nil {
-			// The channel stopped listening (stop, the gateway's shutdown, the
-			// thread's lock lost). A task still running is cancelled
-			// server-side so the agent does not work on unobserved — unless
-			// the task outlives the turn (TaskOutlivesTurn): then it runs on
-			// and its record stays for the process that resubscribes to it.
-			// One that already finished or paused on a prompt is left alone —
-			// cancelling it would record a completed turn as canceled
-			// (klaus-gateway#242).
+			// Explicit cancellation stops running tasks; terminal delivery is
+			// acknowledged by the adapter after rendering.
 			if taskID != "" && !terminal {
-				if TaskOutlivesTurn(ctx) {
-					slog.Info("a2a: task left running for another process", "record", "task_left_running",
-						"session", sessionID, "task", taskID, "channel", key.Channel, "thread", key.ThreadID,
-						"cause", context.Cause(ctx))
-					return
-				}
 				f.forgetTask(ctx, key, taskID)
 				f.cancelTask(ctx, sessionID, taskID)
 				return
 			}
-			if recorded {
-				f.forgetTask(ctx, key, taskID)
-			}
 			return
 		}
-		if recorded {
-			f.forgetTask(ctx, key, taskID)
-		}
 		if !delivered {
-			f.emit(ctx, out, OutboundDelta{Err: errStreamEnded})
+			f.emit(ctx, out, OutboundDelta{TaskID: string(taskID), Err: errStreamEnded})
 		}
 	}()
 	return out, nil
@@ -993,10 +1009,11 @@ func (f *Facade) emitFinal(ctx context.Context, out chan<- OutboundDelta, mapper
 		for _, delta := range mapper.taskResultDeltas(task) {
 			text.WriteString(delta.Content)
 		}
-		if text.Len() > 0 && !f.emit(ctx, out, OutboundDelta{Content: text.String()}) {
+		if text.Len() > 0 && !f.emit(ctx, out, OutboundDelta{TaskID: string(taskID), Content: text.String()}) {
 			return false, nil
 		}
 		for _, delta := range mapper.taskUsageDeltas(task) {
+			delta.TaskID = string(taskID)
 			if !f.emit(ctx, out, delta) {
 				return false, nil
 			}
@@ -1013,11 +1030,17 @@ func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.
 	var retry backoff
 	for {
 		var mutationErr error
+		var superseded bool
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bindingWriteTimeout)
 		err := f.Routes.Update(wctx, key, func(entry *store.Entry, found bool) bool {
 			mutationErr = nil
+			superseded = false
 			if !found {
 				mutationErr = errors.New("channels: task thread record missing")
+				return false
+			}
+			if errors.Is(context.Cause(ctx), ErrTurnLockLost) || (entry.TaskID != "" && entry.TaskID != string(taskID)) {
+				superseded = true
 				return false
 			}
 			if updateTaskRecord != nil {
@@ -1025,10 +1048,16 @@ func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.
 					return false
 				}
 			}
-			entry.TaskID, entry.Resume, entry.Delivered = string(taskID), resume, store.Delivered{}
+			if entry.TaskID == "" {
+				entry.Delivered = store.Delivered{}
+			}
+			entry.TaskID, entry.Resume = string(taskID), resume
 			return true
 		})
 		cancel()
+		if superseded {
+			return false
+		}
 		if err == nil {
 			err = mutationErr
 		}

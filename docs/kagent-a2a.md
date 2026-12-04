@@ -364,12 +364,18 @@ attempts, as the timeline of such a delivery begins after the resubscription.
 
 ## Stop
 
-`/stop` cancels the gateway-side turn and then calls
-`CancelTask` on the running task, so the agent stops working server-side; `GetTask` reports the
-task canceled. A stop on a gateway process that does not hold the thread's turn lock calls
-`CancelTask` itself, as the person the turn runs for: kagent answers a task call only for the
-Session's creator or a holder of its share. The process that streams the turn sees the task end. A task paused on a prompt is not canceled by a stop — it is resolved by a
-decision (the Slack `/stop` on a paused thread is routed as a rejection).
+`stop` cancels the gateway-side turn and requests server-side cancellation with
+[`CancelTask`](https://a2a-protocol.org/latest/specification/#315-cancel-task).
+A stop on another gateway process makes that call as the person the turn runs for and
+reports success only when the returned Task is `canceled`. Cancellation can be refused.
+kagent's Session-creator and Session-share rules determine who may access the task;
+those are kagent policy, while [A2A authorization scoping](https://a2a-protocol.org/latest/specification/#131-data-access-and-authorization-scoping)
+requires each call to respect the authenticated caller's permissions.
+A task paused on a prompt is resolved by a rejection rather than canceled.
+
+Losing the local turn lock closes this process's subscription and preserves its delivery
+record. It does not cancel the A2A task: [task and stream lifetimes are independent](https://a2a-protocol.org/latest/specification/#352-streaming-event-delivery).
+`CompleteDelivery` is gateway bookkeeping after rendering, not an A2A operation or task state.
 
 ## Configuration
 

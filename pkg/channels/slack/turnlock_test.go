@@ -75,9 +75,10 @@ type turnGateway struct {
 	channels.Gateway
 	turn channels.InFlightTurn
 
-	mu       sync.Mutex
-	canceled []channels.InboundMessage
-	resumed  int
+	mu             sync.Mutex
+	canceled       []channels.InboundMessage
+	resumed        int
+	resumeMessages []channels.InboundMessage
 }
 
 func (g *turnGateway) InFlightTurns(context.Context, string) ([]channels.InFlightTurn, error) {
@@ -96,9 +97,10 @@ func (g *turnGateway) CancelTurn(_ context.Context, msg channels.InboundMessage,
 	return nil
 }
 
-func (g *turnGateway) ResumeTurn(context.Context, channels.InboundMessage, string) (<-chan channels.OutboundDelta, error) {
+func (g *turnGateway) ResumeTurn(_ context.Context, msg channels.InboundMessage, _ string) (<-chan channels.OutboundDelta, error) {
 	g.mu.Lock()
 	g.resumed++
+	g.resumeMessages = append(g.resumeMessages, msg)
 	g.mu.Unlock()
 	out := make(chan channels.OutboundDelta, 2)
 	out <- channels.OutboundDelta{Content: "the answer"}
@@ -157,7 +159,7 @@ func TestRegisterTurn_LostLockCancelsTheTurn(t *testing.T) {
 	locker.lose(turnLockName("C1", "100.000"))
 	<-turnCtx.Done()
 	require.ErrorIs(t, context.Cause(turnCtx), channels.ErrTurnLockLost)
-	require.True(t, channels.TaskOutlivesTurn(turnCtx), "another process delivers the task")
+	require.True(t, channels.PreserveTurnRecord(turnCtx), "another process delivers the task")
 	done()
 	adapter.releaseThread("C1", "100.000")
 }
@@ -168,7 +170,7 @@ func TestRegisterTurn_StopIsNotALostLock(t *testing.T) {
 	turnCtx, done := adapter.registerTurn(t.Context(), "C1", "100.000")
 	require.True(t, adapter.stopLocalTurn("C1", "100.000"))
 	<-turnCtx.Done()
-	require.False(t, channels.TaskOutlivesTurn(turnCtx), "a stop cancels the task")
+	require.False(t, channels.PreserveTurnRecord(turnCtx), "a stop cancels the task")
 	done()
 	adapter.releaseThread("C1", "100.000")
 }

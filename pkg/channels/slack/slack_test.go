@@ -1409,6 +1409,10 @@ func (s *stubGateway) CancelTurn(context.Context, channels.InboundMessage, strin
 	return errors.New("stub: no cancels configured")
 }
 
+func (s *stubGateway) CompleteDelivery(context.Context, channels.InboundMessage, string) error {
+	return nil
+}
+
 func (s *stubGateway) ResumeTurn(ctx context.Context, msg channels.InboundMessage, taskID string) (<-chan channels.OutboundDelta, error) {
 	s.mu.Lock()
 	if s.resumes == nil {
@@ -1435,6 +1439,9 @@ func (s *stubGateway) ResumeTurn(ctx context.Context, msg channels.InboundMessag
 	go func() {
 		defer close(ch)
 		for _, d := range deltas {
+			if d.TaskID == "" {
+				d.TaskID = taskID
+			}
 			select {
 			case ch <- d:
 			case <-ctx.Done():
@@ -1542,6 +1549,10 @@ func (s *stubGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 	if deltas == nil && hold == nil {
 		deltas = []channels.OutboundDelta{{Done: true}}
 	}
+	var recordedTaskID string
+	if entry, found, err := s.ThreadRecord(ctx, msg.Channel, msg.ChannelID, msg.ThreadID); err == nil && found {
+		recordedTaskID = entry.TaskID
+	}
 	ch := make(chan channels.OutboundDelta)
 	recordCause := func() {
 		s.mu.Lock()
@@ -1551,6 +1562,9 @@ func (s *stubGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 	go func() {
 		defer close(ch)
 		for i, d := range deltas {
+			if d.TaskID == "" {
+				d.TaskID = recordedTaskID
+			}
 			if i > 0 && s.interDeltaDelay > 0 {
 				select {
 				case <-time.After(s.interDeltaDelay):

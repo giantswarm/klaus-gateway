@@ -171,12 +171,19 @@ or `helm/`. Add a line when a review finds a new one.
   lock `turn:<routing key>` (valkeylock under `klaus-gateway:lock:`, 5 s validity, extended every
   2.5 s) along with the process's own slot; a lock another process holds is a busy thread. A lost
   lock ends this process's stream with `channels.ErrTurnLockLost` and leaves the task running and
-  its record in place, as a shutdown does, and nothing more of the reply is posted or recorded by
-  it. Task record writes clear only the row's own task. Every 15 s a process takes over the
+  its record in place, as a shutdown does. Task registration cannot replace another task,
+  and delivery writes and completion acknowledgements match the task ID. A terminal event
+  buffered by the facade does not acknowledge Slack delivery: the record stays until the
+  adapter flushes the reply or posts its pending prompt. Recovery refreshes the task and its
+  delivery cursor after acquiring the lock. Every 15 s a process attempts to recover the
   recorded turns whose lock no process holds. A `stop` or `mute` for a turn another process holds
-  calls A2A `CancelTask` as the person the turn runs for, which needs their link on every
+  calls A2A `CancelTask` as the person the turn runs for, checking that the response confirms
+  `canceled`; it needs their link on every
   process: the `secret` link store. The lock is judged against each pod's clock: pods whose clocks
-  drift apart by more than its validity can both hold a thread. Memory and bolt serve one
+  drift apart by more than its validity can both hold a thread. This is a lease-based lock,
+  without fencing: a paused process or an in-flight Slack request can outlast ownership,
+  and a Valkey failover that loses lock keys can admit two holders. Slack delivery and the
+  cursor write are separate operations, so exactly-once delivery is not guaranteed. Memory and bolt serve one
   process, whose slot is the lock (#647).
 - **The Slack chart runs one replica with Recreate.** Prompts remain
   process-local. Inboxes drain after restoration; overlapping gateways are unsupported.

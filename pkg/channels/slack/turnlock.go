@@ -12,8 +12,8 @@ import (
 
 // Locker takes locks by name across the gateway processes sharing the routing
 // store: valkeylock's Locker, as valkeystore.Locker serves it. A lock is held
-// through the returned context, which is cancelled the moment the lock is
-// lost; the returned cancel releases it.
+// through the returned context, which is cancelled when lock loss is
+// detected; the returned cancel releases it.
 type Locker interface {
 	// TryWithContext takes name when no process holds it, and fails with
 	// valkeylock.ErrNotLocked when one does.
@@ -24,7 +24,7 @@ type Locker interface {
 
 // takeOverInterval is how often a process looks for turns whose thread no
 // process holds: a turn left by a process that stopped or died is delivered
-// by another one within it, once the dead holder's lock has lapsed.
+// by another one after the holder's lock has expired and dependencies answer.
 const takeOverInterval = 15 * time.Second
 
 // takeOverRetryAfter is how long a process waits before it tries again a turn
@@ -37,20 +37,25 @@ func turnLockName(slackChannel, threadID string) string {
 }
 
 // lockTurn takes threadID's turn lock for the slot this process just took.
-// It reports false when another process holds the thread. A Locker that
-// fails lets the turn run unlocked: the routing store it shares is then
-// failing too, and a duplicate turn is better than a dropped one.
+// It reports false when the lock cannot be acquired.
 func (a *Adapter) lockTurn(ctx context.Context, slot *turnSlot, slackChannel, threadID string) bool {
 	if a.Locker == nil {
 		return true
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 	held, release, err := a.Locker.TryWithContext(context.WithoutCancel(ctx), turnLockName(slackChannel, threadID))
 	switch {
 	case errors.Is(err, valkeylock.ErrNotLocked):
 		return false
 	case err != nil:
-		a.Logger.Warn("slack: turn lock unavailable, the turn runs unlocked", "thread", threadID, "error", err)
-		return true
+		a.Logger.Warn("slack: turn lock unavailable, the thread stays queued", "thread", threadID, "error", err)
+		return false
+	}
+	if ctx.Err() != nil {
+		release()
+		return false
 	}
 	slot.held, slot.release = held, release
 	return true
@@ -88,8 +93,7 @@ func (a *Adapter) waitThreadIdle(ctx context.Context, slackChannel, threadID str
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		a.Logger.Warn("slack: wait for the thread's turn lock failed", "thread", threadID, "error", err)
-		return nil
+		return err
 	}
 	release()
 	return nil
@@ -99,7 +103,7 @@ func (a *Adapter) waitThreadIdle(ctx context.Context, slackChannel, threadID str
 // A2A CancelTask under the identity of the person the turn runs for: kagent
 // answers a task call only for the Session's creator or a holder of its
 // share. The process streaming the turn sees the task end. It reports
-// whether a cancel was sent.
+// whether the controller confirmed cancellation.
 func (a *Adapter) stopTurnElsewhere(ctx context.Context, slackChannel, threadID string) bool {
 	if !a.lockedElsewhere(ctx, slackChannel, threadID) {
 		return false
@@ -114,7 +118,7 @@ func (a *Adapter) stopTurnElsewhere(ctx context.Context, slackChannel, threadID 
 		return false
 	}
 	slackUser := turn.Msg.Resume[resumeKeyUser]
-	token, outcome := a.recoveryToken(ctx, slackUser, "")
+	token, outcome := a.recoveryToken(ctx, slackUser)
 	if outcome != recoverDone {
 		return false
 	}
@@ -168,11 +172,7 @@ func (a *Adapter) takeOverTurn(ctx context.Context, turn channels.InFlightTurn) 
 	if !markOnce(&a.takeOverTriedMu, &a.takeOverTried, turn.TaskID, takeOverRetryAfter) {
 		return
 	}
-	token, outcome := a.recoveryToken(ctx, turn.Msg.Resume[resumeKeyUser], "")
-	if outcome != recoverDone {
-		return
-	}
 	a.Logger.Info("slack: taking over a turn no process holds", "record", "turn_take_over",
 		"channel_id", slackChannel, "thread_id", threadID, "task_id", turn.TaskID)
-	a.deliverInFlight(ctx, turn, token)
+	a.deliverInFlight(ctx, turn)
 }

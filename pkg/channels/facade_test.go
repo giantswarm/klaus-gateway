@@ -287,11 +287,14 @@ func slackMsg(text string) channels.InboundMessage {
 	return channels.InboundMessage{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001", AgentRef: "kagent/worker", Text: text, BearerToken: "user-jwt"}
 }
 
-// drain collects every delta of a turn.
+// drain collects content deltas, retaining task identity on input prompts.
 func drain(t *testing.T, ch <-chan channels.OutboundDelta) []channels.OutboundDelta {
 	t.Helper()
 	var deltas []channels.OutboundDelta
 	for d := range ch {
+		if d.Kind != channels.DeltaPrompt {
+			d.TaskID = ""
+		}
 		deltas = append(deltas, d)
 	}
 	return deltas
@@ -1135,10 +1138,7 @@ func TestFacade_FreshTurnDropsTheStaleDeliveryRecord(t *testing.T) {
 	drain(t, ch)
 }
 
-// A turn that ran to completion clears its record; a context cancelled after
-// the terminal delta (the channel tearing the turn down) does not cancel the
-// completed task.
-func TestFacade_CompletedTurnClearsTheRecordAndIsNotCanceled(t *testing.T) {
+func TestFacade_DeliveryAcknowledgementClearsTheRecord(t *testing.T) {
 	agent := newFakeAgent(
 		&a2apkg.Task{ID: taskInfo.TaskID, ContextID: taskInfo.ContextID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateSubmitted}},
 		a2apkg.NewArtifactEvent(taskInfo, a2apkg.NewTextPart("done")),
@@ -1151,6 +1151,7 @@ func TestFacade_CompletedTurnClearsTheRecordAndIsNotCanceled(t *testing.T) {
 	require.NoError(t, err)
 	var deltas []channels.OutboundDelta
 	for d := range ch {
+		require.Equal(t, string(taskInfo.TaskID), d.TaskID)
 		deltas = append(deltas, d)
 		if d.Done {
 			cancel() // the channel adapter's turn teardown
@@ -1165,6 +1166,10 @@ func TestFacade_CompletedTurnClearsTheRecordAndIsNotCanceled(t *testing.T) {
 	entry, ok, err := routes.Get(t.Context(), key)
 	require.NoError(t, err)
 	require.True(t, ok)
+	require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "buffered output remains recoverable until delivery is acknowledged")
+	require.NoError(t, f.CompleteDelivery(t.Context(), slackMsg("quick"), string(taskInfo.TaskID)))
+	entry, _, err = routes.Get(t.Context(), key)
+	require.NoError(t, err)
 	require.Empty(t, entry.TaskID)
 }
 
@@ -1215,6 +1220,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		require.NoError(t, err)
 		deltas := drain(t, ch)
 		require.Equal(t, []channels.OutboundDelta{{Content: "the answer"}, {Done: true}}, deltas)
+		require.NoError(t, f.CompleteDelivery(t.Context(), msg, turn.TaskID))
 
 		agent.mu.Lock()
 		require.Equal(t, []a2apkg.TaskID{"task-7"}, agent.subscribed)
