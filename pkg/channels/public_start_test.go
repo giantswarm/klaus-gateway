@@ -18,6 +18,7 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/muster/mustertest"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 	"github.com/giantswarm/klaus-gateway/pkg/workspaces"
 )
 
@@ -97,7 +98,11 @@ type startedSession struct{ id, agent string }
 type upgradingManager struct {
 	mu       sync.Mutex
 	upgraded bool
-	receipts map[string]startedSession
+	// bindRefused is muster refusing the person's token when agent-manager
+	// binds a Session's sandbox to them: agent-manager deletes the Session
+	// the start created or got back, and refuses the start.
+	bindRefused bool
+	receipts    map[string]startedSession
 	// deleted are the ids of the Sessions deleted on request.
 	deleted map[string]bool
 	// requests are the request ids of every start, in order.
@@ -108,10 +113,21 @@ type upgradingManager struct {
 func (m *upgradingManager) deleteSession(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.deleteLocked(id)
+}
+
+func (m *upgradingManager) deleteLocked(id string) {
 	if m.deleted == nil {
 		m.deleted = map[string]bool{}
 	}
 	m.deleted[id] = true
+}
+
+// refuseBinds turns muster's refusal of the bind on or off.
+func (m *upgradingManager) refuseBinds(on bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.bindRefused = on
 }
 
 // live reports whether the controller has the Session id.
@@ -182,6 +198,13 @@ func (m *upgradingManager) startSession(call mustertest.Call) mustertest.Answer 
 	case !ok:
 		started = startedSession{id: fmt.Sprintf("session-%d", len(m.receipts)+1), agent: agent}
 		m.receipts[receipt] = started
+	}
+	if m.bindRefused {
+		// agent-manager's abandonSession after bindingError
+		// (internal/agents/sessions.go).
+		m.deleteLocked(started.id)
+		return mustertest.Answer{IsError: true, Text: "unauthenticated: binding session " + started.id + "'s sandbox to you in muster failed, " +
+			"so the session was not started: muster did not accept the caller's token (401 Unauthorized): invalid_token"}
 	}
 	answer := map[string]any{"session": map[string]any{"id": started.id, "state": "RUNTIME_STATE_READY"}}
 	if organization != "" {
@@ -309,4 +332,90 @@ func TestSessionFor_AThreadStartsAFreshSessionAfterItsSessionWasDeleted(t *testi
 			})
 		}
 	}
+}
+
+// kagent keeps the request id of a Session deleted on request, whoever
+// deleted it, and refuses a start under it. A thread whose store keeps no
+// record of the deletion starts under that request id, meets the refusal,
+// and starts once more under a request id no earlier start used, so the turn
+// runs on a fresh Session: after agent-manager deleted the Session of the
+// thread's first start, which it refused (the message a workspace prompt held
+// is replayed with no workspace, which keys its start as the refused one), after
+// a gateway that kept no record reset the thread's Session, and after the
+// store dropped the thread's row with its record. The thread keeps the fresh
+// Session, and its next conversation starts under the new request id at once.
+func TestSessionFor_AStartUnderTheRequestIDOfADeletedSessionStartsAFreshSession(t *testing.T) {
+	// Each case deletes the thread's Session in its own way and returns the
+	// gateway that then serves the thread and the message it gets next.
+	deletions := map[string]func(t *testing.T, agent managedAgent, open func() store.Store) (*channels.Facade, channels.InboundMessage){
+		"agent-manager refused the first start, and the held message is replayed": func(t *testing.T, agent managedAgent, open func() store.Store) (*channels.Facade, channels.InboundMessage) {
+			gateway := durableGateway(t, agent, open())
+			agent.manager.refuseBinds(true)
+			_, err := gateway.SendCompletion(t.Context(), slackMsg("what failed on prod?"))
+			require.Error(t, err)
+			agent.manager.refuseBinds(false)
+			replay := slackMsg("what failed on prod?")
+			replay.Workspace = &store.WorkspaceChoice{None: true}
+			return gateway, replay
+		},
+		"a gateway without the record reset the Session": func(t *testing.T, agent managedAgent, open func() store.Store) (*channels.Facade, channels.InboundMessage) {
+			routes := open()
+			gateway := durableGateway(t, agent, routes)
+			runTurn(t, gateway, slackMsg("hi"))
+			agent.manager.deleteSession(agent.streamedOn[0])
+			require.NoError(t, routes.Update(t.Context(), threadKey, func(e *store.Entry, found bool) bool {
+				e.AgentInstanceID, e.Workspace = "", nil
+				return found
+			}))
+			return gateway, slackMsg("again")
+		},
+		"the store dropped the row after a reset": func(t *testing.T, agent managedAgent, open func() store.Store) (*channels.Facade, channels.InboundMessage) {
+			gateway := durableGateway(t, agent, open())
+			runTurn(t, gateway, slackMsg("hi"))
+			reset, err := gateway.ResetSession(t.Context(), slackMsg("resend"))
+			require.NoError(t, err)
+			require.True(t, reset)
+			return durableGateway(t, agent, open()), slackMsg("again")
+		},
+	}
+	for deletion, deleteSession := range deletions {
+		for backend, open := range durableStores {
+			t.Run(deletion+"/"+backend, func(t *testing.T) {
+				manager := &upgradingManager{receipts: map[string]startedSession{}}
+				agent := newManagedAgent(t, manager)
+				// A store that never saw the thread, each time it is opened: the
+				// last one a case opens has no record of its deletion.
+				gateway, next := deleteSession(t, agent, func() store.Store { return open(t)() })
+				deleted := manager.startRequests()
+				require.Len(t, deleted, 1)
+
+				runTurn(t, gateway, next)
+				requests := manager.startRequests()
+				require.Len(t, requests, 3, "the start went again once")
+				require.Equal(t, deleted[0], requests[1], "the start went out under the deleted Session's request id")
+				require.NotEqual(t, deleted[0], requests[2], "and again under one no earlier start used")
+				session := agent.streamedOn[len(agent.streamedOn)-1]
+				require.NotContains(t, agent.streamedOn[:len(agent.streamedOn)-1], session, "the turn runs on a fresh Session")
+				require.Equal(t, "kagent/worker", manager.agentOf(session))
+
+				runTurn(t, gateway, slackMsg("and then?"))
+				require.Len(t, manager.startRequests(), 3, "the thread keeps the fresh Session")
+				require.Equal(t, session, agent.streamedOn[len(agent.streamedOn)-1])
+
+				gateway.SetNowFunc(func() time.Time { return time.Now().Add(channels.DefaultThreadTTL + time.Hour) })
+				runTurn(t, gateway, slackMsg("much later"))
+				requests = manager.startRequests()
+				require.Len(t, requests, 4)
+				require.Equal(t, requests[2], requests[3], "the next conversation starts under the new request id at once")
+				require.Equal(t, session, agent.streamedOn[len(agent.streamedOn)-1], "and gets the Session back")
+			})
+		}
+	}
+}
+
+// durableGateway is the gateway serving the thread from routes, which it
+// closes at the test's end.
+func durableGateway(t *testing.T, agent managedAgent, routes store.Store) *channels.Facade {
+	t.Cleanup(func() { _ = routes.Close() })
+	return &channels.Facade{Agent: agent, Routes: routes, ThreadTTL: channels.DefaultThreadTTL, Durable: true}
 }

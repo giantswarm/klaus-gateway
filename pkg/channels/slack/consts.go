@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
@@ -824,16 +825,59 @@ func startRefusedNote(err error) (string, bool) {
 	return fmt.Sprintf(startRefusedNoteFormat, escapeMrkdwn(reason)), true
 }
 
-// failureNote is the note of a turn that failed with err before the agent
-// answered: the class's own note, or failedNote when no class names it.
-func failureNote(err error) string {
+// sessionStartRefusedNoteFormat is the note of a Session start agent-manager
+// refused for a cause it names (channels.FailureSessionStart), such as muster
+// refusing to bind the Session to the person. The cause is agent-manager's
+// own sentence; sending the message again meets it again.
+const sessionStartRefusedNoteFormat = "The agent platform refused to start the conversation: %s. Nothing was sent to the agent, and sending the message again does not help until this is fixed."
+
+// sessionStartRefusedNote is the note of a Session start agent-manager
+// refused for a cause it names, when err is one.
+func sessionStartRefusedNote(err error) (string, bool) {
+	var refused *pkga2a.StartRefusedError
+	if !errors.As(err, &refused) {
+		return "", false
+	}
+	reason := strings.TrimSuffix(strings.Join(strings.Fields(refused.Reason), " "), ".")
+	if reason == "" {
+		return "", false
+	}
+	return fmt.Sprintf(sessionStartRefusedNoteFormat, escapeMrkdwn(reason)), true
+}
+
+// sessionDeletedNote is the note of a Session start refused because its
+// request id belongs to a Session deleted since, under the next request id
+// too (channels.FailureSessionDeleted). The thread's next start takes a new
+// one, so sending the message again starts a new Session.
+const sessionDeletedNote = "This thread's earlier session with the agent was deleted, so the conversation did not start again. Nothing was sent to the agent. Send your message again to start a new session."
+
+// causeNote is the note of a turn that failed with err before the agent saw
+// it, when err names its own cause: an agent the person may not use, a
+// Session that cannot be shared with them, a Session start refused with a
+// reason or for a cause agent-manager names, or the request id of a deleted
+// Session. A held message whose replay failed gets it too, in place of
+// "send it again".
+func causeNote(err error) (string, bool) {
 	if note, ok := notPermittedNote(err); ok {
-		return note
+		return note, true
 	}
 	if note, ok := shareNote(err); ok {
-		return note
+		return note, true
 	}
 	if note, ok := startRefusedNote(err); ok {
+		return note, true
+	}
+	if channels.ClassifyFailure(err) == channels.FailureSessionDeleted {
+		return sessionDeletedNote, true
+	}
+	return sessionStartRefusedNote(err)
+}
+
+// failureNote is the note of a turn that failed with err before the agent
+// answered: the note of its cause or its class, or failedNote when neither
+// names it.
+func failureNote(err error) string {
+	if note, ok := causeNote(err); ok {
 		return note
 	}
 	switch channels.ClassifyFailure(err) {

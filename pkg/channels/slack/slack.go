@@ -2119,20 +2119,17 @@ func (a *Adapter) postDispatchFailureNote(ctx context.Context, slackChannel, thr
 // postReplayFailureNote tells the thread a parked message could not be
 // replayed, so a sign-in or access grant that just promised action does not
 // end in silence. An oversize refusal already has its note from dispatch, and
-// "send it again" would fail the same way. An agent the person may not use, a
-// Session that cannot be shared with them, or a Session start refused with a
-// reason gets the refusal note of a live turn. Best-effort: a post failure is
-// only logged.
+// "send it again" would fail the same way. A failure that names its own cause
+// (causeNote: an agent the person may not use, a Session that cannot be
+// shared with them, a Session start refused with a reason or for a cause
+// agent-manager names, the request id of a deleted Session) gets the note of
+// a live turn. Best-effort: a post failure is only logged.
 func (a *Adapter) postReplayFailureNote(ctx context.Context, slackChannel, threadID string, cause error) {
 	if errors.Is(cause, pkga2a.ErrPayloadTooLarge) {
 		return
 	}
 	text := "Your message could not be picked up again. Send it again."
-	if note, ok := notPermittedNote(cause); ok {
-		text = note
-	} else if note, ok := shareNote(cause); ok {
-		text = note
-	} else if note, ok := startRefusedNote(cause); ok {
+	if note, ok := causeNote(cause); ok {
 		text = note
 	}
 	if _, err := a.apiClient().postNote(ctx, slackChannel, text, threadID); err != nil {

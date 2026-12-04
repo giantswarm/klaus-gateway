@@ -386,6 +386,15 @@ func TestStartSession_MapsRefusals(t *testing.T) {
 			answer: mustertest.Answer{IsError: true, Text: "invalid_request: invalid request: sessionName is longer than 200 characters"},
 			is:     pkga2a.ErrInvalidSessionName,
 		},
+		"request id of a deleted Session": {
+			answer: mustertest.Answer{IsError: true, Text: `conflict: requestId "req-1" belongs to a session that no longer exists: the start that used it was refused and its session deleted again, ` +
+				"or the session was deleted since; a start with that requestId cannot create another, so start again with a new requestId (or none)"},
+			is: pkga2a.ErrRequestOfDeletedSession,
+		},
+		"request id of a deleted Session, through an agent-manager older than 4.1.0": {
+			answer: mustertest.Answer{IsError: true, Text: "conflict: conflict: kagent: a session of agent kagent/sre-agent: request_id belongs to a deleted Session"},
+			is:     pkga2a.ErrRequestOfDeletedSession,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			starter, _ := starterAnswering(t, tc.answer)
@@ -399,6 +408,57 @@ func TestStartSession_MapsRefusals(t *testing.T) {
 	var unavailable *pkga2a.AgentUnavailableError
 	require.ErrorAs(t, err, &unavailable)
 	require.Equal(t, "Agent has no ready revision", unavailable.Reason, "the controller's own sentence, for the agent-not-runnable notice")
+	require.NotErrorIs(t, err, pkga2a.ErrRequestSpent, "an Agent that cannot run spends no request id")
+
+	starter, _ = starterAnswering(t, mustertest.Answer{IsError: true, Text: "conflict: conflict: kagent: a session of agent kagent/sre-agent: request_id belongs to a deleted Session"})
+	_, err = start(starter, "kagent", "sre-agent", "", workspaces.Grant{})
+	require.ErrorAs(t, err, &unavailable)
+	require.Equal(t, "request_id belongs to a deleted Session", unavailable.Reason, "the refusal of a deleted Session's request id keeps its text")
+}
+
+// A start agent-manager refuses for a cause no other error names carries its
+// sentence as the reason, which the thread shows the person: a caller it
+// cannot act as (muster refused the bind of the Session's sandbox), a start it
+// cannot make, an invalid start. A backend it could not reach is a failure,
+// and a refusal another error names (an Agent that cannot run) carries no
+// such reason.
+func TestStartSession_ARefusalForACauseOfAgentManagersCarriesIt(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer string
+		reason string
+	}{
+		"bind refused": {
+			answer: "unauthenticated: binding session s-1's sandbox to you in muster failed, so the session was not started: muster did not accept the caller's token (401 Unauthorized): invalid_token",
+			reason: "binding session s-1's sandbox to you in muster failed, so the session was not started: muster did not accept the caller's token (401 Unauthorized): invalid_token",
+		},
+		"no toolchains": {
+			answer: "unsupported: the kagent controller created the session without its toolchains: it mounts no session tool images, so the session was deleted again",
+			reason: "the kagent controller created the session without its toolchains: it mounts no session tool images, so the session was deleted again",
+		},
+		"invalid start": {
+			answer: "invalid_request: workspaceGrant and noWorkspace exclude each other",
+			reason: "workspaceGrant and noWorkspace exclude each other",
+		},
+		"backend unreachable": {
+			answer: "backend_error: binding session s-1's sandbox to you in muster failed, so the session was not started: dial tcp 10.0.0.5:8090: connect: connection refused",
+		},
+		"agent not runnable": {
+			answer: "conflict: kagent: a session of agent kagent/sre-agent: Agent has no ready revision",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			starter, _ := starterAnswering(t, mustertest.Answer{IsError: true, Text: tc.answer})
+			_, err := start(starter, "kagent", "sre-agent", "", workspaces.Grant{})
+			require.Error(t, err)
+			var refused *pkga2a.StartRefusedError
+			if tc.reason == "" {
+				require.False(t, errors.As(err, &refused), "%v carries a cause of agent-manager's", err)
+				return
+			}
+			require.ErrorAs(t, err, &refused)
+			require.Equal(t, tc.reason, refused.Reason)
+		})
+	}
 }
 
 // muster refusing the person's token is the same as no identity: the

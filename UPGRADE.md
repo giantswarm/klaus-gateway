@@ -32,8 +32,24 @@ deleted Session's request id as spent in the thread's routing row (`request_gene
 the thread's next start of that agent takes a new request id. Every other agent of the thread
 keeps its request id and its Session.
 
-- A thread whose Session an older gateway reset, or found deleted, has no such record: its
-  starts of that agent stay refused. The person starts a new thread.
+- A thread whose Session an older gateway reset, or found deleted, has no such record. Its
+  next start meets kagent's refusal, and the gateway then records the request id as spent and
+  starts once more under a new one (below).
+
+## Next — a Slack thread starts again after a Session deleted without a record
+
+A start whose request id belongs to a Session deleted where the thread keeps no record of it
+now records that request id as spent and starts once more, in the same turn, under a new one.
+This covers the Session agent-manager deletes after a start it refused (muster refused to bind
+its sandbox to the person), so the message a workspace prompt held runs once the person
+chooses, a thread an older gateway reset, and a thread whose row the store dropped after
+twice `--thread-ttl`. Before, every later start of that agent in the thread failed.
+
+`klaus_gateway_turn_total` and the `turn_complete` record have two new `failure_class` values
+for turns that were `unknown` before: `session_start` (agent-manager refused to start the
+Session for a cause it names, which the thread now shows instead of "Send the message again
+to retry") and `session_deleted` (the start under the new request id was refused the same
+way; the person's next message starts under another one). Nothing needs to be done.
 
 ## Next — a Slack thread starts the public agent after agent-manager's upgrade
 
