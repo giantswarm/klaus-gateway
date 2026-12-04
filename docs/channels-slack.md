@@ -828,7 +828,7 @@ Turns are serialized per thread, and a message for the thread's conversation wai
 turn in the thread's **inbox**, a queue in the thread's row. The message is written there
 before Slack is answered: one store write after the inactive-thread gate's read, in both
 transports (the Events API's `200`, the Socket Mode envelope's acknowledgement). It leaves the
-inbox in the same store transaction that records its A2A task and resume data. Deduplication
+inbox in the same store transaction that records its A2A task and recovery data. Deduplication
 first reserves the event's `event_id` and the message's channel and timestamp in the routing
 store, suppressing redeliveries and the `app_mention` and `message` twins across processes.
 Accepted keys are retained for two hours to cover Slack's default delivery window. The

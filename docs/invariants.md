@@ -122,6 +122,8 @@ or `helm/`. Add a line when a review finds a new one.
 
 ## Thread state and the store
 
+- **Delivery records outlive task execution when channel output remains unacknowledged.** `TurnDeliveryRecord`, `Recovery` and `DeliveryProgress` describe channel delivery, independently of A2A task state. `AcknowledgeDelivery` retires a settled delivery without completing its task. The stored keys `resume`, `delivered`, `Resume` and `Subject` remain compatible with existing thread rows and held messages.
+- **A channel sender ID remains stable during email resolution.** `SenderID` keys access and replay; `SenderEmail` supplies display attribution and is not stored. Authentication uses bearer-token claims.
 - **The routing store is the single source of truth for thread state.** Slack history is
   never read to recover an agent, an initiator or a grant (#272). Reading a thread to hand
   its messages to the agent is a different purpose and is documented as such (#288).

@@ -23,15 +23,12 @@ import (
 // the task server-side.
 var ErrShutdown = errors.New("channels: the gateway is shutting down")
 
-// ErrTurnLockLost is the cancellation cause of a turn whose process lost its
-// thread's lock: another process may hold the thread now. As on ErrShutdown,
-// the facade leaves the task running and its record in place, for the process
-// that takes the lock next to resubscribe to.
+// ErrTurnLockLost signals ownership loss without requesting task cancellation.
 var ErrTurnLockLost = errors.New("channels: thread turn lock lost")
 
-// PreserveTurnRecord reports whether shutdown or lock loss requires keeping
+// PreserveDeliveryRecord reports whether shutdown or lock loss requires keeping
 // the task's delivery record for recovery without requesting cancellation.
-func PreserveTurnRecord(ctx context.Context) bool {
+func PreserveDeliveryRecord(ctx context.Context) bool {
 	cause := context.Cause(ctx)
 	return errors.Is(cause, ErrShutdown) || errors.Is(cause, ErrTurnLockLost)
 }
@@ -51,26 +48,21 @@ var ErrNoWorkspaceGrant = errors.New("channels: no workspace grant for the Sessi
 // main.go provides the concrete implementation (Facade).
 type Gateway interface {
 	// SendCompletion runs msg's turn on the thread's Session and streams
-	// its reply. The adapter acknowledges settled delivery with CompleteDelivery.
+	// its reply. The adapter acknowledges settled delivery with AcknowledgeDelivery.
 	SendCompletion(ctx context.Context, msg InboundMessage) (<-chan OutboundDelta, error)
 
-	// ResumesTurns reports whether a turn cut short by a shutdown is delivered
-	// after the restart (the record must outlive the process).
-	ResumesTurns() bool
-	// InFlightTurns lists channel's turns with unsettled delivery records;
-	// InFlightTurn is the one on msg's thread, if any.
-	InFlightTurns(ctx context.Context, channel string) ([]InFlightTurn, error)
-	InFlightTurn(ctx context.Context, msg InboundMessage) (InFlightTurn, bool, error)
-	// ResumeTurn reads taskID on msg's thread and subscribes if it is still working,
-	// yielding its remaining result. CompleteDelivery acknowledges rendering.
-	ResumeTurn(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error)
+	// RecoversDeliveryAfterRestart requires durable storage and a configured agent.
+	RecoversDeliveryAfterRestart() bool
+	TurnDeliveryRecords(ctx context.Context, channel string) ([]TurnDeliveryRecord, error)
+	TurnDeliveryRecord(ctx context.Context, msg InboundMessage) (TurnDeliveryRecord, bool, error)
+	// RecoverTurnDelivery reconstructs the recorded task's output for the adapter.
+	RecoverTurnDelivery(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error)
 	// CancelTurn cancels taskID, a turn on msg's thread that another process
 	// streams, under msg's identity: that process sees the task end.
 	CancelTurn(ctx context.Context, msg InboundMessage, taskID string) error
-	// CompleteDelivery clears taskID's recovery record after the adapter has
-	// delivered its result or persisted its pending prompt. This is local
-	// delivery bookkeeping, not an A2A task-state transition.
-	CompleteDelivery(ctx context.Context, msg InboundMessage, taskID string) error
+	// AcknowledgeDelivery clears the matching record after the adapter settles
+	// delivery: rendering, persisted prompt handoff, cancellation, or permanent refusal.
+	AcknowledgeDelivery(ctx context.Context, msg InboundMessage, taskID string) error
 
 	// SessionResumable reports whether msg's thread is bound to an
 	// Session the controller still knows; checked is false when that
@@ -119,22 +111,18 @@ type InboundMessage struct {
 	// the user is asking. It is never thread state: only the turn that opens a
 	// conversation, or the turn that ends a mute, carries it.
 	Context string
-	// Subject identifies the sender within the channel. Slack supplies its user
-	// ID, then resolves it to an email for attribution when possible. The
-	// authenticated identity comes from BearerToken's claims.
-	Subject string
+	// SenderEmail is display attribution, not an authenticated identity.
+	SenderEmail string `json:"-"`
 	// BearerToken is the person's token (the Slack user's Dex id_token),
 	// forwarded on the A2A request so kagent sees the end-user identity. A turn
 	// without one is refused.
-	BearerToken string
+	BearerToken string `json:"-"`
 	// Author, when non-empty, names the person who wrote this turn in a
 	// conversation several people take part in, such as a Slack thread its
 	// initiator granted others into. Surfaced to the agent as attribution.
 	Author string
-	// SenderID is the channel's own id of the person who sent the turn (the
-	// raw Slack user id). The facade records it as the Session's
-	// creator when the turn creates one under BearerToken.
-	SenderID string
+	// SenderID is the channel's stable sender identifier.
+	SenderID string `json:"Subject"`
 	// Collaborator marks a turn whose sender is not the creator of the
 	// thread's Session. Its calls on the session carry the thread's
 	// Session share next to BearerToken, so the turn runs as the sender
@@ -147,7 +135,7 @@ type InboundMessage struct {
 	// minting and revoking its share); the turn itself never does. Empty
 	// elsewhere.
 	OwnerID    string
-	OwnerToken string
+	OwnerToken string `json:"-"`
 	// AgentRef is the target agent name: the agent the turn runs on.
 	AgentRef string
 	// Workspace is the workspace choice this turn makes for its thread's
@@ -177,27 +165,20 @@ type InboundMessage struct {
 	// HITL answer (approve/reject or ask_user answers) sent as an A2A DataPart.
 	// When nil the Text is sent as a plain text part.
 	Decision *HitlDecision
-	// Resume is what the adapter needs to deliver this turn's result should the
-	// gateway restart while the turn runs: channel-private keys (the Slack
-	// channel and user, the message to react on) the facade stores next to the
-	// thread's binding and hands back on InFlightTurn.
-	Resume map[string]string
+	// Recovery carries channel-private data needed to recover delivery.
+	Recovery map[string]string `json:"Resume"`
 	// ReceivedAt is when the channel received the message (the events POST,
 	// the Socket Mode frame, the HTTP request): the start of the turn's
 	// timeline (TurnTimer). Zero means "when the turn began".
 	ReceivedAt time.Time
 }
 
-// InFlightTurn records a turn whose channel delivery is unsettled. Its A2A
-// task may be running, waiting for input, or terminal. Msg
-// carries the thread's identity (Channel, ChannelID, ThreadID, AgentRef) and
-// the Resume data the turn was dispatched with; Delivered is what the
-// previous process had already rendered of the reply, for the adapter to
-// continue from rather than repeat.
-type InFlightTurn struct {
-	Msg       InboundMessage
-	TaskID    string
-	Delivered store.Delivered
+// TurnDeliveryRecord tracks unacknowledged channel delivery independently of
+// whether its A2A task is working, waiting, or terminal.
+type TurnDeliveryRecord struct {
+	Msg              InboundMessage
+	TaskID           string
+	DeliveryProgress store.DeliveryProgress
 }
 
 // DeltaKind classifies the content of an OutboundDelta. The zero value is

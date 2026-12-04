@@ -203,7 +203,7 @@ func (a *Adapter) dropParked(ctx context.Context, slackChannel, threadID, cutoff
 		if (running != "" && m.Msg.MessageID == running) || tsAfter(m.Msg.MessageID, cutoffTS) {
 			return true
 		}
-		queued[m.Msg.Subject] = true
+		queued[m.Msg.SenderID] = true
 		return false
 	})
 	if err != nil {
@@ -235,8 +235,8 @@ func (a *Adapter) droppedByMute(ctx context.Context, msg channels.InboundMessage
 	if err != nil || !found || row.MutedAt == "" || tsAfter(msg.MessageID, row.MutedAt) {
 		return false
 	}
-	a.Logger.Info("slack: parked message written before the mute dropped", "thread", msg.ThreadID, "user", msg.Subject)
-	a.tellParkedDropped(ctx, slackChannel, msg.ThreadID, row.MutedAt, msg.Subject)
+	a.Logger.Info("slack: parked message written before the mute dropped", "thread", msg.ThreadID, "user", msg.SenderID)
+	a.tellParkedDropped(ctx, slackChannel, msg.ThreadID, row.MutedAt, msg.SenderID)
 	return true
 }
 

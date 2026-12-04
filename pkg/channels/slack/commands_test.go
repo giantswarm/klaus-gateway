@@ -231,7 +231,7 @@ func newTestAdapter(t *testing.T) (*Adapter, *fakeSlackServer) {
 	return a, srv
 }
 
-func TestHandleCommand_Stop_CancelsInFlightTurn(t *testing.T) {
+func TestHandleCommand_Stop_CancelsTurnDeliveryRecord(t *testing.T) {
 	a, srv := newTestAdapter(t)
 
 	cancelled := make(chan struct{})

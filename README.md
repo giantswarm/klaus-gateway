@@ -39,6 +39,7 @@ the agent carrier under the channel in [docs/kagent-a2a.md](docs/kagent-a2a.md).
 
 ## Documentation
 
+- [Channel delivery glossary](GLOSSARY.md)
 - [Development guide](docs/development.md) — build, test, the chart smoke test
 - [Deployment guide](docs/deployment.md) — Helm chart, agentgateway wiring, channel configuration
 - [API reference](docs/api.md) — the HTTP surface: Slack, muster linking, team reviews, admin

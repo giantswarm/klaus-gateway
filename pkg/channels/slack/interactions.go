@@ -631,7 +631,7 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 		Channel:     ChannelName,
 		ChannelID:   task.ChannelID,
 		ThreadID:    threadID,
-		Subject:     slackUser,
+		SenderID:    slackUser,
 		AgentRef:    task.AgentRef,
 		TaskID:      task.TaskID,
 		Text:        resumeText,

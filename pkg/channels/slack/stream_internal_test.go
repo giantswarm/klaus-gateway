@@ -1517,12 +1517,12 @@ func TestNarration_AdvancesTheMessageNotTheAnswerLength(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	w := newBatchedWriterWithClient(&slackAPIClient{botToken: "t", baseURL: srv.URL}, "C1", "1.0", slog.Default())
-	var records []store.Delivered
-	w.onDelivered = func(_ context.Context, d store.Delivered) { records = append(records, d) }
+	var records []store.DeliveryProgress
+	w.onDeliveryProgress = func(_ context.Context, d store.DeliveryProgress) { records = append(records, d) }
 
 	w.renderNarration(narration)
 	require.NoError(t, w.flush(t.Context()))
-	require.Equal(t, store.Delivered{StreamTS: "msg-1", StreamLen: len(narration) + len(passageBreak)}, records[len(records)-1],
+	require.Equal(t, store.DeliveryProgress{StreamTS: "msg-1", StreamLen: len(narration) + len(passageBreak)}, records[len(records)-1],
 		"the narration and the break that ends it advance the open message, not the answer length")
 
 	w.queueAnswer(answer + " ")
@@ -2613,8 +2613,8 @@ func TestCutPiece(t *testing.T) {
 func TestStream_OversizeAppendIsCutOnRawBytes(t *testing.T) {
 	ft := &fakeThread{}
 	w := streamWriter(t, ft, "D1")
-	var records []store.Delivered
-	w.onDelivered = func(_ context.Context, d store.Delivered) { records = append(records, d) }
+	var records []store.DeliveryProgress
+	w.onDeliveryProgress = func(_ context.Context, d store.DeliveryProgress) { records = append(records, d) }
 
 	// A fenced block spanning the cut: splitMarkdown would close and reopen it.
 	answer := "```yaml\n" + strings.Repeat("key: value\n", 1600) + "```\n"

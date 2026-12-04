@@ -333,7 +333,7 @@ func (a *Adapter) resumeSignInTask(ctx context.Context, entry connectorCompletio
 		ChannelID: entry.channel,
 		ThreadID:  entry.threadTS,
 		Text:      signInResumeText,
-		Subject:   entry.slackUser,
+		SenderID:  entry.slackUser,
 	}
 	if err := a.replayDispatch(ctx, msg, entry.channel); err != nil && !errors.Is(err, context.Canceled) {
 		a.Logger.Log(ctx, failureLogLevel(err), "slack: resume after Done failed", "user", entry.slackUser, "thread", entry.threadTS, "failure_class", channels.ClassifyFailure(err), "error", err)

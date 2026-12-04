@@ -225,7 +225,7 @@ func (f *Facade) retryUnshown(ctx context.Context, msg InboundMessage, deltas <-
 			if !shown && !retried && ctx.Err() == nil && isTaskFailure(d.Err) && ClassifyFailure(d.Err).Retryable() {
 				retried = true
 				drainDeltas(deltas)
-				if err := f.CompleteDelivery(ctx, msg, d.TaskID); err != nil {
+				if err := f.AcknowledgeDelivery(ctx, msg, d.TaskID); err != nil {
 					f.emit(ctx, out, d)
 					return
 				}
@@ -323,7 +323,7 @@ func clearBinding(key store.Key) func(e *store.Entry, found bool) bool {
 			base := SynthesizeContextID(key.Channel, key.ChannelID, "", key.ThreadID, e.AgentRef, e.Workspace)
 			spendGeneration(e, base, e.RequestGenerations[base])
 		}
-		e.AgentInstanceID, e.TaskID, e.Resume, e.Share, e.ShareRefusal, e.InstanceCreator, e.Workspace, e.WorkspaceReaders = "", "", nil, nil, nil, "", nil, nil
+		e.AgentInstanceID, e.TaskID, e.Recovery, e.Share, e.ShareRefusal, e.InstanceCreator, e.Workspace, e.WorkspaceReaders = "", "", nil, nil, nil, "", nil, nil
 		return true
 	}
 }
@@ -428,7 +428,7 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 		_ = f.reopen(e, found, now)
 		if e.AgentInstanceID != "" && e.AgentInstanceID != session.ID {
 			// A rebind: nothing of the previous session's turn is deliverable.
-			e.TaskID, e.Resume, e.Delivered = "", nil, store.Delivered{}
+			e.TaskID, e.Recovery, e.DeliveryProgress = "", nil, store.DeliveryProgress{}
 		}
 		left, leftCreator = nil, ""
 		if e.Share != nil && e.Share.InstanceID != session.ID {
@@ -546,28 +546,26 @@ func (f *Facade) sendViaA2A(ctx context.Context, msg InboundMessage) (<-chan Out
 	// The task id is learned from the first event, also on a HITL resume: the
 	// paused task's record was dropped with the prompt, so the resumed segment
 	// is recorded afresh.
-	return f.streamTask(ctx, threadKey(msg.Channel, msg.ChannelID, msg.ThreadID), sessionID, "", msg.Resume, msg.UpdateTaskRecord, f.Agent.Stream(ctx, sessionID, message))
+	return f.streamTask(ctx, threadKey(msg.Channel, msg.ChannelID, msg.ThreadID), sessionID, "", msg.Recovery, msg.UpdateTaskRecord, f.Agent.Stream(ctx, sessionID, message))
 }
 
-// ResumesTurns reports whether a turn this gateway leaves running at its
-// shutdown is delivered into its thread after the restart, which takes the
-// kagent client and a routing store that outlives the process.
-func (f *Facade) ResumesTurns() bool {
+// RecoversDeliveryAfterRestart reports whether delivery can survive process exit.
+func (f *Facade) RecoversDeliveryAfterRestart() bool {
 	return f != nil && f.Agent != nil && f.Routes != nil && f.Durable
 }
 
-// InFlightTurns lists channel's unsettled deliveries: every live thread
+// TurnDeliveryRecords lists channel's unsettled deliveries: every live thread
 // whose row still records a task, regardless of the task's state at the controller.
-func (f *Facade) InFlightTurns(ctx context.Context, channel string) ([]InFlightTurn, error) {
+func (f *Facade) TurnDeliveryRecords(ctx context.Context, channel string) ([]TurnDeliveryRecord, error) {
 	if f == nil || f.Agent == nil || f.Routes == nil {
 		return nil, nil
 	}
 	entries, err := f.Routes.List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("channels: list in-flight turns: %w", err)
+		return nil, fmt.Errorf("channels: list turn delivery records: %w", err)
 	}
 	now := f.clock()
-	var turns []InFlightTurn
+	var turns []TurnDeliveryRecord
 	for _, ke := range entries {
 		if ke.Key.Channel != channel || ke.Entry.TaskID == "" || ke.Entry.AgentInstanceID == "" {
 			continue
@@ -577,46 +575,39 @@ func (f *Facade) InFlightTurns(ctx context.Context, channel string) ([]InFlightT
 		if f.threadClosed(ke.Entry, now) {
 			continue
 		}
-		turns = append(turns, inFlightTurn(ke.Key, ke.Entry))
+		turns = append(turns, turnDeliveryRecord(ke.Key, ke.Entry))
 	}
 	return turns, nil
 }
 
-// InFlightTurn returns the unsettled delivery on msg's thread, when the
-// binding records one. It lets a reply into the thread
-// deliver the result before it is handled, for a turn the resubscription at
-// start could not reach (no token for its user at the time, the controller
-// unreachable).
-func (f *Facade) InFlightTurn(ctx context.Context, msg InboundMessage) (InFlightTurn, bool, error) {
+// TurnDeliveryRecord returns the thread's unacknowledged delivery, if any.
+func (f *Facade) TurnDeliveryRecord(ctx context.Context, msg InboundMessage) (TurnDeliveryRecord, bool, error) {
 	if f == nil || f.Agent == nil || f.Routes == nil {
-		return InFlightTurn{}, false, nil
+		return TurnDeliveryRecord{}, false, nil
 	}
 	key := threadKey(msg.Channel, msg.ChannelID, msg.ThreadID)
 	entry, ok, err := f.Routes.Get(ctx, key)
 	if err != nil {
-		return InFlightTurn{}, false, fmt.Errorf("channels: read in-flight turn: %w", err)
+		return TurnDeliveryRecord{}, false, fmt.Errorf("channels: read turn delivery record: %w", err)
 	}
 	entry, ok = f.liveEntry(entry, ok)
 	if !ok || entry.TaskID == "" || entry.AgentInstanceID == "" {
-		return InFlightTurn{}, false, nil
+		return TurnDeliveryRecord{}, false, nil
 	}
-	return inFlightTurn(key, entry), true, nil
+	return turnDeliveryRecord(key, entry), true, nil
 }
 
-func inFlightTurn(key store.Key, entry store.Entry) InFlightTurn {
-	return InFlightTurn{
-		Msg:       InboundMessage{Channel: key.Channel, ChannelID: key.ChannelID, ThreadID: key.ThreadID, AgentRef: entry.AgentRef, Resume: entry.Resume},
-		TaskID:    entry.TaskID,
-		Delivered: entry.Delivered,
+func turnDeliveryRecord(key store.Key, entry store.Entry) TurnDeliveryRecord {
+	return TurnDeliveryRecord{
+		Msg:              InboundMessage{Channel: key.Channel, ChannelID: key.ChannelID, ThreadID: key.ThreadID, AgentRef: entry.AgentRef, Recovery: entry.Recovery},
+		TaskID:           entry.TaskID,
+		DeliveryProgress: entry.DeliveryProgress,
 	}
 }
 
-// ResumeTurn reads taskID on msg's thread and subscribes if it is still working,
-// yielding its remaining result as OutboundDeltas under msg's identity. The delivery
-// record stays until CompleteDelivery acknowledges rendering or a persisted pending prompt. A task
-// the controller no longer knows has no result to deliver, so its record is cleared;
-// other subscription failures keep the record for a later attempt.
-func (f *Facade) ResumeTurn(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error) {
+// RecoverTurnDelivery reconstructs output from GetTask and, while work continues,
+// SubscribeToTask. NotFound retires the record; other failures keep it pending.
+func (f *Facade) RecoverTurnDelivery(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error) {
 	ctx, key, sessionID, err := f.taskCaller(ctx, msg, taskID)
 	if err != nil {
 		return nil, err
@@ -669,18 +660,18 @@ func (f *Facade) CancelTurn(ctx context.Context, msg InboundMessage, taskID stri
 	return nil
 }
 
-// CompleteDelivery clears only the delivered task's recovery record.
-func (f *Facade) CompleteDelivery(ctx context.Context, msg InboundMessage, taskID string) error {
+// AcknowledgeDelivery clears only the matching task's settled delivery record.
+func (f *Facade) AcknowledgeDelivery(ctx context.Context, msg InboundMessage, taskID string) error {
 	if f == nil || f.Routes == nil || taskID == "" {
 		return nil
 	}
 	writeContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), bindingWriteTimeout)
 	defer cancel()
 	return f.Routes.Update(writeContext, threadKey(msg.Channel, msg.ChannelID, msg.ThreadID), func(entry *store.Entry, found bool) bool {
-		if !found || entry.TaskID != taskID || PreserveTurnRecord(ctx) {
+		if !found || entry.TaskID != taskID || PreserveDeliveryRecord(ctx) {
 			return false
 		}
-		entry.TaskID, entry.Resume, entry.Delivered = "", nil, store.Delivered{}
+		entry.TaskID, entry.Recovery, entry.DeliveryProgress = "", nil, store.DeliveryProgress{}
 		return true
 	})
 }
@@ -712,28 +703,10 @@ func (f *Facade) taskCaller(ctx context.Context, msg InboundMessage, taskID stri
 	return ctx, key, entry.AgentInstanceID, nil
 }
 
-// streamTask drives a task's events into OutboundDeltas. The first event is
-// pulled synchronously, so the controller's refusal of the call is the
-// returned error; the rest is pumped on a goroutine that also keeps the
-// thread's record of its in-flight task: written once the controller has
-// named the task (a fresh turn learns the id from its first event; known is
-// the id a resubscription already has, whose record exists), retained until
-// delivery is acknowledged or a running task is stopped. A resubscription joins the stream
-// wherever it is, and whatever the agent wrote between the previous process's
-// end and this one's subscription is not replayed — so its answer text is not
-// streamed but posted whole when the task completes, read back from the
-// controller, and the channel adapter cuts off the part the previous process
-// had posted (InFlightTurn.Delivered); tool activity and narration still
-// stream live. A stream that breaks while the turn still listens (it fails,
-// or it closes before the task came to rest) does not end the turn: the task
-// is picked up again (pickUp) and joined the same way, and the channel
-// receives only what follows the text it already has. A consumer that goes
-// away before a terminal delta stopped the turn: the gateway's shutdown
-// (context cause ErrShutdown) leaves the task running and its record in place
-// for the next process to resubscribe to, a plain cancellation (stop) cancels
-// the task at the controller. Terminal delivery remains recorded until
-// CompleteDelivery acknowledges the adapter's rendering.
-func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string, known a2apkg.TaskID, resume map[string]string, updateTaskRecord func(*store.Entry) error, events iter.Seq2[a2apkg.Event, error]) (<-chan OutboundDelta, error) {
+// streamTask returns initial subscription errors synchronously, then emits deltas.
+// Joined streams do not replay prior text, so recovery reads the complete result
+// at completion. Queuing that result does not acknowledge channel delivery.
+func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string, known a2apkg.TaskID, recoveryData map[string]string, updateTaskRecord func(*store.Entry) error, events iter.Seq2[a2apkg.Event, error]) (<-chan OutboundDelta, error) {
 	next, stop := iter.Pull2(events)
 	first, err, ok := next()
 	if err != nil {
@@ -758,7 +731,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 		mapper := newEventMapper()
 		mapper.joined = known != ""
 		// Waiting and terminal task states both stop active work. Emitting a
-		// result only queues it for the adapter; CompleteDelivery acknowledges
+		// result only queues it for the adapter; AcknowledgeDelivery acknowledges
 		// its rendering or persisted pending prompt.
 		taskWaitingOrFinished, resultEmitted := false, false
 		// retry spaces the attempts to pick the task up again and to read its
@@ -789,7 +762,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 				taskID = info.TaskInfo().TaskID
 			}
 			if !recorded && taskID != "" {
-				if !f.rememberTask(ctx, key, taskID, resume, updateTaskRecord) {
+				if !f.rememberTask(ctx, key, taskID, recoveryData, updateTaskRecord) {
 					switch event := event.(type) {
 					case *a2apkg.Task:
 						taskWaitingOrFinished = terminalOrInterrupted(event.Status.State)
@@ -842,7 +815,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 			}
 			event, streamErr, more = next()
 		}
-		if PreserveTurnRecord(ctx) {
+		if PreserveDeliveryRecord(ctx) {
 			recordName := "task_delivery_preserved"
 			if taskID != "" && !taskWaitingOrFinished {
 				recordName = "task_left_running"
@@ -1039,11 +1012,8 @@ func (f *Facade) emitFinal(ctx context.Context, out chan<- OutboundDelta, mapper
 	}
 }
 
-// rememberTask records taskID as the task in flight on key's thread, with the
-// channel's resume data, so a restart can resubscribe to it. Nothing of the
-// new task has been delivered yet, so a stale record of a previous turn's
-// delivery is dropped with it.
-func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.TaskID, resume map[string]string, updateTaskRecord func(*store.Entry) error) bool {
+// rememberTask registers only into an empty slot or the same task's record.
+func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.TaskID, recoveryData map[string]string, updateTaskRecord func(*store.Entry) error) bool {
 	var retry backoff
 	for {
 		var mutationErr error
@@ -1066,9 +1036,9 @@ func (f *Facade) rememberTask(ctx context.Context, key store.Key, taskID a2apkg.
 				}
 			}
 			if entry.TaskID == "" {
-				entry.Delivered = store.Delivered{}
+				entry.DeliveryProgress = store.DeliveryProgress{}
 			}
-			entry.TaskID, entry.Resume = string(taskID), resume
+			entry.TaskID, entry.Recovery = string(taskID), recoveryData
 			return true
 		})
 		cancel()
@@ -1097,7 +1067,7 @@ func (f *Facade) forgetTask(ctx context.Context, key store.Key, taskID a2apkg.Ta
 		if e.TaskID != string(taskID) {
 			return false
 		}
-		e.TaskID, e.Resume, e.Delivered = "", nil, store.Delivered{}
+		e.TaskID, e.Recovery, e.DeliveryProgress = "", nil, store.DeliveryProgress{}
 		return true
 	})
 }

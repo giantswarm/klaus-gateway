@@ -103,7 +103,7 @@ func TestQueuedInputDoesNotConsumeAnotherChannelsPrompt(t *testing.T) {
 			return true
 		}))
 	}
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, MessageID: "100.001", Subject: "U1", Text: "input"}
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, MessageID: "100.001", SenderID: "U1", Text: "input"}
 	require.Equal(t, queueRunsNext, adapter.appendQueued(t.Context(), msg, "C2", "event"))
 	adapter.storePendingTask(thread, &pendingTask{TaskID: "task-C1", Channel: "C1", ChannelID: "C1"})
 	next, ok, _, err := adapter.nextQueued(t.Context(), "C2", thread)

@@ -11,44 +11,27 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
-// Continuation of a turn across a gateway restart. The process that
-// resubscribes to a turn left running is handed the whole answer when the
-// task completes, so on its own it would post the opening the previous process
-// had already streamed a second time. The writer therefore records, on the
-// thread's routing-store row and as the turn streams, how much answer text has
-// landed and which message it is landing in (store.Delivered), and a writer
-// that continues the turn is seeded with that record: it drops that many bytes
-// of the answer and appends to that message.
-
-// deliveredWriteTimeout bounds one write of the delivery record. The write
-// runs on the writer's goroutine, after the Slack call it follows, so a store
-// that does not answer slows the stream but cannot wedge the turn.
-const deliveredWriteTimeout = 2 * time.Second
+const deliveryProgressWriteTimeout = 2 * time.Second
 
 // continuedNothingNote closes a continued turn whose whole answer had already
 // been posted before the restart, so the restart notice's promise of a post is
 // kept without repeating the reply.
 const continuedNothingNote = "Done. The reply above is complete."
 
-// continueFrom seeds the writer with what a previous process delivered of the
-// turn it continues: the first TextLen bytes of answer text are dropped, and a
-// stream the previous process left open is adopted, so the reply continues in
-// the same message instead of a second one.
-func (w *batchedWriter) continueFrom(d store.Delivered) {
+// continueFrom skips rendered text and adopts an existing streamed message.
+func (w *batchedWriter) continueFrom(progress store.DeliveryProgress) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.carried = d
-	w.skipText = d.TextLen
-	w.streamTS, w.streamed, w.streamAdopted = d.StreamTS, d.StreamLen, d.StreamTS != ""
-	if d.StreamTS != "" {
+	w.carried = progress
+	w.skipText = progress.TextLen
+	w.streamTS, w.streamed, w.streamAdopted = progress.StreamTS, progress.StreamLen, progress.StreamTS != ""
+	if progress.StreamTS != "" {
 		// The adopted message is one of the turn's streamed messages, so a
 		// connector prompt taking the turn over retracts it like the rest.
-		w.streamMessages = append(w.streamMessages, d.StreamTS)
+		w.streamMessages = append(w.streamMessages, progress.StreamTS)
 	}
 }
 
-// continued reports whether the writer continues a turn of which answer text
-// had already been posted before it.
 func (w *batchedWriter) continued() bool {
 	return w.carried.TextLen > 0
 }
@@ -85,32 +68,28 @@ func (w *batchedWriter) skipDelivered(content string) string {
 // process replays the answer, never the narration, so counting it would cut
 // the answer in the wrong place.
 func (w *batchedWriter) noteDelivered(ctx context.Context) {
-	if w.onDelivered == nil {
+	if w.onDeliveryProgress == nil {
 		return
 	}
 	w.mu.Lock()
-	d := store.Delivered{
+	progress := store.DeliveryProgress{
 		TextLen:   w.carried.TextLen + w.leadTrimmed + w.appendedLen,
 		StreamTS:  w.streamTS,
 		StreamLen: w.streamed,
 	}
 	w.mu.Unlock()
-	w.onDelivered(ctx, d)
+	w.onDeliveryProgress(ctx, progress)
 }
 
-// recordDelivered writes d onto the thread's row as what the turn in flight
-// has delivered. Only a row that records a task takes it: without one there is
-// nothing a later process could resubscribe to, and the facade drops the
-// record with the task. Best effort, bounded, and detached from the turn's
-// cancellation: the shutdown's last flush is the write that matters most.
-func (a *Adapter) recordDelivered(ctx context.Context, slackChannel, threadID, taskID string, d store.Delivered) {
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveredWriteTimeout)
+// Progress writes survive shutdown's final flush, but never lock loss.
+func (a *Adapter) recordDeliveryProgress(ctx context.Context, slackChannel, threadID, taskID string, progress store.DeliveryProgress) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryProgressWriteTimeout)
 	defer cancel()
 	err := a.gw.UpdateThreadRecord(wctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
 		if !found || taskID == "" || e.TaskID != taskID || errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
 			return false
 		}
-		e.Delivered = d
+		e.DeliveryProgress = progress
 		return true
 	})
 	if err != nil {

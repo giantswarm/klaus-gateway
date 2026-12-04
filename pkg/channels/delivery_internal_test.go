@@ -139,7 +139,7 @@ func TestLockLossPreservesTerminalTaskBlockedOnDelivery(t *testing.T) {
 	})
 }
 
-func TestCompleteDeliveryKeepsAnotherTaskAndPreservesRecovery(t *testing.T) {
+func TestAcknowledgeDeliveryKeepsAnotherTaskAndPreservesRecovery(t *testing.T) {
 	for _, cause := range []error{nil, ErrShutdown, ErrTurnLockLost} {
 		for _, taskID := range []string{"task-1", "task-2"} {
 			t.Run(taskID+"/"+stringCause(cause), func(t *testing.T) {
@@ -153,7 +153,7 @@ func TestCompleteDeliveryKeepsAnotherTaskAndPreservesRecovery(t *testing.T) {
 					cancel(cause)
 				}
 				facade := &Facade{Routes: routes}
-				require.NoError(t, facade.CompleteDelivery(ctx, InboundMessage{Channel: key.Channel, ChannelID: key.ChannelID, ThreadID: key.ThreadID}, "task-1"))
+				require.NoError(t, facade.AcknowledgeDelivery(ctx, InboundMessage{Channel: key.Channel, ChannelID: key.ChannelID, ThreadID: key.ThreadID}, "task-1"))
 				entry, _, err := routes.Get(t.Context(), key)
 				require.NoError(t, err)
 				if cause == nil && taskID == "task-1" {

@@ -719,7 +719,7 @@ func (a *Adapter) handleAskAgentSubmission(ctx context.Context, payload interact
 		MessageID: echoTS,
 		Text:      question,
 		Context:   threadContext,
-		Subject:   user,
+		SenderID:  user,
 		AgentRef:  ref,
 		// The question opens the conversation: it names the agent session and
 		// the session title keys on it.

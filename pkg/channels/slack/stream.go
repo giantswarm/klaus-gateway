@@ -233,13 +233,13 @@ type batchedWriter struct {
 	// previous process delivered of the turn this writer continues; skipText
 	// is how much answer text is still to be dropped, trimLead whether the
 	// whitespace the cut left in front is still to go, and leadTrimmed (under
-	// mu) how much of it went. onDelivered, when set, receives the delivery
+	// mu) how much of it went. onDeliveryProgress, when set, receives the delivery
 	// record after every flush.
-	carried     store.Delivered
-	skipText    int
-	trimLead    bool
-	leadTrimmed int
-	onDelivered func(ctx context.Context, d store.Delivered)
+	carried            store.DeliveryProgress
+	skipText           int
+	trimLead           bool
+	leadTrimmed        int
+	onDeliveryProgress func(ctx context.Context, d store.DeliveryProgress)
 	// ran is set by run(): a second cycle over the same writer opens a stream
 	// of its own instead of reopening the one the previous cycle closed.
 	ran bool

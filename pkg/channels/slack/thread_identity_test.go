@@ -43,7 +43,7 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	adapter, _ := newTestAdapter(t)
 	const thread = "100.000"
 	for _, channel := range []string{"C1", "C2"} {
-		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, Subject: "U1", Text: "input-" + channel}
+		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, SenderID: "U1", Text: "input-" + channel}
 		adapter.storePendingTask(thread, &pendingTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
 		adapter.storeWorkspacePrompt(thread, &workspacePrompt{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}})
 		adapter.parkPendingLogin("U1", &pendingLoginReq{msg: message, slackChannel: channel})
@@ -127,7 +127,7 @@ func TestThreadIdentity_UsageTitlesAndToolLogsAreIndependent(t *testing.T) {
 func TestThreadIdentity_RestorationDiscardsForeignState(t *testing.T) {
 	adapter, _ := newTestAdapter(t)
 	const thread = "100.000"
-	message := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, Subject: "U1", Text: "foreign input"}
+	message := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, SenderID: "U1", Text: "foreign input"}
 	held := heldMessageOf(message, "C2", time.Now())
 	state := heldState{
 		Login:            map[string][]heldMessage{"U1": {held}},

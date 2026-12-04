@@ -11,7 +11,7 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store/storetest"
 )
 
-func TestResumeTurnReadsTerminalTaskWithoutSubscribing(t *testing.T) {
+func TestRecoverTurnDeliveryReadsTerminalTaskWithoutSubscribing(t *testing.T) {
 	for _, scenario := range []string{"already completed", "completed before subscription"} {
 		t.Run(scenario, func(t *testing.T) {
 			agent := newFakeAgent()
@@ -34,7 +34,7 @@ func TestResumeTurnReadsTerminalTaskWithoutSubscribing(t *testing.T) {
 			require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{
 				AgentRef: "kagent/worker", AgentInstanceID: string(completed.ContextID), TaskID: string(completed.ID),
 			}))
-			deltas, err := facade.ResumeTurn(t.Context(), message, string(completed.ID))
+			deltas, err := facade.RecoverTurnDelivery(t.Context(), message, string(completed.ID))
 			require.NoError(t, err)
 			require.Equal(t, []channels.OutboundDelta{{Content: "the answer"}, {Done: true}}, drain(t, deltas))
 			agent.mu.Lock()
