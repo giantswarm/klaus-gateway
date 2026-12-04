@@ -97,16 +97,16 @@ func TestSharedValkeyTurnCancellationAndCrashRecovery(t *testing.T) {
 			require.NoError(t, first.gw.UpdateThreadRecord(t.Context(), key.Channel, key.ChannelID, key.ThreadID, func(entry *store.Entry, _ bool) bool {
 				entry.AgentRef, entry.AgentInstanceID, entry.TaskID = "worker", "session", "task-1"
 				entry.Initiator = "U1"
-				entry.Resume = resumeData("U1", "")
+				entry.Recovery = recoveryData("U1", "")
 				return true
 			}))
-			turn, found, err := first.gw.InFlightTurn(t.Context(), channels.InboundMessage{Channel: key.Channel, ChannelID: key.ChannelID, ThreadID: key.ThreadID})
+			turn, found, err := first.gw.TurnDeliveryRecord(t.Context(), channels.InboundMessage{Channel: key.Channel, ChannelID: key.ChannelID, ThreadID: key.ThreadID})
 			require.NoError(t, err)
 			require.True(t, found)
 			require.True(t, first.acquireThread(t.Context(), key.ChannelID, key.ThreadID))
 			finished := make(chan recoverOutcome, 1)
 			go func() {
-				outcome := first.deliverInFlight(t.Context(), turn)
+				outcome := first.deliverRecordedTurn(t.Context(), turn)
 				first.releaseThread(key.ChannelID, key.ThreadID)
 				finished <- outcome
 			}()
@@ -129,7 +129,7 @@ func TestSharedValkeyTurnCancellationAndCrashRecovery(t *testing.T) {
 			if scenario == "lost process" {
 				server.FastForward(5 * time.Second)
 				agent.finish(a2apkg.TaskStateCompleted)
-				second.takeOverTurn(t.Context(), turn)
+				second.recoverAvailableDelivery(t.Context(), turn)
 				require.Equal(t, []capturedMessage{{"the recovered answer"}}, thread.finalMessages())
 			}
 			entry, found, err := secondStore.Get(t.Context(), key)
@@ -143,7 +143,7 @@ func TestSharedValkeyTurnCancellationAndCrashRecovery(t *testing.T) {
 				require.Zero(t, agent.cancels, "losing a process does not cancel its A2A task")
 			}
 			agent.mu.Unlock()
-			second.takeOverTurn(t.Context(), turn)
+			second.recoverAvailableDelivery(t.Context(), turn)
 			if scenario == "lost process" {
 				require.Equal(t, []capturedMessage{{"the recovered answer"}}, thread.finalMessages(), "a stale scan cannot post the answer again")
 			}

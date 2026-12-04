@@ -249,7 +249,7 @@ func TestEventsHandler_AppMentionDispatch(t *testing.T) {
 	mu.Unlock()
 	require.Equal(t, "slack", got.Channel)
 	require.Equal(t, "C456", got.ChannelID)
-	require.Equal(t, "U123", got.Subject, "Subject carries the raw Slack user ID for access control")
+	require.Equal(t, "U123", got.SenderID, "SenderID carries the raw Slack user ID for access control")
 	require.Equal(t, helloText, got.Text)
 	require.Equal(t, "test-agent", got.AgentRef, "AgentRef is the thread's agent")
 }
@@ -1283,8 +1283,8 @@ type stubGateway struct {
 	// that needs the content to be in the writer (a shutdown flush, say)
 	// waits on this rather than on the dispatch.
 	delivered int
-	// resumes, when set, backs the restart-recovery capability (InFlightTurns,
-	// InFlightTurn, ResumeTurn); nil reports no turns left running.
+	// resumes, when set, backs the restart-recovery capability (TurnDeliveryRecords,
+	// TurnDeliveryRecord, RecoverTurnDelivery); nil reports no turns left running.
 	resumes *stubResumes
 	// records backs the thread-record capability. Two adapters sharing one
 	// recorder simulate a restart with a surviving routing store.
@@ -1354,25 +1354,25 @@ func (s *stubGateway) ThreadState(ctx context.Context, ch, cid, tid string) (cha
 }
 
 // stubResumes is the stubGateway's record of turns a previous process left
-// running: the turns InFlightTurns lists (and InFlightTurn finds by thread),
-// the deltas ResumeTurn streams for each task, and what was resumed.
+// running: the turns TurnDeliveryRecords lists (and TurnDeliveryRecord finds by thread),
+// the deltas RecoverTurnDelivery streams for each task, and what was resumed.
 type stubResumes struct {
-	turns        []channels.InFlightTurn
+	turns        []channels.TurnDeliveryRecord
 	deltas       map[string][]channels.OutboundDelta // task id -> deltas
 	resumeErr    error
-	listFailures int // InFlightTurns fails this many times before it answers
+	listFailures int // TurnDeliveryRecords fails this many times before it answers
 	durable      bool
 	resumed      []channels.InboundMessage
 	resumedTasks []string
 }
 
-func (s *stubGateway) ResumesTurns() bool {
+func (s *stubGateway) RecoversDeliveryAfterRestart() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.resumes != nil && s.resumes.durable
 }
 
-func (s *stubGateway) InFlightTurns(_ context.Context, channel string) ([]channels.InFlightTurn, error) {
+func (s *stubGateway) TurnDeliveryRecords(_ context.Context, channel string) ([]channels.TurnDeliveryRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.resumes == nil {
@@ -1382,7 +1382,7 @@ func (s *stubGateway) InFlightTurns(_ context.Context, channel string) ([]channe
 		s.resumes.listFailures--
 		return nil, errors.New("stub: routing store unreachable")
 	}
-	var out []channels.InFlightTurn
+	var out []channels.TurnDeliveryRecord
 	for _, t := range s.resumes.turns {
 		if t.Msg.Channel == channel {
 			out = append(out, t)
@@ -1391,29 +1391,29 @@ func (s *stubGateway) InFlightTurns(_ context.Context, channel string) ([]channe
 	return out, nil
 }
 
-func (s *stubGateway) InFlightTurn(_ context.Context, msg channels.InboundMessage) (channels.InFlightTurn, bool, error) {
+func (s *stubGateway) TurnDeliveryRecord(_ context.Context, msg channels.InboundMessage) (channels.TurnDeliveryRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.resumes == nil {
-		return channels.InFlightTurn{}, false, nil
+		return channels.TurnDeliveryRecord{}, false, nil
 	}
 	for _, t := range s.resumes.turns {
 		if t.Msg.Channel == msg.Channel && t.Msg.ChannelID == msg.ChannelID && t.Msg.ThreadID == msg.ThreadID {
 			return t, true, nil
 		}
 	}
-	return channels.InFlightTurn{}, false, nil
+	return channels.TurnDeliveryRecord{}, false, nil
 }
 
 func (s *stubGateway) CancelTurn(context.Context, channels.InboundMessage, string) error {
 	return errors.New("stub: no cancels configured")
 }
 
-func (s *stubGateway) CompleteDelivery(context.Context, channels.InboundMessage, string) error {
+func (s *stubGateway) AcknowledgeDelivery(context.Context, channels.InboundMessage, string) error {
 	return nil
 }
 
-func (s *stubGateway) ResumeTurn(ctx context.Context, msg channels.InboundMessage, taskID string) (<-chan channels.OutboundDelta, error) {
+func (s *stubGateway) RecoverTurnDelivery(ctx context.Context, msg channels.InboundMessage, taskID string) (<-chan channels.OutboundDelta, error) {
 	s.mu.Lock()
 	if s.resumes == nil {
 		s.mu.Unlock()
@@ -1535,7 +1535,7 @@ func (s *stubGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 		err := s.UpdateThreadRecord(ctx, msg.Channel, msg.ChannelID, msg.ThreadID, func(entry *store.Entry, _ bool) bool {
 			mutationErr = msg.UpdateTaskRecord(entry)
 			if entry.TaskID == "" {
-				entry.TaskID, entry.Resume = "test-task", msg.Resume
+				entry.TaskID, entry.Recovery = "test-task", msg.Recovery
 			}
 			return mutationErr == nil
 		})

@@ -14,7 +14,7 @@ func TestMuteCleanupKeepsInputNewerThanTheCommand(t *testing.T) {
 	adapter, _ := newTestAdapter(t)
 	key := slackThreadKey("C1", "100.000")
 	message := func(timestamp, user string) channels.InboundMessage {
-		return channels.InboundMessage{Channel: ChannelName, ChannelID: key.ChannelID, ThreadID: key.ThreadID, MessageID: timestamp, Subject: user}
+		return channels.InboundMessage{Channel: ChannelName, ChannelID: key.ChannelID, ThreadID: key.ThreadID, MessageID: timestamp, SenderID: user}
 	}
 	adapter.pendingLogin = map[string]map[store.Key][]*pendingLoginReq{
 		"U1": {key: {{msg: message("100.001", "U1")}, {msg: message("100.003", "U1")}}},

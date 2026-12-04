@@ -56,13 +56,13 @@ func TestCorruptSession_ResetAndNotice(t *testing.T) {
 func TestCorruptSession_ContinuedTurnResetsAndNotices(t *testing.T) {
 	fake := newFakeSlackAPI()
 	turn := leftoverTurn("task-9")
-	delete(turn.Msg.Resume, "message_ts")
+	delete(turn.Msg.Recovery, "message_ts")
 	var mu sync.Mutex
 	var resets int
 	gw := &stubGateway{
 		resumes: &stubResumes{
 			durable: true,
-			turns:   []channels.InFlightTurn{turn},
+			turns:   []channels.TurnDeliveryRecord{turn},
 			deltas:  map[string][]channels.OutboundDelta{"task-9": {{Err: errCorruptHistory}}},
 		},
 		onResetSession: func(channels.InboundMessage) (bool, error) {

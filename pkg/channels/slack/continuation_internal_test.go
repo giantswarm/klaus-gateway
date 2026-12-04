@@ -17,7 +17,7 @@ import (
 // over deltas (plus a closing Done), against a thread the
 // caller set up, so a test can seed a stream for the writer to adopt and then
 // read the calls it made.
-func runContinuedOn(t *testing.T, ft *fakeThread, carried store.Delivered, deltas ...channels.OutboundDelta) ([]capturedMessage, []store.Delivered, *batchedWriter) {
+func runContinuedOn(t *testing.T, ft *fakeThread, carried store.DeliveryProgress, deltas ...channels.OutboundDelta) ([]capturedMessage, []store.DeliveryProgress, *batchedWriter) {
 	t.Helper()
 	srv := httptest.NewServer(ft.handler())
 	t.Cleanup(srv.Close)
@@ -27,8 +27,8 @@ func runContinuedOn(t *testing.T, ft *fakeThread, carried store.Delivered, delta
 	w.adapter = &Adapter{}
 	w.continueFrom(carried)
 	var mu sync.Mutex
-	var records []store.Delivered
-	w.onDelivered = func(_ context.Context, d store.Delivered) {
+	var records []store.DeliveryProgress
+	w.onDeliveryProgress = func(_ context.Context, d store.DeliveryProgress) {
 		mu.Lock()
 		defer mu.Unlock()
 		records = append(records, d)
@@ -56,7 +56,7 @@ func textDelta(text string) channels.OutboundDelta {
 func TestContinueFrom_PostsOnlyWhatFollows(t *testing.T) {
 	const opening = "Created. One thing to flag: the repository is private."
 	const tail = "Next: rotate the deploy token."
-	carried := store.Delivered{TextLen: len(opening)}
+	carried := store.DeliveryProgress{TextLen: len(opening)}
 
 	ft := &fakeThread{}
 	_, records, _ := runContinuedOn(t, ft, carried, toolCallDelta("team"), textDelta(opening+"\n\n"+tail))
@@ -73,7 +73,7 @@ func TestContinueFrom_PostsOnlyWhatFollows(t *testing.T) {
 // toward the recorded answer length.
 func TestNoteDelivered_RecordsTheAnswerText(t *testing.T) {
 	ft := &fakeThread{}
-	_, records, _ := runContinuedOn(t, ft, store.Delivered{},
+	_, records, _ := runContinuedOn(t, ft, store.DeliveryProgress{},
 		toolCallDelta("get"), toolCallDelta("get"),
 		narrationDelta("Looking at the second cluster now."),
 		toolCallDelta("list"),
@@ -81,7 +81,7 @@ func TestNoteDelivered_RecordsTheAnswerText(t *testing.T) {
 	)
 
 	require.Contains(t, ft.streamedText(), "hello")
-	require.Equal(t, store.Delivered{TextLen: 5}, records[len(records)-1],
+	require.Equal(t, store.DeliveryProgress{TextLen: 5}, records[len(records)-1],
 		"the last record is the answer text, the stream closed")
 }
 
@@ -90,7 +90,7 @@ func TestNoteDelivered_RecordsTheAnswerText(t *testing.T) {
 // dropped only once, and counted.
 func TestSkipDelivered_SpansDeltasAndTrimsTheBreakOnce(t *testing.T) {
 	w := newBatchedWriterWithClient(&slackAPIClient{}, "C1", "1.0", slog.Default())
-	w.continueFrom(store.Delivered{TextLen: 7})
+	w.continueFrom(store.DeliveryProgress{TextLen: 7})
 
 	require.Equal(t, "", w.skipDelivered("hello"))
 	require.Equal(t, "", w.skipDelivered(" w"), "the cut lands at the end of this delta")
@@ -122,7 +122,7 @@ func TestContinueFrom_AppendsToTheAdoptedStream(t *testing.T) {
 	ts := openStreamOn(t, ft, opening)
 
 	msgs, records, _ := runContinuedOn(t, ft,
-		store.Delivered{TextLen: len(opening), StreamTS: ts, StreamLen: len(opening)},
+		store.DeliveryProgress{TextLen: len(opening), StreamTS: ts, StreamLen: len(opening)},
 		textDelta(opening+tail))
 
 	require.Equal(t, []string{methodChatStartStream, methodChatAppendStream, methodChatStopStream}, ft.streamMethods())
@@ -147,7 +147,7 @@ func TestContinueFrom_AdoptedStreamGoneFallsBackToANewStream(t *testing.T) {
 	ft.haltStream(ts)
 
 	msgs, _, w := runContinuedOn(t, ft,
-		store.Delivered{TextLen: len(opening), StreamTS: ts, StreamLen: len(opening)},
+		store.DeliveryProgress{TextLen: len(opening), StreamTS: ts, StreamLen: len(opening)},
 		textDelta(opening+tail))
 
 	require.Equal(t, []string{methodChatStartStream, methodChatAppendStream, methodChatStartStream, methodChatStopStream},
@@ -166,7 +166,7 @@ func TestContinueFrom_NothingLeftStillClosesTheAdoptedStream(t *testing.T) {
 	ts := openStreamOn(t, ft, answer)
 
 	msgs, _, w := runContinuedOn(t, ft,
-		store.Delivered{TextLen: len(answer), StreamTS: ts, StreamLen: len(answer)},
+		store.DeliveryProgress{TextLen: len(answer), StreamTS: ts, StreamLen: len(answer)},
 		textDelta(answer))
 
 	require.Equal(t, []string{methodChatStartStream, methodChatStopStream}, ft.streamMethods())
@@ -180,8 +180,8 @@ func TestContinueFrom_NothingLeftStillClosesTheAdoptedStream(t *testing.T) {
 func TestNoteDelivered_RecordsTheOpenStreamAsItGrows(t *testing.T) {
 	ft := &fakeThread{}
 	w := streamWriter(t, ft, "D1")
-	var records []store.Delivered
-	w.onDelivered = func(_ context.Context, d store.Delivered) { records = append(records, d) }
+	var records []store.DeliveryProgress
+	w.onDeliveryProgress = func(_ context.Context, d store.DeliveryProgress) { records = append(records, d) }
 
 	w.queueAnswer("first part ")
 	require.NoError(t, w.flush(t.Context()))
@@ -189,11 +189,11 @@ func TestNoteDelivered_RecordsTheOpenStreamAsItGrows(t *testing.T) {
 	require.NoError(t, w.flush(t.Context()))
 
 	require.Len(t, records, 2)
-	require.Equal(t, store.Delivered{TextLen: 11, StreamTS: "msg-1", StreamLen: 11}, records[0])
-	require.Equal(t, store.Delivered{TextLen: 23, StreamTS: "msg-1", StreamLen: 23}, records[1],
+	require.Equal(t, store.DeliveryProgress{TextLen: 11, StreamTS: "msg-1", StreamLen: 11}, records[0])
+	require.Equal(t, store.DeliveryProgress{TextLen: 23, StreamTS: "msg-1", StreamLen: 23}, records[1],
 		"the second append advances the text and the open message together")
 
 	require.NoError(t, w.closeStream(t.Context()))
-	require.Equal(t, store.Delivered{TextLen: 23}, records[len(records)-1],
+	require.Equal(t, store.DeliveryProgress{TextLen: 23}, records[len(records)-1],
 		"the closing stop leaves no stream to adopt")
 }

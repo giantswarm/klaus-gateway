@@ -25,15 +25,15 @@ func (l unavailableTurnLocker) TryWithContext(context.Context, string) (context.
 func TestRecoveryRefreshesIdentityBeforeMinting(t *testing.T) {
 	gateway := &currentTurnGateway{turnGateway: newTurnGateway(), found: true}
 	gateway.current = gateway.turn
-	gateway.current.Msg.Resume = resumeData("U2", "")
+	gateway.current.Msg.Recovery = recoveryData("U2", "")
 	adapter, _ := newTestAdapter(t)
 	adapter.gw = gateway
 	adapter.OBO = multiUserOBO{"U1": "fixture-user-one", "U2": "fixture-user-two"}
 	require.True(t, adapter.acquireThread(t.Context(), "C1", "100.000"))
 	defer adapter.releaseThread("C1", "100.000")
-	adapter.deliverInFlight(t.Context(), gateway.turn)
+	adapter.deliverRecordedTurn(t.Context(), gateway.turn)
 	require.Len(t, gateway.resumeMessages, 1)
-	require.Equal(t, "U2", gateway.resumeMessages[0].Subject)
+	require.Equal(t, "U2", gateway.resumeMessages[0].SenderID)
 	require.Equal(t, "fixture-user-two", gateway.resumeMessages[0].BearerToken)
 }
 
@@ -49,7 +49,7 @@ func TestRecoveryWaitsForHeldRestoration(t *testing.T) {
 		finished := make(chan struct{})
 		go func() {
 			defer close(finished)
-			adapter.recoverTurn(ctx, gateway.turn)
+			adapter.retryDeliveryRecovery(ctx, gateway.turn)
 		}()
 		synctest.Wait()
 		require.Zero(t, gateway.resumes())
@@ -70,7 +70,7 @@ func TestLockLossDuringRestorationRemainsRetryable(t *testing.T) {
 		require.True(t, adapter.acquireThread(t.Context(), "C1", "100.000"))
 		defer adapter.releaseThread("C1", "100.000")
 		result := make(chan recoverOutcome, 1)
-		go func() { result <- adapter.deliverInFlight(t.Context(), gateway.turn) }()
+		go func() { result <- adapter.deliverRecordedTurn(t.Context(), gateway.turn) }()
 		synctest.Wait()
 		locker.lose(turnLockName("C1", "100.000"))
 		require.Equal(t, recoverRetry, <-result)
@@ -84,7 +84,7 @@ type unfinishedDeliveryGateway struct {
 	sends int
 }
 
-func (g *unfinishedDeliveryGateway) ResumeTurn(context.Context, channels.InboundMessage, string) (<-chan channels.OutboundDelta, error) {
+func (g *unfinishedDeliveryGateway) RecoverTurnDelivery(context.Context, channels.InboundMessage, string) (<-chan channels.OutboundDelta, error) {
 	return nil, errors.New("controller temporarily unavailable")
 }
 
@@ -100,7 +100,7 @@ func TestKnownMemoryThreadRetriesDeliveryBeforeNewInput(t *testing.T) {
 	adapter.started.Store(true)
 	adapter.accessPolicy().SetInitiator(t.Context(), "C1", "100.000", "U1")
 	require.NoError(t, adapter.bindThreadAgent(t.Context(), "C1", "100.000", "worker"))
-	message := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "100.000", Subject: "U1", Text: "next input"}
+	message := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "100.000", SenderID: "U1", Text: "next input"}
 	for range 2 {
 		require.ErrorIs(t, adapter.dispatch(t.Context(), message, "C1"), errTurnRecoveryPending)
 	}
@@ -168,22 +168,22 @@ func TestDeliveryCursorCannotOverwriteAnotherTask(t *testing.T) {
 			require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{TaskID: "task-1"}))
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			expected := store.Delivered{TextLen: 42}
+			expected := store.DeliveryProgress{TextLen: 42}
 			routes.Arm(func(entry *store.Entry, _ bool) bool {
 				if scenario == "replacement" {
 					entry.TaskID = "task-2"
 				} else {
 					cancel(channels.ErrTurnLockLost)
 				}
-				entry.Delivered = expected
+				entry.DeliveryProgress = expected
 				return true
 			})
 			adapter := &Adapter{gw: &channels.Facade{Routes: routes}, Logger: slog.New(slog.DiscardHandler)}
-			adapter.recordDelivered(ctx, key.ChannelID, key.ThreadID, "task-1", store.Delivered{TextLen: 1})
+			adapter.recordDeliveryProgress(ctx, key.ChannelID, key.ThreadID, "task-1", store.DeliveryProgress{TextLen: 1})
 			entry, found, err := routes.Get(t.Context(), key)
 			require.NoError(t, err)
 			require.True(t, found)
-			require.Equal(t, expected, entry.Delivered)
+			require.Equal(t, expected, entry.DeliveryProgress)
 		})
 	}
 }
@@ -213,11 +213,11 @@ func TestTurnLockFailureDoesNotRunUnlocked(t *testing.T) {
 
 type currentTurnGateway struct {
 	*turnGateway
-	current channels.InFlightTurn
+	current channels.TurnDeliveryRecord
 	found   bool
 }
 
-func (g *currentTurnGateway) InFlightTurn(context.Context, channels.InboundMessage) (channels.InFlightTurn, bool, error) {
+func (g *currentTurnGateway) TurnDeliveryRecord(context.Context, channels.InboundMessage) (channels.TurnDeliveryRecord, bool, error) {
 	return g.current, g.found, nil
 }
 
@@ -231,9 +231,9 @@ func TestRecoverySkipsStaleTaskSnapshots(t *testing.T) {
 				adapter, _ := newTestAdapter(t)
 				adapter.Locker, adapter.gw = &memLocker{}, gateway
 				if recovery == "startup" {
-					adapter.recoverTurn(t.Context(), gateway.turn)
+					adapter.retryDeliveryRecovery(t.Context(), gateway.turn)
 				} else {
-					adapter.takeOverTurn(t.Context(), gateway.turn)
+					adapter.recoverAvailableDelivery(t.Context(), gateway.turn)
 				}
 				require.Zero(t, gateway.resumes())
 			})

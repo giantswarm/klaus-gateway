@@ -73,7 +73,7 @@ func (l *memLocker) lose(name string) {
 // and the controller's side of resuming and cancelling it.
 type turnGateway struct {
 	channels.Gateway
-	turn channels.InFlightTurn
+	turn channels.TurnDeliveryRecord
 
 	mu             sync.Mutex
 	canceled       []channels.InboundMessage
@@ -81,23 +81,23 @@ type turnGateway struct {
 	resumeMessages []channels.InboundMessage
 }
 
-func (g *turnGateway) InFlightTurns(context.Context, string) ([]channels.InFlightTurn, error) {
-	return []channels.InFlightTurn{g.turn}, nil
+func (g *turnGateway) TurnDeliveryRecords(context.Context, string) ([]channels.TurnDeliveryRecord, error) {
+	return []channels.TurnDeliveryRecord{g.turn}, nil
 }
 
-func (g *turnGateway) InFlightTurn(context.Context, channels.InboundMessage) (channels.InFlightTurn, bool, error) {
+func (g *turnGateway) TurnDeliveryRecord(context.Context, channels.InboundMessage) (channels.TurnDeliveryRecord, bool, error) {
 	return g.turn, true, nil
 }
 
 func (g *turnGateway) CancelTurn(_ context.Context, msg channels.InboundMessage, taskID string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	msg.Resume = map[string]string{"task": taskID}
+	msg.Recovery = map[string]string{"task": taskID}
 	g.canceled = append(g.canceled, msg)
 	return nil
 }
 
-func (g *turnGateway) ResumeTurn(_ context.Context, msg channels.InboundMessage, _ string) (<-chan channels.OutboundDelta, error) {
+func (g *turnGateway) RecoverTurnDelivery(_ context.Context, msg channels.InboundMessage, _ string) (<-chan channels.OutboundDelta, error) {
 	g.mu.Lock()
 	g.resumed++
 	g.resumeMessages = append(g.resumeMessages, msg)
@@ -118,10 +118,10 @@ func (g *turnGateway) resumes() int {
 func newTurnGateway() *turnGateway {
 	return &turnGateway{
 		Gateway: newMemoryRecorder(),
-		turn: channels.InFlightTurn{
+		turn: channels.TurnDeliveryRecord{
 			Msg: channels.InboundMessage{
 				Channel: ChannelName, ChannelID: "C1", ThreadID: "100.000", AgentRef: "worker",
-				Resume: map[string]string{resumeKeyUser: "U1", resumeKeyMessage: "100.001"},
+				Recovery: map[string]string{recoveryKeyUser: "U1", recoveryKeyMessage: "100.001"},
 			},
 			TaskID: "task-1",
 		},
@@ -159,7 +159,7 @@ func TestRegisterTurn_LostLockCancelsTheTurn(t *testing.T) {
 	locker.lose(turnLockName("C1", "100.000"))
 	<-turnCtx.Done()
 	require.ErrorIs(t, context.Cause(turnCtx), channels.ErrTurnLockLost)
-	require.True(t, channels.PreserveTurnRecord(turnCtx), "another process delivers the task")
+	require.True(t, channels.PreserveDeliveryRecord(turnCtx), "another process delivers the task")
 	done()
 	adapter.releaseThread("C1", "100.000")
 }
@@ -170,7 +170,7 @@ func TestRegisterTurn_StopIsNotALostLock(t *testing.T) {
 	turnCtx, done := adapter.registerTurn(t.Context(), "C1", "100.000")
 	require.True(t, adapter.stopLocalTurn("C1", "100.000"))
 	<-turnCtx.Done()
-	require.False(t, channels.PreserveTurnRecord(turnCtx), "a stop cancels the task")
+	require.False(t, channels.PreserveDeliveryRecord(turnCtx), "a stop cancels the task")
 	done()
 	adapter.releaseThread("C1", "100.000")
 }
@@ -190,14 +190,14 @@ func TestStopThread_CancelsTheTurnAnotherProcessRuns(t *testing.T) {
 	require.True(t, running.acquireThread(t.Context(), "C1", "100.000"))
 	require.True(t, stopping.stopThread(t.Context(), "C1", "100.000"))
 	require.Len(t, gateway.canceled, 1)
-	require.Equal(t, "task-1", gateway.canceled[0].Resume["task"])
-	require.Equal(t, "U1", gateway.canceled[0].Subject, "the cancel runs as the person the turn runs for")
+	require.Equal(t, "task-1", gateway.canceled[0].Recovery["task"])
+	require.Equal(t, "U1", gateway.canceled[0].SenderID, "the cancel runs as the person the turn runs for")
 	require.Equal(t, "100.000", gateway.canceled[0].ThreadID)
 }
 
 // A turn recorded in the store is taken over only once no process holds its
 // thread, and delivered once.
-func TestTakeOverTurn_DeliversATurnNoProcessHolds(t *testing.T) {
+func TestDeliveryRecoveryTurn_DeliversATurnNoProcessHolds(t *testing.T) {
 	locker := &memLocker{}
 	gateway := newTurnGateway()
 	running := &Adapter{Locker: locker, Logger: slog.New(slog.DiscardHandler)}
@@ -205,16 +205,16 @@ func TestTakeOverTurn_DeliversATurnNoProcessHolds(t *testing.T) {
 	takingOver.Locker, takingOver.gw = locker, gateway
 
 	require.True(t, running.acquireThread(t.Context(), "C1", "100.000"))
-	takingOver.takeOverTurn(t.Context(), gateway.turn)
+	takingOver.recoverAvailableDelivery(t.Context(), gateway.turn)
 	require.Zero(t, gateway.resumes(), "a turn another process holds is left to it")
 
 	running.releaseThread("C1", "100.000")
-	takingOver.takeOverTurn(t.Context(), gateway.turn)
+	takingOver.recoverAvailableDelivery(t.Context(), gateway.turn)
 	require.Equal(t, 1, gateway.resumes(), "a turn no process holds is delivered")
 	require.False(t, takingOver.turnRunning("C1", "100.000"), "the delivery released the thread")
 
-	takingOver.takeOverTurn(t.Context(), gateway.turn)
-	require.Equal(t, 1, gateway.resumes(), "the same task is not tried again within takeOverRetryAfter")
+	takingOver.recoverAvailableDelivery(t.Context(), gateway.turn)
+	require.Equal(t, 1, gateway.resumes(), "the same task is not tried again within deliveryRecoveryCooldown")
 }
 
 func TestWaitThreadIdle_WaitsForAnotherProcess(t *testing.T) {

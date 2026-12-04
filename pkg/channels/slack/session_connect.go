@@ -87,7 +87,7 @@ func (a *Adapter) takeSessionConnect(slackChannel, slackUser, threadID string) (
 // the person the start ran as is signed in, but a server the start goes
 // through waits for their one-time consent.
 //
-// msg is the message as admitted (the raw Slack user as Subject), the one a
+// msg is the message as admitted (the raw Slack user as SenderID), the one a
 // replay admits again. When the start ran as the sender, the Connect prompt
 // goes to them with the message held behind it: their click on its link is
 // their consent, which accepts the sign-in (muster waits for it, then starts

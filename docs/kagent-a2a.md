@@ -377,7 +377,9 @@ Losing the local turn lock closes this process's subscription and preserves its 
 record. It does not cancel the A2A task: [task and stream lifetimes are independent](https://a2a-protocol.org/latest/specification/#352-streaming-event-delivery).
 Recovery uses `GetTask` for finished or waiting tasks and `SubscribeToTask` for active work;
 a task that finishes between those calls is read again after the subscription refusal.
-`CompleteDelivery` is gateway bookkeeping after rendering, not an A2A operation or task state.
+`AcknowledgeDelivery` retires the local delivery record after rendering, persisted prompt handoff,
+explicit cancellation or a permanent channel refusal. Transient rendering failures retain the record.
+Acknowledgment does not change A2A task state. The [glossary](../GLOSSARY.md) defines these local delivery terms.
 
 ## Configuration
 

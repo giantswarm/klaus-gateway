@@ -152,7 +152,7 @@ func (a *Adapter) handleSignInDecline(ctx context.Context, slackChannel, slackUs
 		ChannelID: task.ChannelID,
 		ThreadID:  v.Thread,
 		Text:      signInDeclineText,
-		Subject:   slackUser,
+		SenderID:  slackUser,
 	}
 	a.background(func(ctx context.Context) {
 		if err := a.replayDispatch(ctx, msg, task.Channel); err != nil && !errors.Is(err, context.Canceled) {

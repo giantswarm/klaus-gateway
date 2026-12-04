@@ -76,10 +76,10 @@ func (a *Adapter) listAgents(ctx context.Context, msg channels.InboundMessage, s
 		// The controller serves the roster to a human identity; an unlinked
 		// caller needs to sign in, and a retry would not help them. A normal
 		// state of a caller, not a fault of the roster.
-		a.Logger.Info("slack: roster listing needs a signed-in caller", "user", msg.Subject, "thread", msg.ThreadID)
+		a.Logger.Info("slack: roster listing needs a signed-in caller", "user", msg.SenderID, "thread", msg.ThreadID)
 		notice = agentRosterSignIn
 	} else {
-		a.Logger.Warn("slack: roster listing unavailable", "user", msg.Subject, "thread", msg.ThreadID, "error", err)
+		a.Logger.Warn("slack: roster listing unavailable", "user", msg.SenderID, "thread", msg.ThreadID, "error", err)
 	}
 	if _, err := a.apiClient().postMessage(ctx, slackChannel, notice, msg.ThreadID); err != nil {
 		a.Logger.Warn("slack: post roster listing notice failed", "thread", msg.ThreadID, "error", err)

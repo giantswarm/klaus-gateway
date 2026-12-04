@@ -3,7 +3,6 @@ package slack
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/valkey-io/valkey-go/valkeylock"
 
@@ -21,15 +20,6 @@ type Locker interface {
 	// WithContext takes name, waiting within ctx until no process holds it.
 	WithContext(ctx context.Context, name string) (context.Context, context.CancelFunc, error)
 }
-
-// takeOverInterval is how often a process looks for turns whose thread no
-// process holds: a turn left by a process that stopped or died is delivered
-// by another one after the holder's lock has expired and dependencies answer.
-const takeOverInterval = 15 * time.Second
-
-// takeOverRetryAfter is how long a process waits before it tries again a turn
-// it could not deliver (its user signed out, the controller unreachable).
-const takeOverRetryAfter = 2 * time.Minute
 
 // turnLockName is the name of a thread's turn lock: the thread's routing key.
 func turnLockName(slackChannel, threadID string) string {
@@ -109,7 +99,7 @@ func (a *Adapter) stopTurnElsewhere(ctx context.Context, slackChannel, threadID 
 		return false
 	}
 	lctx, cancel := context.WithTimeout(ctx, recoverLookupTimeout)
-	turn, found, err := a.gw.InFlightTurn(lctx, channels.InboundMessage{Channel: ChannelName, ChannelID: slackChannel, ThreadID: threadID})
+	turn, found, err := a.gw.TurnDeliveryRecord(lctx, channels.InboundMessage{Channel: ChannelName, ChannelID: slackChannel, ThreadID: threadID})
 	cancel()
 	if err != nil || !found {
 		if err != nil {
@@ -117,13 +107,13 @@ func (a *Adapter) stopTurnElsewhere(ctx context.Context, slackChannel, threadID 
 		}
 		return false
 	}
-	slackUser := turn.Msg.Resume[resumeKeyUser]
+	slackUser := turn.Msg.Recovery[recoveryKeyUser]
 	token, outcome := a.recoveryToken(ctx, slackUser)
 	if outcome != recoverDone {
 		return false
 	}
 	msg := turn.Msg
-	msg.Subject, msg.BearerToken = slackUser, token
+	msg.SenderID, msg.BearerToken = slackUser, token
 	if slackUser != "" {
 		a.applySessionOwner(ctx, &msg, threadID, slackUser)
 	}
@@ -134,45 +124,4 @@ func (a *Adapter) stopTurnElsewhere(ctx context.Context, slackChannel, threadID 
 	a.Logger.Info("slack: turn another process runs cancelled", "record", "turn_cancel_elsewhere",
 		"channel_id", slackChannel, "thread_id", threadID, "task_id", turn.TaskID)
 	return true
-}
-
-// takeOverTurns delivers, every takeOverInterval until ctx ends, the turns
-// recorded in the store whose thread no process holds: their process
-// stopped or died mid-turn. A turn this process cannot deliver now (its
-// user is signed out, the controller unreachable) stays recorded for a
-// later pass or the thread's next reply; the pass posts nothing about it.
-func (a *Adapter) takeOverTurns(ctx context.Context) {
-	ticker := time.NewTicker(takeOverInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		lctx, cancel := context.WithTimeout(ctx, recoverListTimeout)
-		turns, err := a.gw.InFlightTurns(lctx, ChannelName)
-		cancel()
-		if err != nil {
-			a.Logger.Warn("slack: list of turns to take over unavailable", "error", err)
-			continue
-		}
-		for _, turn := range turns {
-			a.background(func(ctx context.Context) { a.takeOverTurn(ctx, turn) })
-		}
-	}
-}
-
-func (a *Adapter) takeOverTurn(ctx context.Context, turn channels.InFlightTurn) {
-	slackChannel, threadID := turn.Msg.ChannelID, turn.Msg.ThreadID
-	if !a.acquireThread(ctx, slackChannel, threadID) {
-		return
-	}
-	defer a.releaseThread(slackChannel, threadID)
-	if !markOnce(&a.takeOverTriedMu, &a.takeOverTried, turn.TaskID, takeOverRetryAfter) {
-		return
-	}
-	a.Logger.Info("slack: taking over a turn no process holds", "record", "turn_take_over",
-		"channel_id", slackChannel, "thread_id", threadID, "task_id", turn.TaskID)
-	a.deliverInFlight(ctx, turn)
 }

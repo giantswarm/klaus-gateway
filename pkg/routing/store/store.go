@@ -111,18 +111,11 @@ type Entry struct {
 	// the conversation's A2A turns are routed to. The field, its JSON name
 	// and InstanceCreator's keep the names rows are stored under.
 	AgentInstanceID string `json:"agent_instance_id,omitempty"`
-	// TaskID is the A2A task running on AgentInstanceID while a turn is in
-	// flight, cleared when the turn ends. A gateway that restarts mid-turn finds
-	// here the tasks it has to resubscribe to.
+	// TaskID identifies the A2A task whose channel delivery is unacknowledged.
 	TaskID string `json:"task_id,omitempty"`
-	// Resume is the channel-private data needed to deliver TaskID's result
-	// after a restart (the channel adapter owns its keys). Set with TaskID.
-	Resume map[string]string `json:"resume,omitempty"`
-	// Delivered is what the channel adapter has already rendered of TaskID's
-	// turn, written as the turn streams, so the process that resubscribes
-	// after a restart continues the reply where this one left it instead of
-	// repeating it. Reset with TaskID, cleared with it.
-	Delivered Delivered `json:"delivered,omitzero"`
+	// Recovery and DeliveryProgress belong to TaskID and are cleared with it.
+	Recovery         map[string]string `json:"resume,omitempty"`
+	DeliveryProgress DeliveryProgress  `json:"delivered,omitzero"`
 	// Share is the Session share the thread's granted users run their
 	// turns through: the session belongs to its creator, and the share lets
 	// another person act on it as themselves. Bound to AgentInstanceID and
@@ -250,11 +243,8 @@ func (w *WorkspaceChoice) String() string {
 	}
 }
 
-// Delivered is the part of an in-flight turn's reply that has reached the
-// channel: the answer text that landed and the message it landed in. A
-// resubscription after a restart is handed the whole answer at completion, so
-// this is what lets it post only the text that follows.
-type Delivered struct {
+// DeliveryProgress identifies rendered output so recovery can skip its prefix.
+type DeliveryProgress struct {
 	// TextLen is the length, in bytes, of the answer text posted so far.
 	TextLen int `json:"text_len,omitempty"`
 	// StreamTS is the streamed message the answer is landing in, empty when
@@ -267,7 +257,7 @@ type Delivered struct {
 
 // IsZero reports whether nothing has been delivered; encoding/json's omitzero
 // drops the field then.
-func (d Delivered) IsZero() bool {
+func (d DeliveryProgress) IsZero() bool {
 	return d.TextLen == 0 && d.StreamTS == ""
 }
 

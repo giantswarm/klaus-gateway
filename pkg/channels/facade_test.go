@@ -308,7 +308,7 @@ func TestFacade_SendCompletionViaA2A_FirstTurnCreatesTheSession(t *testing.T) {
 	)
 	f, routes := newA2AFacade(agent)
 	msg := slackMsg("hi")
-	msg.SenderID, msg.Subject = "U1", "sub-1"
+	msg.SenderID = "U1"
 
 	ch, err := f.SendCompletion(t.Context(), msg)
 	require.NoError(t, err)
@@ -983,7 +983,7 @@ func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 		ctx, cancel := context.WithCancelCause(t.Context())
 		defer cancel(nil)
 		msg := slackMsg("long task")
-		msg.Resume = map[string]string{"slack_user": "U1", "message_ts": "1700.0001"}
+		msg.Recovery = map[string]string{"slack_user": "U1", "message_ts": "1700.0001"}
 		ch, err := f.SendCompletion(ctx, msg)
 		require.NoError(t, err)
 		// The record is written once the controller has named the task.
@@ -1053,7 +1053,7 @@ func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "the record survives for the next process")
-		require.Equal(t, "U1", entry.Resume["slack_user"], "with the channel's resume data")
+		require.Equal(t, "U1", entry.Recovery["slack_user"], "with the channel's resume data")
 	})
 
 	t.Run("stop", func(t *testing.T) {
@@ -1066,7 +1066,7 @@ func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok, "the thread's binding stays")
 		require.Empty(t, entry.TaskID, "the in-flight record is dropped")
-		require.Nil(t, entry.Resume)
+		require.Nil(t, entry.Recovery)
 	})
 
 	for name, cause := range map[string]error{"shutdown": channels.ErrShutdown, "stop": nil} {
@@ -1119,8 +1119,8 @@ func TestFacade_FreshTurnDropsTheStaleDeliveryRecord(t *testing.T) {
 	f, routes := newA2AFacade(agent)
 	require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{
 		AgentRef: "kagent/worker", AgentInstanceID: "inst-1",
-		Delivered: store.Delivered{TextLen: 99},
-		CreatedAt: time.Now(), LastSeen: time.Now(),
+		DeliveryProgress: store.DeliveryProgress{TextLen: 99},
+		CreatedAt:        time.Now(), LastSeen: time.Now(),
 	}))
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
@@ -1133,7 +1133,7 @@ func TestFacade_FreshTurnDropsTheStaleDeliveryRecord(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "the new task is recorded")
 	entry, _, err := routes.Get(t.Context(), key)
 	require.NoError(t, err)
-	require.True(t, entry.Delivered.IsZero(), "the stale delivery record went with the new task's record: %+v", entry.Delivered)
+	require.True(t, entry.DeliveryProgress.IsZero(), "the stale delivery record went with the new task's record: %+v", entry.DeliveryProgress)
 	cancel(channels.ErrShutdown)
 	drain(t, ch)
 }
@@ -1167,25 +1167,22 @@ func TestFacade_DeliveryAcknowledgementClearsTheRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "buffered output remains recoverable until delivery is acknowledged")
-	require.NoError(t, f.CompleteDelivery(t.Context(), slackMsg("quick"), string(taskInfo.TaskID)))
+	require.NoError(t, f.AcknowledgeDelivery(t.Context(), slackMsg("quick"), string(taskInfo.TaskID)))
 	entry, _, err = routes.Get(t.Context(), key)
 	require.NoError(t, err)
 	require.Empty(t, entry.TaskID)
 }
 
-// ResumeTurn resubscribes to a turn a previous process left running and
-// delivers its result: a task that finished meanwhile arrives whole and its
-// artifacts are rendered as the answer; the record is cleared afterwards.
-func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
+func TestFacade_RecoverTurnDeliveryDeliversAFinishedTask(t *testing.T) {
 	key := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
-	delivered := store.Delivered{TextLen: 11}
+	delivered := store.DeliveryProgress{TextLen: 11}
 	seed := func(t *testing.T, agent *fakeAgent) (*channels.Facade, store.Store) {
 		f, routes := newA2AFacade(agent)
 		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{
 			AgentRef: "kagent/worker", AgentInstanceID: "inst-1", TaskID: "task-7",
-			Resume:    map[string]string{"slack_user": "U1"},
-			Delivered: delivered,
-			CreatedAt: time.Now(), LastSeen: time.Now(),
+			Recovery:         map[string]string{"slack_user": "U1"},
+			DeliveryProgress: delivered,
+			CreatedAt:        time.Now(), LastSeen: time.Now(),
 		}))
 		return f, routes
 	}
@@ -1199,28 +1196,28 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		}
 		f, routes := seed(t, agent)
 
-		turns, err := f.InFlightTurns(t.Context(), "slack")
+		turns, err := f.TurnDeliveryRecords(t.Context(), "slack")
 		require.NoError(t, err)
 		require.Len(t, turns, 1)
 		require.Equal(t, "task-7", turns[0].TaskID)
-		require.Equal(t, "U1", turns[0].Msg.Resume["slack_user"])
+		require.Equal(t, "U1", turns[0].Msg.Recovery["slack_user"])
 		require.Equal(t, "1700.0001", turns[0].Msg.ThreadID)
 		require.Equal(t, "kagent/worker", turns[0].Msg.AgentRef)
-		require.Equal(t, delivered, turns[0].Delivered, "what the previous process posted travels with the turn")
-		none, err := f.InFlightTurns(t.Context(), "other")
+		require.Equal(t, delivered, turns[0].DeliveryProgress, "what the previous process posted travels with the turn")
+		none, err := f.TurnDeliveryRecords(t.Context(), "other")
 		require.NoError(t, err)
 		require.Empty(t, none, "other channels' bindings are not listed")
 
-		turn, ok, err := f.InFlightTurn(t.Context(), slackMsg("and then?"))
+		turn, ok, err := f.TurnDeliveryRecord(t.Context(), slackMsg("and then?"))
 		require.NoError(t, err)
 		require.True(t, ok)
 		msg := turn.Msg
 		msg.BearerToken = "user-jwt"
-		ch, err := f.ResumeTurn(t.Context(), msg, turn.TaskID)
+		ch, err := f.RecoverTurnDelivery(t.Context(), msg, turn.TaskID)
 		require.NoError(t, err)
 		deltas := drain(t, ch)
 		require.Equal(t, []channels.OutboundDelta{{Content: "the answer"}, {Done: true}}, deltas)
-		require.NoError(t, f.CompleteDelivery(t.Context(), msg, turn.TaskID))
+		require.NoError(t, f.AcknowledgeDelivery(t.Context(), msg, turn.TaskID))
 
 		agent.mu.Lock()
 		require.Empty(t, agent.subscribed, "terminal tasks are read rather than subscribed to")
@@ -1231,9 +1228,9 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, "inst-1", entry.AgentInstanceID, "the binding stays")
-		require.True(t, entry.Delivered.IsZero(), "the delivery record goes with the task")
+		require.True(t, entry.DeliveryProgress.IsZero(), "the delivery record goes with the task")
 		require.Empty(t, entry.TaskID, "the delivered turn is no longer in flight")
-		_, ok, err = f.InFlightTurn(t.Context(), slackMsg("again?"))
+		_, ok, err = f.TurnDeliveryRecord(t.Context(), slackMsg("again?"))
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
@@ -1247,7 +1244,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		}
 		f, _ := seed(t, agent)
 		msg := slackMsg("")
-		ch, err := f.ResumeTurn(t.Context(), msg, "task-7")
+		ch, err := f.RecoverTurnDelivery(t.Context(), msg, "task-7")
 		require.NoError(t, err)
 		require.Equal(t, []channels.OutboundDelta{{Content: "from history"}, {Done: true}}, drain(t, ch))
 	})
@@ -1273,7 +1270,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		}
 		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
-		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		ch, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
 		require.Equal(t, []channels.OutboundDelta{{Content: "Last page remaining: valkey, zot.\n\nHere's the full picture."}, {Done: true}}, drain(t, ch))
 	})
@@ -1299,7 +1296,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		}
 		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
-		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		ch, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
 		deltas := drain(t, ch)
 		var texts []string
@@ -1344,7 +1341,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		}
 		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
-		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		ch, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
 		deltas := drain(t, ch)
 		var usages []channels.TurnUsage
@@ -1364,7 +1361,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		agent := newFakeAgent()
 		agent.subscribeErr = a2apkg.ErrTaskNotFound
 		f, routes := seed(t, agent)
-		_, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		_, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
 		entry, _, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
@@ -1377,7 +1374,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		agent.tasks["task-7"] = &a2apkg.Task{ID: "task-7", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateWorking}}
 		agent.subscribeErr = errors.New("controller unavailable")
 		f, routes := seed(t, agent)
-		_, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		_, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.Error(t, err)
 		entry, _, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
@@ -1385,12 +1382,12 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 	})
 }
 
-func TestFacade_ResumesTurns(t *testing.T) {
+func TestFacade_RecoversDeliveryAfterRestart(t *testing.T) {
 	f, _ := newA2AFacade(newFakeAgent())
-	require.False(t, f.ResumesTurns(), "a store that dies with the process cannot deliver after a restart")
+	require.False(t, f.RecoversDeliveryAfterRestart(), "a store that dies with the process cannot deliver after a restart")
 	f.Durable = true
-	require.True(t, f.ResumesTurns())
-	require.False(t, (&channels.Facade{Durable: true}).ResumesTurns(), "no kagent client, no resubscription")
+	require.True(t, f.RecoversDeliveryAfterRestart())
+	require.False(t, (&channels.Facade{Durable: true}).RecoversDeliveryAfterRestart(), "no kagent client, no resubscription")
 }
 
 // A thread has one row: the channel's own facts, the agent it is bound to and

@@ -422,7 +422,7 @@ func TestAskAgentSubmission_OpensConversation(t *testing.T) {
 	msgs := dispatched()
 	require.Equal(t, "kagent/sre-agent", msgs[0].AgentRef)
 	require.Equal(t, "why are pods crashlooping?", msgs[0].Text, "the question is the turn, without decoration")
-	require.Equal(t, "U1", msgs[0].Subject, "the turn runs as the submitter")
+	require.Equal(t, "U1", msgs[0].SenderID, "the turn runs as the submitter")
 	require.Equal(t, "C1", msgs[0].ChannelID)
 	require.NotEmpty(t, msgs[0].ThreadID)
 	require.Equal(t, msgs[0].ThreadID, msgs[0].MessageID, "the bot root is the thread")

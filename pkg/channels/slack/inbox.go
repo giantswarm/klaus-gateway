@@ -134,7 +134,7 @@ func (a *Adapter) appendQueued(ctx context.Context, msg channels.InboundMessage,
 		return true
 	})
 	if err != nil {
-		a.Logger.Warn("slack: message not queued, the thread state could not be written", "thread", threadID, "user", msg.Subject, "error", err)
+		a.Logger.Warn("slack: message not queued, the thread state could not be written", "thread", threadID, "user", msg.SenderID, "error", err)
 		return queueFailed
 	}
 	return outcome
@@ -160,11 +160,11 @@ func (a *Adapter) afterQueued(ctx context.Context, msg channels.InboundMessage, 
 		return
 	case queueFull:
 		a.Logger.Info("slack: message not queued, the thread's inbox is full", "record", "message_queue_full",
-			"channel_id", slackChannel, "thread_id", msg.ThreadID, "slack_user", msg.Subject, "message_id", msg.MessageID)
+			"channel_id", slackChannel, "thread_id", msg.ThreadID, "slack_user", msg.SenderID, "message_id", msg.MessageID)
 		a.tellSender(ctx, msg, slackChannel, fmt.Sprintf(queueFullNotice, maxQueued))
 	case queueWaits:
 		a.Logger.Info("slack: message queued behind the thread's turn", "record", "message_queued",
-			"channel_id", slackChannel, "thread_id", msg.ThreadID, "slack_user", msg.Subject, "message_id", msg.MessageID, "event_id", eventID)
+			"channel_id", slackChannel, "thread_id", msg.ThreadID, "slack_user", msg.SenderID, "message_id", msg.MessageID, "event_id", eventID)
 		a.tellSender(ctx, msg, slackChannel, queuedNotice)
 	}
 	a.drainInbox(ctx, slackChannel, msg.ThreadID)
@@ -172,8 +172,8 @@ func (a *Adapter) afterQueued(ctx context.Context, msg channels.InboundMessage, 
 
 // tellSender tells msg's sender text, privately, in msg's thread.
 func (a *Adapter) tellSender(ctx context.Context, msg channels.InboundMessage, slackChannel, text string) {
-	if err := a.apiClient().postEphemeralText(ctx, slackChannel, msg.Subject, msg.ThreadID, text); err != nil {
-		a.Logger.Warn("slack: post inbox notice failed", "thread", msg.ThreadID, "user", msg.Subject, "error", err)
+	if err := a.apiClient().postEphemeralText(ctx, slackChannel, msg.SenderID, msg.ThreadID, text); err != nil {
+		a.Logger.Warn("slack: post inbox notice failed", "thread", msg.ThreadID, "user", msg.SenderID, "error", err)
 	}
 }
 
@@ -218,7 +218,7 @@ func (a *Adapter) wakeInbox(key store.Key) {
 func (a *Adapter) stoppingNow() bool {
 	select {
 	case <-a.stopping:
-		return a.gw.ResumesTurns()
+		return a.gw.RecoversDeliveryAfterRestart()
 	default:
 		return false
 	}
@@ -339,11 +339,11 @@ func (a *Adapter) nextQueued(ctx context.Context, slackChannel, threadID string)
 			switch {
 			case now.Sub(m.StoredAt) > pendingTTL:
 				a.Logger.Info("slack: queued message expired", "record", "message_queue_expired",
-					"thread_id", threadID, "slack_user", m.Msg.Subject, "message_id", m.Msg.MessageID)
-				expired = append(expired, m.Msg.Subject)
+					"thread_id", threadID, "slack_user", m.Msg.SenderID, "message_id", m.Msg.MessageID)
+				expired = append(expired, m.Msg.SenderID)
 			case e.MutedAt != "" && tsAfter(e.MutedAt, m.Msg.MessageID):
-				muted = append(muted, m.Msg.Subject)
-			case e.TaskID != "" && e.Resume[resumeKeyMessage] == m.Msg.MessageID:
+				muted = append(muted, m.Msg.SenderID)
+			case e.TaskID != "" && e.Recovery[recoveryKeyMessage] == m.Msg.MessageID:
 				a.Logger.Info("slack: queued message runs as the turn left running; its delivery takes it",
 					"thread_id", threadID, "task_id", e.TaskID, "message_id", m.Msg.MessageID)
 			default:
@@ -440,7 +440,7 @@ func (a *Adapter) unqueueTurn(ctx context.Context, slackChannel, threadID, ts st
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inboxWriteTimeout)
 	defer cancel()
 	err := a.gw.UpdateThreadRecord(wctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
-		if !found || e.TaskID == "" || e.Resume[resumeKeyMessage] != ts {
+		if !found || e.TaskID == "" || e.Recovery[recoveryKeyMessage] != ts {
 			return false
 		}
 		if err := removeQueuedInput(e, ts); err != nil {

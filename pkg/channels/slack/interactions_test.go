@@ -104,7 +104,7 @@ func (g *fakeGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 		var mutationErr error
 		err := g.UpdateThreadRecord(ctx, msg.Channel, msg.ChannelID, msg.ThreadID, func(entry *store.Entry, _ bool) bool {
 			mutationErr = msg.UpdateTaskRecord(entry)
-			entry.TaskID, entry.Resume = "test-task", msg.Resume
+			entry.TaskID, entry.Recovery = "test-task", msg.Recovery
 			return mutationErr == nil
 		})
 		if err != nil {
@@ -1445,7 +1445,7 @@ func TestOnUserLinkedAnchorNeverNamesAgent(t *testing.T) {
 	a.accessPolicy().SetInitiator(t.Context(), "C1", "T1", "U001") // the parked user owns the thread, so the replay reaches the agent
 	a.recordSignInAnchor("C1", "U001", "T1", signInAnchor{channel: "C1", ts: "111.111"})
 	a.parkPendingLogin("U001", &pendingLoginReq{
-		msg:          channels.InboundMessage{Subject: "U001", ThreadID: "T1", MessageID: "T1", Text: "what failed?"},
+		msg:          channels.InboundMessage{SenderID: "U001", ThreadID: "T1", MessageID: "T1", Text: "what failed?"},
 		slackChannel: "C1",
 	})
 

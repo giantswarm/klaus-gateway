@@ -191,8 +191,8 @@ func TestRestart_QueuedMessageRunsOnceAfterRestart(t *testing.T) {
 	gw2, captured := captureDispatch(shared)
 	gw2.resumes = &stubResumes{
 		durable: true,
-		turns: []channels.InFlightTurn{{
-			Msg:    channels.InboundMessage{Channel: "slack", ChannelID: "D1", ThreadID: "555.000", AgentRef: row.AgentRef, Resume: row.Resume},
+		turns: []channels.TurnDeliveryRecord{{
+			Msg:    channels.InboundMessage{Channel: "slack", ChannelID: "D1", ThreadID: "555.000", AgentRef: row.AgentRef, Recovery: row.Recovery},
 			TaskID: row.TaskID,
 		}},
 		deltas: map[string][]channels.OutboundDelta{row.TaskID: {{Content: "the nodes are fine"}, {Done: true}}},
