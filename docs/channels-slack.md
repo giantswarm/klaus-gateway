@@ -232,6 +232,11 @@ creates one, which a turn that switches agents does mid-thread.
   notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
   instead — "An earlier interrupted turn corrupted this conversation's history … I've
   reset the session: please resend your message …" — so the person knows to resend.
+  A session deleted where the row keeps no record of it — agent-manager deletes the
+  session of a start it refused, such as one muster would not bind to the person — is
+  found by the next start: agent-manager refuses its request id, and the start goes
+  again once under a new one, so the turn, or the message a workspace prompt held and
+  replays after the choice, runs without a resend.
 - **The thread's earlier messages go to the agent.** When a conversation opens inside a thread that
   already has messages — the **Ask an agent here** shortcut, a roster row's Select, both of which
   open the picker on that thread — the adapter reads that thread once, on the opening turn, and hands
@@ -430,7 +435,11 @@ repositories as read-only mirrors beside it.
   *platform*, chosen by @…", or "Working without a workspace…"). The choice is written to
   the thread's row with its Session (`store.Entry.Workspace`), so the later turns of the
   thread run on that Session without asking. Messages written while the prompt was open are
-  held with it and follow the first message in order.
+  held with it and follow the first message in order. Selection uses the thread's turn lock
+  and atomically moves every held message into the inbox. The first carries the workspace
+  name, never its grant; dispatch authorizes it again as the initiator and obtains the grant
+  for `start_session`. A process can stop between selection and dispatch without losing
+  the messages or storing credentials.
 - **Collaborators.** A collaborator's turn runs on the initiator's Session, whose directory
   holds clones of repositories the initiator may read. Their first turn on a thread with a
   workspace asks `authorize_workspace` as them on the thread's workspace. A pass is
@@ -443,8 +452,8 @@ repositories as read-only mirrors beside it.
 - **A collaborator connecting.** Behind the connect prompt the collaborator's messages are
   held for a day, their last five, in the thread's row (`held.workspace_connect`, by person),
   and the prompt says so; past five they are told the oldest went. Their first turn that
-  passes the check, typically their mention once connected, runs the held messages in order
-  and then itself, logging `record=workspace_collaborator_held_run`. Any other answer drops
+  passes the check, typically their mention once connected, moves the held messages and
+  itself into the inbox in one compare-and-set. They run in that order. Any other answer drops
   what is held and says so; a collaborator who never connects has no turn run. The initiator's "allowed" on such a thread says
   the person still needs access to the workspace. Each refusal logs
   `record=workspace_collaborator_refused` beside the outcome's own record. The initiator and
@@ -495,11 +504,11 @@ a muster with `core_auth_status` (giantswarm/muster#1507); a muster that refuses
 unknown withdraws the offer until the gateway restarts.
 
 The gateway learns which tool a `call_tool` result belongs to from the result itself: muster
-5.36.0 and later end the `call_tool` envelope with the dispatched tool (`tool`: `name`, and
-for a backend's tool `server` and `serverTool`) and carry it in the result's `_meta` under
-`io.giantswarm.muster/tool` (the legacy `muster.giantswarm.io/tool` key is also accepted). The Inspect agent steps log relies on it, so it needs muster
-5.36.0 or later; against an older muster a `call_tool` result names no tool, and its call still
-pairs with it by call id. The Connect prompt that answers a Session start reads muster's
+ends the `call_tool` envelope with the dispatched tool (`tool`: `name`, and
+for a backend's tool `server` and `serverTool`) and carries it in the result's `_meta` under
+`io.giantswarm.muster/tool`. The Inspect agent steps log relies on it, so it needs muster
+5.68.1 or later. A result that names no tool still pairs with its call by call id.
+The Connect prompt that answers a Session start reads muster's
 challenge from the `start_session` answer itself (its structured content, or its text), so it
 needs no tool name.
 
@@ -589,14 +598,28 @@ so on a persistent store (`routing.store: valkey` or `bolt`) a restart changes n
 agent, same initiator, same grants, and the same messages held for the thread — those parked
 while their sender signs in or while the initiator decides on a newcomer, those queued in the
 thread's inbox, and the prompt a paused task waits on. The adapter keeps that held state in the
-row's `held` field, rewrites it after every change and reads it back at start, so a sign-in, an
-Allow or an Approve after a restart replays or resumes as it would have before it, a sign-in
-completed while the gateway was down replays at start, and the queued messages run at start, in
-order (see [Message flow](#message-flow)); a `mute` drops the thread's parked and queued
-messages from the row, and a replay of a message written before the thread's mute runs nothing
+row's `held` field, and only there: every part of it is read and changed in the row through
+compare-and-set, by whichever gateway process a message, a click or a sign-in reaches. A
+sign-in or an Allow moves the person's parked messages into the thread's inbox in one write,
+so of two processes serving it one does; the inbox runs them in order under the thread's turn
+lock. A sign-in, an Allow or an Approve after a restart replays or resumes as it would have
+before it, a sign-in completed while no process moved the messages (during a shutdown) replays
+at start, and the queued messages run at start, in order (see [Message flow](#message-flow));
+a `mute` drops the thread's parked and queued messages from the row in the write that mutes it,
+and a replay of a message written before the thread's mute runs nothing
 (see the muted-thread entry under [Threads and conversations](#threads-and-conversations)).
 Parked and queued messages and a paused prompt still expire after 24 hours. A parked or queued
 message is stored without its sender's token and without attachment bytes it can download again.
+Link callbacks retry transient store failures within the adapter's recovery window. The
+10-minute held-state pass also releases input from linked senders and restarts queued inboxes,
+so work left by a stopped process does not require another message or a restart.
+
+Account linking connects a Slack user to their sign-in identity. **Allow** grants that user
+permission to instruct the agent in one thread. These are application controls, separate from
+an OAuth authorization grant and from MCP URL elicitation. The internal `ReleaseReason`
+records `account_link` or `thread_access` for replay failure reporting; it is not a protocol
+field. A2A tasks waiting for input retain their task ID when resumed; the kagent HITL extension
+also retains the prompt request ID to identify the particular interruption being answered.
 The gateway never reads Slack history — no
 `conversations.replies`, no re-parsing the opening message or the slash command's root — to
 recover any of it; the routing-store row is the only carrier. On `routing.store: memory` a
@@ -959,6 +982,8 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   | `model` | the provider refused the platform's credentials (Anthropic `authentication_error` or `permission_error`, such as an invalid API key) | The model provider refused the platform's credentials … a retry does not help |
   | `policy` | a gateway policy refused the request (authorization, a prompt guard, a rate limit) | A platform policy refused this request … sending it again does not change that |
   | `connection_required` | the agent's model runs on the person's own provider account (a ChatGPT subscription) they have not connected, so the egress refused to lend its credential: kagent's failure reason `connection_required` (`kagent.dev/a2a/failure-reason` on the failed task's status message), or the refusal's text `credential provider <authority> denied` | Connect your ChatGPT subscription in the Dev Portal to talk to this agent, then send the message again. |
+  | `session_start` | agent-manager refused to start the turn's Session for a cause it names and no other note does: a caller it cannot act as, such as muster refusing to bind the Session's sandbox to the person; a start it cannot make or takes as invalid | The agent platform refused to start the conversation: <agent-manager's cause>. Nothing was sent to the agent, and sending the message again does not help until this is fixed. |
+  | `session_deleted` | the start's request id belongs to a Session deleted since, and so did the next one the start went again under ([kagent-a2a.md](kagent-a2a.md)) | This thread's earlier session with the agent was deleted, so the conversation did not start again. … Send your message again to start a new session. |
   | `unknown` | anything else | The turn failed before an answer. Send the message again to retry. |
 
   A fresh turn that fails on `tools` or `platform` before anything of it was shown — the

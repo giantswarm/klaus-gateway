@@ -15,7 +15,7 @@ helm upgrade --install klaus-gateway helm/klaus-gateway \
   --namespace klaus-gateway --create-namespace
 ```
 
-The gateway needs muster 5.36.0 or later behind the agents: it attributes a `call_tool` result
+The gateway needs muster 5.68.1 or later behind the agents: it attributes a `call_tool` result
 to the tool muster reports it dispatched (see [channels-slack.md](channels-slack.md)).
 
 Traffic lands on the `klaus-gateway` `Service` (port 80, container port `server.port`). On an
@@ -273,7 +273,10 @@ ServiceMonitor). Beside the public mux's `klaus_gateway_requests_total` /
   `failure_class`: `tools` (the agent's MCP tool set), `platform` (the connection to the
   controller or the runtime), `model` (the model or its provider), `policy` (a gateway policy
   refused it), `connection_required` (the person has not connected the provider account the
-  agent's model runs on, such as their ChatGPT subscription) or `unknown`; every other turn has none. One person's model error is noise; a
+  agent's model runs on, such as their ChatGPT subscription), `session_start` (agent-manager
+  refused to start the Session for a cause it names, such as muster refusing to bind its
+  sandbox to the person), `session_deleted` (the start's request id belongs to a deleted
+  Session, also after the start went again under the next one) or `unknown`; every other turn has none. One person's model error is noise; a
   burst of one class across people is an outage of that part of the platform, which
   `sum by (failure_class) (increase(klaus_gateway_turn_total{outcome=~"failed|send_failed"}[10m]))`
   shows (see [channels-slack.md](channels-slack.md#restarts-and-stop) for what each class tells

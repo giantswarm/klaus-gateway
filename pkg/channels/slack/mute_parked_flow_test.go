@@ -146,7 +146,6 @@ func TestMuteParked_RestartReplaysNothing(t *testing.T) {
 	a2, _ := newEventsAdapter(t, gw2, fake.server(t).URL, channelMode)
 	a2.OBO = &multiUserOBO{linked: map[string]string{"U1": "tok1", "U2": "tok2"}}
 	a2.Open()
-	a2.WaitHeldRestored()
 	require.Never(t, func() bool { return len(captured()) > 0 }, 500*time.Millisecond, 20*time.Millisecond,
 		"the dropped message is not replayed after the restart")
 	require.Equal(t, "600.020", mutedAt(t, gw1.rec(), "600.000"))
@@ -163,7 +162,6 @@ func TestMuteParked_RestoredMessageIsDropped(t *testing.T) {
 	api := fake.server(t)
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL, channelMode)
 	a2.Open()
-	a2.WaitHeldRestored()
 
 	muteAndDrop(t, fake, gw2, srv2, "U2")
 	sendAccessInteraction(t, srv2, "U1", accessAllowAction, "600.000", "U2", api.URL+"/response")

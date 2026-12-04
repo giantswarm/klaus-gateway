@@ -32,7 +32,10 @@ const (
 
 // ClassifyRefusal returns the refusal err is, TurnNotRefused for nil and for
 // a failure. An organization lookup agent-manager did not answer is a
-// failure, not a refusal: its cause is the platform's.
+// failure, not a refusal: its cause is the platform's. So is a start refused
+// for the request id of a deleted Session (StartRefusalReason) and a start
+// agent-manager refused for a cause of its own (pkga2a.StartRefusedError,
+// FailureSessionStart).
 func ClassifyRefusal(err error) TurnRefusal {
 	if err == nil {
 		return TurnNotRefused
@@ -67,8 +70,14 @@ func (r TurnRefusal) Outcome() string {
 
 // StartRefusalReason is the reason a refused Session start gives, on one
 // line and without its final period, when err is one: agent-manager's, the
-// controller's or the organization lookup's own sentence.
+// controller's or the organization lookup's own sentence. A start refused
+// because its request id belongs to a deleted Session is not one: it says
+// nothing about the agent, and the thread's next start takes a new request id
+// (FailureSessionDeleted).
 func StartRefusalReason(err error) (string, bool) {
+	if errors.Is(err, pkga2a.ErrRequestOfDeletedSession) {
+		return "", false
+	}
 	var unavailable *pkga2a.AgentUnavailableError
 	var notFound *pkga2a.AgentNotFoundError
 	var lookup *pkga2a.OrganizationLookupError

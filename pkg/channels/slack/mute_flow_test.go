@@ -292,7 +292,6 @@ func TestMute_SurvivesARestart(t *testing.T) {
 	gw2, captured := captureDispatch(gw1.rec())
 	a2, srv2 := newEventsAdapter(t, gw2, apiURL, channelMode)
 	a2.Open()
-	a2.WaitHeldRestored()
 	posts := len(fake.pathCalls("chat.postMessage"))
 
 	sendEvent(t, srv2, threadReply("U1", "still the disk", "500.070", "500.000"))

@@ -105,21 +105,20 @@ func TestQueuedInputDoesNotConsumeAnotherChannelsPrompt(t *testing.T) {
 	}
 	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, MessageID: "100.001", SenderID: "U1", Text: "input"}
 	require.Equal(t, queueRunsNext, adapter.appendQueued(t.Context(), msg, "C2", "event"))
-	adapter.storePendingTask(thread, &pendingTask{TaskID: "task-C1", Channel: "C1", ChannelID: "C1"})
+	storeTask(t, adapter, thread, &interruptedTask{TaskID: "task-C1", Channel: "C1", ChannelID: "C1"})
 	next, ok, _, err := adapter.nextQueued(t.Context(), "C2", thread)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, msg.MessageID, next.Msg.MessageID)
-	require.Nil(t, adapter.takePendingTask("C2", thread))
-	adapter.storePendingTask(thread, &pendingTask{TaskID: "task-C2", Channel: "C2", ChannelID: "C2"})
+	require.Nil(t, takeTask(t, adapter, "C2", thread))
+	storeTask(t, adapter, thread, &interruptedTask{TaskID: "task-C2", Channel: "C2", ChannelID: "C2"})
 	require.True(t, adapter.settleQueued(t.Context(), "C2", thread, msg.MessageID))
-	require.NoError(t, adapter.writeHeld(t.Context(), "C1", thread))
 	for _, channel := range []string{"C1", "C2"} {
 		entry, _, err := adapter.gw.ThreadRecord(t.Context(), ChannelName, channel, thread)
 		require.NoError(t, err)
 		held := adapter.heldOf(thread, entry.Held)
-		require.NotNil(t, held.Pending)
-		require.Equal(t, "task-"+channel, held.Pending.Task.TaskID)
+		require.NotNil(t, held.Interrupted)
+		require.Equal(t, "task-"+channel, held.Interrupted.Task.TaskID)
 		require.Empty(t, held.Inbox)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
@@ -44,9 +45,10 @@ const (
 // answer. A thread already muted is stopped and its card rejected the same
 // way; only the note differs.
 //
-// The messages parked in the thread — for the initiator's consent or for
-// their sender's sign-in — are dropped (dropParked), so one written before
-// the mute does not run a turn in it later.
+// The messages that wait in the thread from before the mute — parked for the
+// initiator's consent or for their sender's sign-in, or queued in its inbox —
+// are dropped in the write that mutes it (heldState.dropBeforeMute), so one
+// written before the mute does not run a turn in it later.
 func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, threadID string, note, ephemeral func(string)) bool {
 	st, err := a.gw.ThreadState(ctx, ChannelName, slackChannel, threadID)
 	if err != nil {
@@ -65,28 +67,57 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	// A thread already muted is answered as such, a question open or not: it
 	// can be busy all the same, since the turn that resumes a rejected task
 	// runs in it and may ask again.
-	if task := a.peekPendingTask(slackChannel, threadID); st.Entry.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
+	if task := a.heldOf(threadID, st.Entry.Held).interrupted(time.Now()); st.Entry.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
 		ephemeral(muteQuestionOpenNotice)
 		return true
 	}
+	running := a.queuedRunning(slackThreadKey(slackChannel, threadID))
 	muted, already, mutedAt := false, false, ""
-	err = a.gw.UpdateThreadRecord(ctx, ChannelName, slackChannel, threadID, func(e *store.Entry, found bool) bool {
-		muted, already, mutedAt = false, false, ""
+	denied, questionOpen := false, false
+	var dropped []string
+	err = a.updateThreadState(ctx, slackChannel, threadID, func(e *store.Entry, found bool, h *heldState) (threadStateChange, error) {
+		muted, already, mutedAt, dropped = false, false, "", nil
+		denied, questionOpen = false, false
+		if found && e.Initiator != "" && e.Initiator != slackUser && !slices.Contains(e.Granted, slackUser) {
+			denied = true
+			return threadStateUnchanged, nil
+		}
+		if task := h.interrupted(time.Now()); e.MutedAt == "" && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
+			questionOpen = true
+			return threadStateUnchanged, nil
+		}
 		switch {
 		case !found || e.Initiator == "":
-			return false
+			return threadStateUnchanged, nil
 		case e.MutedAt != "":
 			already, mutedAt = true, e.MutedAt
-			return false
+		default:
+			e.MutedAt, mutedAt = ts, ts
+			muted = true
 		}
-		e.MutedAt, mutedAt = ts, ts
-		muted = true
-		return true
+		runningMessage := running
+		if e.TaskID != "" && e.Recovery[recoveryKeyMessage] != "" {
+			runningMessage = e.Recovery[recoveryKeyMessage]
+		}
+		dropped = h.dropBeforeMute(ts, runningMessage)
+		if muted {
+			return threadRecordChanged, nil
+		}
+		if len(dropped) > 0 {
+			return threadHeldChanged, nil
+		}
+		return threadStateUnchanged, nil
 	})
 	switch {
 	case err != nil:
 		a.Logger.Warn("slack: write mute failed", "thread", threadID, "error", err)
 		ephemeral(storeUnavailableNotice)
+		return true
+	case denied:
+		note(notPermittedNotice)
+		return true
+	case questionOpen:
+		ephemeral(muteQuestionOpenNotice)
 		return true
 	case !muted && !already:
 		// The conversation ended between the read and the write.
@@ -94,15 +125,11 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 		return true
 	}
 
-	// The turn is stopped and the paused task read only after the write, so a
-	// turn that ended in between has left its prompt to read here, and an
-	// approval it left is rejected all the same. Two windows stay open, both
-	// narrow: a turn that ends with a question in between leaves the thread
-	// muted beside it (the question still takes its answer, or a mention),
-	// and a click that takes the approval before dispatch does leaves "mute"
-	// to reach the agent as text, which keeps the mute.
 	stopped := a.stopThread(ctx, slackChannel, threadID)
-	task := a.peekPendingTask(slackChannel, threadID)
+	task, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
+	if err != nil {
+		a.Logger.Warn("slack: read of the thread's interrupted task failed", "thread", threadID, "error", err)
+	}
 	rejects := !stopped && task != nil && task.Prompt != nil && !task.Prompt.IsAskUser()
 	a.Logger.Info("slack: thread muted", "record", "thread_muted", "channel_id", slackChannel, "thread", threadID,
 		"user", slackUser, "already", already, "stopped_turn", stopped, "rejects_approval", rejects)
@@ -114,7 +141,10 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 	default:
 		note(muteNotice)
 	}
-	for _, sender := range a.dropParked(ctx, slackChannel, threadID, ts) {
+	if len(dropped) > 0 {
+		a.Logger.Info("slack: parked messages dropped by the mute", "thread", threadID, "senders", len(dropped))
+	}
+	for _, sender := range dropped {
 		a.tellParkedDropped(ctx, slackChannel, threadID, mutedAt, sender)
 	}
 	return !rejects
@@ -126,7 +156,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 // messages hears it once.
 func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID, mutedAt, sender string) {
 	key := sender + "\x00" + slackThreadKey(slackChannel, threadID).String() + "\x00" + mutedAt
-	if !markOnce(&a.mutedDropNoticedMu, &a.mutedDropNoticed, key, pendingTTL) {
+	if !markOnce(&a.mutedDropNoticedMu, &a.mutedDropNoticed, key, heldTTL) {
 		return
 	}
 	if err := a.apiClient().postEphemeralText(ctx, slackChannel, sender, threadID, muteParkedDroppedNotice); err != nil {
@@ -134,86 +164,36 @@ func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID,
 	}
 }
 
-// dropParked removes messages at or before cutoffTS parked in threadID for
-// consent or sign-in, from the process and from the thread's row, and messages
-// queued in its inbox but the one whose turn runs, and returns their senders,
-// each once. It runs after the mute's note, since it waits for the
-// restore of the held state first: a drop before it would leave the row's
-// messages to be read back afterwards and replayed. The row is written before
-// it returns, not in the background, so a shutdown right after the mute does
-// not leave them there. A sign-in or an Allow that took its messages before
-// the drop replays them through replayDispatch, which drops each one written
-// before the mute (droppedByMute).
-func (a *Adapter) dropParked(ctx context.Context, slackChannel, threadID, cutoffTS string) []string {
-	if ch := a.heldRestored.Load(); ch != nil {
-		select {
-		case <-*ch:
-		case <-ctx.Done():
-			a.Logger.Warn("slack: parked messages not dropped by the mute; the held state was not restored in time", "thread", threadID)
-			return nil
-		}
-	}
+// dropBeforeMute removes from h the messages written at or before cutoffTS
+// that wait in the thread: parked for consent or sign-in, or queued in its
+// inbox but running, the message of the turn in flight. It returns their
+// senders, each once, sorted.
+func (h *heldState) dropBeforeMute(cutoffTS, running string) []string {
 	senders := map[string]bool{}
-
-	a.pendingLoginMu.Lock()
-	for user, threads := range a.pendingLogin {
-		key := slackThreadKey(slackChannel, threadID)
-		remaining := slices.DeleteFunc(threads[key], func(message *pendingLoginReq) bool {
-			if tsAfter(message.msg.MessageID, cutoffTS) {
+	for _, parked := range []*parkedBySender{&h.AwaitingLink, &h.AwaitingAccess, &h.AwaitingWorkspaceAccess} {
+		for _, sender := range parked.dropBefore(cutoffTS) {
+			senders[sender] = true
+		}
+	}
+	if h.AwaitingWorkspace != nil {
+		h.AwaitingWorkspace.Messages = slices.DeleteFunc(slices.Clone(h.AwaitingWorkspace.Messages), func(message heldMessage) bool {
+			if tsAfter(message.Msg.MessageID, cutoffTS) {
 				return false
 			}
-			senders[user] = true
+			senders[message.Msg.SenderID] = true
 			return true
 		})
-		if len(remaining) == 0 {
-			delete(threads, key)
-		} else {
-			threads[key] = remaining
-		}
-		if len(threads) == 0 {
-			delete(a.pendingLogin, user)
+		if len(h.AwaitingWorkspace.Messages) == 0 {
+			h.AwaitingWorkspace = nil
 		}
 	}
-	a.pendingLoginMu.Unlock()
-
-	a.pendingAccessMu.Lock()
-	key := slackThreadKey(slackChannel, threadID)
-	for user, queue := range a.pendingAccess[key] {
-		remaining := slices.DeleteFunc(queue, func(message *pendingAccessReq) bool {
-			if tsAfter(message.msg.MessageID, cutoffTS) {
-				return false
-			}
-			senders[user] = true
-			return true
-		})
-		if len(remaining) == 0 {
-			delete(a.pendingAccess[key], user)
-		} else {
-			a.pendingAccess[key][user] = remaining
-		}
-	}
-	if len(a.pendingAccess[key]) == 0 {
-		delete(a.pendingAccess, key)
-	}
-	a.pendingAccessMu.Unlock()
-
-	running := a.queuedRunning(slackThreadKey(slackChannel, threadID))
-	queued := map[string]bool{}
-	err := a.writeHeldKeeping(ctx, slackChannel, threadID, func(m queuedMessage) bool {
+	h.Inbox = slices.DeleteFunc(slices.Clone(h.Inbox), func(m queuedMessage) bool {
 		if (running != "" && m.Msg.MessageID == running) || tsAfter(m.Msg.MessageID, cutoffTS) {
-			return true
+			return false
 		}
-		queued[m.Msg.SenderID] = true
-		return false
+		senders[m.Msg.SenderID] = true
+		return true
 	})
-	if err != nil {
-		a.Logger.Warn("slack: dropped parked messages stay in the row; a restart reads them back", "thread", threadID, "error", err)
-	}
-	maps.Copy(senders, queued)
-	if len(senders) == 0 {
-		return nil
-	}
-	a.Logger.Info("slack: parked messages dropped by the mute", "thread", threadID, "senders", len(senders))
 	return slices.Sorted(maps.Keys(senders))
 }
 
@@ -240,10 +220,11 @@ func (a *Adapter) droppedByMute(ctx context.Context, msg channels.InboundMessage
 	return true
 }
 
-// isMuteCommand reports whether msg runs as the mute command. It reads only
-// what the process holds, so the gate that asks costs no store call.
-func (a *Adapter) isMuteCommand(msg channels.InboundMessage) bool {
-	cmd := a.bareCommandFor(msg)
+// isMuteCommand reports whether msg runs as the mute command. The mute
+// command reads no row (bareCommandFor), so the gate that asks costs no store
+// call.
+func (a *Adapter) isMuteCommand(ctx context.Context, msg channels.InboundMessage) bool {
+	cmd := a.bareCommandFor(ctx, msg)
 	return cmd != nil && cmd.Name == cmdMute
 }
 

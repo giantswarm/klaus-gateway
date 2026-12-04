@@ -2306,13 +2306,64 @@ func TestNoReaction_FailedTurnFlushesBufferedContentBeforeNote(t *testing.T) {
 // threadID (channel D1, user U1) to the interactions endpoint.
 func sendInteraction(t *testing.T, srv *httptest.Server, actionID, threadID string) {
 	t.Helper()
+	sendInteractionOn(t, srv, actionID, threadID, threadID, "prompt.000")
+}
+
+// clickPosted clicks the button actionID of the last message the gateway
+// posted with one, as Slack sends it: the button's own value and the
+// message's ts.
+func clickPosted(t *testing.T, srv *httptest.Server, fake *fakeSlackAPI, actionID, threadID string) {
+	t.Helper()
+	calls := fake.pathCalls("chat.postMessage")
+	for i := len(calls) - 1; i >= 0; i-- {
+		if value, ok := blockValue(calls[i].params["blocks"], actionID); ok {
+			sendInteractionOn(t, srv, actionID, threadID, value, calls[i].ts)
+			return
+		}
+	}
+	t.Fatalf("no posted message has a %s button", actionID)
+}
+
+// blockValue finds the value of the element actionID in blocks, decoded or
+// as the JSON string a form-encoded call carries.
+func blockValue(blocks any, actionID string) (string, bool) {
+	if raw, ok := blocks.(string); ok {
+		var decoded any
+		if json.Unmarshal([]byte(raw), &decoded) != nil {
+			return "", false
+		}
+		blocks = decoded
+	}
+	switch v := blocks.(type) {
+	case []any:
+		for _, e := range v {
+			if value, ok := blockValue(e, actionID); ok {
+				return value, true
+			}
+		}
+	case map[string]any:
+		if v["action_id"] == actionID {
+			value, _ := v["value"].(string)
+			return value, true
+		}
+		for _, e := range v {
+			if value, ok := blockValue(e, actionID); ok {
+				return value, true
+			}
+		}
+	}
+	return "", false
+}
+
+func sendInteractionOn(t *testing.T, srv *httptest.Server, actionID, threadID, value, messageTS string) {
+	t.Helper()
 	inner := map[string]any{
 		"type":      "block_actions",
 		"user":      map[string]any{"id": "U1"},
 		"channel":   map[string]any{"id": "D1"},
-		"container": map[string]any{"message_ts": "prompt.000"},
+		"container": map[string]any{"message_ts": messageTS},
 		"message":   map[string]any{"thread_ts": threadID},
-		"actions":   []any{map[string]any{"action_id": actionID, "value": threadID}},
+		"actions":   []any{map[string]any{"action_id": actionID, "value": value}},
 	}
 	data, err := json.Marshal(inner)
 	require.NoError(t, err)

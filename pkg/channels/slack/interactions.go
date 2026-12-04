@@ -343,6 +343,7 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 	hv := decodeHitlValue(action.Value)
 	threadID := hv.Thread
 	act.taskID = hv.Task
+	act.requestID = hv.RequestID
 	act.sections = promptSections(payload.Message.Blocks)
 	switch act.kind {
 	case hitlChoice:
@@ -352,6 +353,7 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 		}
 		threadID = cv.Thread
 		act.taskID = cv.Task
+		act.requestID = cv.RequestID
 		act.choice = cv
 	case hitlSubmit:
 		// choices is the flat selection across every widget (used for the
@@ -370,8 +372,9 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 
 // hitlAction is a decoded Block Kit button click.
 type hitlAction struct {
-	kind   string // hitlApprove, hitlDeny, hitlChat, hitlChoice, or hitlSubmit
-	taskID string // task the clicked prompt renders; "" on legacy buttons (no check)
+	kind      string // hitlApprove, hitlDeny, hitlChat, hitlChoice, or hitlSubmit
+	taskID    string // task the clicked prompt renders; "" on legacy buttons (no check)
+	requestID string
 	// sections are the clicked prompt's text sections (the approval card's, a
 	// question's), kept when a click that decides nothing retires the prompt.
 	sections []any
@@ -404,7 +407,8 @@ func classifyAction(actionID string) (hitlAction, bool) {
 
 // handleAccessDecision resolves the initiator's Yes/No on a newcomer's request
 // to instruct the agent. On Yes the newcomer is granted (additively) and their
-// held message is replayed through dispatch; on No it is discarded. The
+// parked messages move into the thread's inbox, in one write
+// (approveThreadAccess); on No they are dropped. The
 // ephemeral prompt is updated in place via the interaction response_url.
 //
 // Only the thread initiator may decide. The prompt is ephemeral to the
@@ -433,9 +437,12 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 		return
 	}
 
-	parked := a.takePendingAccess(slackChannel, threadID, newcomerID)
-
 	if !allow {
+		parked, err := a.takeMessagesAwaitingThreadAccess(ctx, slackChannel, threadID, newcomerID, clickerID)
+		if err != nil {
+			a.respondAccessDecisionError(ctx, responseURL, threadID, newcomerID, err)
+			return
+		}
 		if err := respondURL(ctx, responseURL, threadID, "Declined."); err != nil {
 			a.Logger.Warn("slack: update access prompt (declined) failed", "thread", threadID, "error", err)
 		}
@@ -443,7 +450,7 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 		// decline is invisible to them and they wait forever.
 		noticeChannel := slackChannel
 		if noticeChannel == "" && len(parked) > 0 {
-			noticeChannel = parked[0].slackChannel
+			noticeChannel = parked[0].SlackChannel
 		}
 		if noticeChannel != "" {
 			if err := a.apiClient().postEphemeralText(ctx, noticeChannel, newcomerID, threadID, fmt.Sprintf(accessDeniedNewcomerNotice, a.slashCommand())); err != nil {
@@ -453,7 +460,19 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 		return
 	}
 
-	a.accessPolicy().Grant(ctx, slackChannel, threadID, newcomerID)
+	// The grant and the move of the newcomer's parked messages into the
+	// thread's inbox are one write; the inbox runs them under the thread's
+	// turn lock, after a turn in flight. With nothing parked (expired, or taken
+	// by another click) the grant still stands, so their next message routes
+	// without a prompt.
+	queued, err := a.approveThreadAccess(ctx, slackChannel, threadID, newcomerID, clickerID)
+	if err != nil {
+		a.respondAccessDecisionError(ctx, responseURL, threadID, newcomerID, err)
+		return
+	}
+	if queued {
+		a.kickInbox(slackChannel, threadID)
+	}
 	allowed := fmt.Sprintf("<@%s> allowed.", newcomerID)
 	if a.Workspaces.Enabled() && a.gw != nil {
 		if row, ok, err := a.gw.ThreadRecord(ctx, ChannelName, slackChannel, threadID); err == nil && ok && row.Workspace.Chosen() {
@@ -463,22 +482,17 @@ func (a *Adapter) handleAccessDecision(ctx context.Context, slackChannel, thread
 	if err := respondURL(ctx, responseURL, threadID, allowed); err != nil {
 		a.Logger.Warn("slack: update access prompt (allowed) failed", "thread", threadID, "error", err)
 	}
+}
 
-	// Nothing parked (e.g. the newcomer's messages expired or were already
-	// handled); the grant still stands, so their next message routes without a
-	// prompt.
-	//
-	// replayDispatch (not dispatch) so a thread slot held by an in-flight turn
-	// defers the replay until the slot frees instead of dropping a message with
-	// a busy notice right after the newcomer was told they are allowed. It is
-	// blocking, which keeps a multi-message queue in order; this runs on the
-	// interaction's own goroutine, so waiting here stalls nothing else.
-	for _, req := range parked {
-		if err := a.replayDispatch(ctx, req.msg, req.slackChannel); err != nil && !errors.Is(err, context.Canceled) {
-			a.Logger.Log(ctx, failureLogLevel(err), "slack: replay after access grant failed",
-				"thread", threadID, "user", newcomerID, "failure_class", channels.ClassifyFailure(err), "error", err)
-			a.postReplayFailureNote(ctx, req.slackChannel, req.msg.ThreadID, err)
-		}
+func (a *Adapter) respondAccessDecisionError(ctx context.Context, responseURL, threadID, newcomerID string, err error) {
+	text := storeUnavailableNotice
+	if errors.Is(err, errAccessDecisionExpired) {
+		text = fmt.Sprintf(accessPromptExpiredNotice, newcomerID)
+	} else {
+		a.Logger.Warn("slack: thread access decision not stored", "thread", threadID, "newcomer", newcomerID, "error", err)
+	}
+	if err := respondURL(ctx, responseURL, threadID, text); err != nil {
+		a.Logger.Warn("slack: update access prompt failed", "thread", threadID, "error", err)
 	}
 }
 
@@ -545,8 +559,15 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	// Peek without consuming: the completeness gate and the human-token gate both
 	// run before the task is taken, so an incomplete form or a failed mint leaves
 	// the pending task (and its buttons) intact. The thread lock is held, so the
-	// task cannot be consumed between this peek and takePendingTask below.
-	pending := a.peekPendingTask(slackChannel, threadID)
+	// task cannot be consumed between this peek and takeInterruptedTask below.
+	pending, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
+	if err != nil {
+		a.Logger.Warn("slack: read of the thread's interrupted task failed, the click is not answered", "thread", threadID, "error", err)
+		if perr := client.postEphemeralText(ctx, slackChannel, slackUser, threadID, answerStoreUnavailableNotice); perr != nil {
+			a.Logger.Warn("slack: post store-unavailable notice failed", "thread", threadID, "error", perr)
+		}
+		return nil
+	}
 	if pending == nil {
 		// Nothing pending: already answered, the TTL dropped it, or a restart
 		// lost it. Tidy up the buttons, and hand the session back as idle —
@@ -565,8 +586,18 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 	// never saw. Refuse the stale message and leave the pending task intact.
 	// A Chat button exists only on cards an earlier gateway version posted,
 	// whose task died with that process, so a Chat click is always stale.
-	if act.kind == hitlChat || (act.taskID != "" && act.taskID != pending.TaskID) {
+	requestID := ""
+	if pending.Prompt != nil {
+		requestID = pending.Prompt.RequestID
+	}
+	staleRequest := act.requestID != "" && act.requestID != requestID
+	staleMessage := act.requestID == "" && pending.PromptTS != "" && pending.PromptTS != messageTS
+	if act.kind == hitlChat || (act.taskID != "" && act.taskID != pending.TaskID) || staleRequest || staleMessage {
 		_ = retirePrompt(ctx, client, slackChannel, messageTS, act, promptSupersededNotice)
+		return nil
+	}
+	if act.requestID == "" && pending.Prompt != nil && pending.PromptTS == "" {
+		_ = client.postEphemeralText(ctx, slackChannel, slackUser, threadID, promptNotReadyNotice)
 		return nil
 	}
 
@@ -599,9 +630,15 @@ func (a *Adapter) handleDecision(ctx context.Context, slackChannel, threadID, me
 		return nil
 	}
 
-	// takePendingTask clears the entry atomically — if the user also typed a
-	// reply the first one wins and the other starts a fresh task.
-	task := a.takePendingTask(slackChannel, threadID)
+	// Taking the interrupted task is atomic across processes.
+	task, err := a.takeInterruptedTask(ctx, slackChannel, threadID, pending.TaskID, requestID)
+	if err != nil {
+		a.Logger.Warn("slack: take of the thread's interrupted task failed, the click is not answered", "thread", threadID, "error", err)
+		if perr := client.postEphemeralText(ctx, slackChannel, slackUser, threadID, answerStoreUnavailableNotice); perr != nil {
+			a.Logger.Warn("slack: post store-unavailable notice failed", "thread", threadID, "error", perr)
+		}
+		return nil
+	}
 	if task == nil {
 		// A concurrent reply consumed it between the peek and here.
 		_ = retirePrompt(ctx, client, slackChannel, messageTS, act, promptAnsweredNotice)

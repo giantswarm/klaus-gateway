@@ -181,7 +181,13 @@ thread to exactly one session:
    agent-manager older than 4.0.0 answered it, which drops the argument) is refused: nothing is
    sent to that Session. agent-manager's refusal of the organization (not found, its Agent
    Platform not enabled, or not ready yet) and of an Agent it cannot run is shown to the person
-   in agent-manager's own words.
+   in agent-manager's own words. So is its refusal of a start for a cause of its own that no
+   other error names (`StartRefusedError`): a caller it cannot act as, such as muster refusing
+   to bind the Session's sandbox to the person (agent-manager then deletes the Session it had
+   created), a start it cannot make or takes as invalid. That refusal stays a caller without
+   an identity for the callers that ask (`unauthenticated`), and a Slack turn fails with it as
+   `session_start` ([channels-slack.md](channels-slack.md)). A `backend_error` (a backend
+   agent-manager could not reach) is a failure classified by its text.
 
    **An organization's public Agent.** An Agent of an organization's public namespace
    (`agent-platform.giantswarm.io/space: public`; Slack and the A2A server offer it) is
@@ -227,7 +233,10 @@ thread to exactly one session:
    stripped. A message with nothing to name a conversation after — an upload with no caption —
    starts it unnamed, and a name agent-manager refuses (`invalid_request`) is dropped and the
    start retried unnamed, with the same request id and the Agent named as the refused start
-   named it, rather than failing the turn.
+   named it, rather than failing the turn. agent-manager refuses a bind muster takes as invalid
+   as `invalid_request` too, after it deleted the Session the start created: the unnamed retry
+   then meets that Session's deleted request id, and the start ends with the first refusal,
+   whose cause the thread shows (`session_start`), and with its request id recorded as spent.
 2. The session id and the agent it belongs to are persisted as fields of the thread's row in
    the routing store (`store.Entry.AgentInstanceID` and `.AgentRef`, the field keeping the
    name it is stored under; key
@@ -280,11 +289,22 @@ the binding also records the deleted Session's request id as spent, as for a sta
 agent-manager spent (`request_generations`, above): the base request id of the binding's own
 agent and workspace moves to its next generation, and the thread's next start of that agent
 takes it and gets a fresh Session, also after a gateway restart on the bolt and Valkey stores.
-Another agent of the thread keeps its request id and its session. Two cases have no such
-record, and their starts of that agent stay refused, as the agent being unavailable, so the
-person starts a new thread: a thread whose Session a gateway reset, or found deleted, before
-it recorded this (`UPGRADE.md`), and a thread silent for so long that the store dropped its row
-(twice the thread's lifetime), whose next start takes the base request id again.
+Another agent of the thread keeps its request id and its session.
+
+A Session can also be deleted where the thread keeps no record of it: agent-manager deletes
+the Session of a start it refuses after kagent created it (muster refused to bind its sandbox
+to the person, the controller mounted no toolchains), a gateway before the record reset the
+thread's Session or found it deleted (`UPGRADE.md`), the store dropped the thread's row with
+its record (twice the thread's lifetime), or the Session was deleted on another surface while
+no resume check saw it. The thread's next start then goes out under that Session's request
+id, and agent-manager refuses it (`conflict: requestId … belongs to a session that no longer
+exists`; kagent's `request_id belongs to a deleted Session` through an agent-manager older
+than 4.1.0). The gateway records that request id as spent too and starts once more under the
+next generation, in the same turn, so the turn runs on a fresh Session; the message a
+workspace prompt held, replayed after the person's choice, is such a turn. It starts once
+more only: a start whose next generation is refused the same way fails, its request id is
+recorded as spent as well, and the person's next message starts under the generation after
+it (`failure_class` `session_deleted`, [channels-slack.md](channels-slack.md)).
 
 **Shares.** A granted collaborator's turn reaches the initiator's session through a read-write
 `SessionShare` the gateway mints under the creator's token (`CreateSessionShare`, with `ttl` =
@@ -317,10 +337,14 @@ a choice widget, a form), and the message's text part is the agent's hint. The c
 answer is a `HitlDecision`; the gateway turns it into the matching response — one approval per
 requested tool (all approved or all rejected together, the reason on a rejection), or the
 positional `ask_user_response` under the request's correlation id, or a
-`url_elicitation_response` with `accept` (the person is done at the link) or `decline` — by reading the paused task
+`url_elicitation_response` with `accept` (the person consents to the interaction) or `decline`, by reading the paused task
 (`GetTask`) and building the payload against the request it is paused on. The decision travels
 as the HITL payload of a message that **carries the paused task's id**, so the task resumes in
 place and nothing is left waiting at `input-required` or `auth-required`.
+
+For URL elicitation, `accept` does not prove that the browser interaction completed. The
+MCP server checks its own state when the original request is retried and may request input
+again, as defined by [MCP URL mode elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#url-mode-elicitation-requests).
 
 Another client can answer the same task first (Backstage shows the same request). The decision
 therefore names the request it answers (`HitlDecision.RequestID`, taken from the prompt: the
@@ -329,6 +353,12 @@ reaches a task no longer paused, or paused again on another request, is refused 
 `ErrNoPendingPrompt`: nothing is sent, and the late answer cannot decide a request it never
 saw. The Slack turn then ends as `prompt_answered`, and the thread reads "This was already
 answered elsewhere, so this answer was not sent to the agent."
+
+Slack controls carry both the task ID and the HITL request ID. Task IDs remain unchanged
+across repeated interruptions. The request ID is checked before accepting a control and
+again when taking its prompt from the thread row. Legacy public controls use the recorded
+Slack message timestamp; URL elicitation continuations also check the elicitation ID when
+the server supplied one.
 
 ## A stream that breaks
 

@@ -180,6 +180,10 @@ func TestDispatch_TurnCompleteOutcomes(t *testing.T) {
 		{"start refused", &fakeGateway{Facade: newMemoryRecorder(), sendErr: fmt.Errorf("channels: start: %w", &pkga2a.AgentNotFoundError{Ref: "agents-acme/billing", Reason: "organization acme not found"})}, channels.OutcomeStartRefused, true, channels.FailureNone},
 		{"organization lookup unanswered", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.OrganizationLookupError{Ref: "agents-acme/billing", Reason: "could not be looked up", Cause: errors.New("dial tcp: connect: connection refused")}}, channels.OutcomeSendFailed, true, channels.FailurePlatform},
 		{"agent not the sender's", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.AgentNotPermittedError{Ref: "org-acme/billing", Tenant: "organization acme"}}, channels.OutcomeSendFailed, true, channels.FailurePolicy},
+		{"start refused by agent-manager", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.StartRefusedError{Reason: "binding session s-1's sandbox to you in muster failed, so the session was not started: muster did not accept the caller's token (401 Unauthorized): invalid_token",
+			Err: fmt.Errorf("%w: agent-manager: binding session s-1's sandbox …", pkga2a.ErrNoIdentity)}}, channels.OutcomeSendFailed, true, channels.FailureSessionStart},
+		{"request id of a deleted Session", &fakeGateway{Facade: newMemoryRecorder(), sendErr: fmt.Errorf("%w: %w", pkga2a.ErrRequestOfDeletedSession,
+			&pkga2a.AgentUnavailableError{Ref: "sre-agent", Reason: "request_id belongs to a deleted Session"})}, channels.OutcomeSendFailed, true, channels.FailureSessionDeleted},
 		{"prompt", &fakeGateway{Facade: newMemoryRecorder(), deltas: []channels.OutboundDelta{{Kind: channels.DeltaPrompt, Content: "approve?", TaskID: "task-1"}}}, channels.OutcomeInputRequired, false, channels.FailureNone},
 	}
 	for _, tc := range cases {
@@ -217,7 +221,7 @@ func TestDispatch_ParkedMessageLeavesNoTurnRecord(t *testing.T) {
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", a.DefaultAgent))
 
 	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", SenderID: "U1", Text: "hello"}
-	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
+	require.ErrorIs(t, a.dispatch(t.Context(), msg, "D1"), errInputMoved, "the parked message left the inbox")
 	require.Empty(t, h.findAll("record", channels.RecordTurnComplete))
 	_, outcome, _ := rec.last()
 	require.Empty(t, outcome)

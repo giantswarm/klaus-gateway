@@ -348,7 +348,10 @@ func clearBinding(key store.Key) func(e *store.Entry, found bool) bool {
 // thread's next start of that agent and workspace takes a new one, which
 // starts the agent once agent-manager takes the start. A Session deleted from
 // under the binding spent its key the same way (clearBinding), so the next
-// start gets a fresh Session. ctx carries the identity the
+// start gets a fresh Session. A start refused because its key belongs to a
+// Session deleted where the thread kept no record
+// (pkga2a.ErrRequestOfDeletedSession) spends it too, and is made once more
+// under the next one. ctx carries the identity the
 // session is started under: on a collaborator turn, its creator's. A share of
 // a session the thread leaves, on a rebind or when the conversation ended,
 // is revoked when ctx is that session's creator's.
@@ -400,9 +403,10 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 	// then asks for a session the controller does not have and starts its
 	// conversation over, empty.
 	base := SynthesizeContextID(msg.Channel, msg.ChannelID, "", msg.ThreadID, msg.AgentRef, workspace)
-	// A start an older agent-manager spent (ErrRequestSpent), and a Session
-	// deleted from under the binding (clearBinding), moved the thread's starts
-	// under base to a later generation; every other start keys by base itself.
+	// A start an older agent-manager spent, a start refused for the request id
+	// of a deleted Session (ErrRequestSpent), and a Session deleted from under
+	// the binding (clearBinding), moved the thread's starts under base to a
+	// later generation; every other start keys by base itself.
 	generation := generations[base]
 	requestID := generationRequestID(base, generation)
 	// A Session keyed to a workspace starts in it or not at all: without the
@@ -412,11 +416,27 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 	}
 	created := TurnTimerFromContext(ctx).Span(PhaseCreateSession)
 	session, err := f.Agent.StartSession(ctx, msg.AgentRef, requestID, sessionName(msg), msg.WorkspaceGrant)
+	if errors.Is(err, pkga2a.ErrRequestSpent) {
+		f.spendRequest(ctx, key, base, generation, now)
+		// A request id whose Session was deleted where the thread kept no
+		// record (agent-manager after a start it refused, a gateway before
+		// the record, a row the store dropped) is started once more under the
+		// next generation, so the turn itself gets its Session. Once only: a
+		// second refusal is spent too and returned. A Session of another
+		// Agent is not started again: the agent-manager that answered with it
+		// answers the next request id the same way.
+		if errors.Is(err, pkga2a.ErrRequestOfDeletedSession) && ctx.Err() == nil {
+			slog.Info("channels: the start's request id belongs to a deleted Session, starting under the next one",
+				"channel", msg.Channel, "channel_id", msg.ChannelID, "thread", msg.ThreadID, "agent", msg.AgentRef, "generation", generation+1)
+			generation++
+			session, err = f.Agent.StartSession(ctx, msg.AgentRef, generationRequestID(base, generation), sessionName(msg), msg.WorkspaceGrant)
+			if errors.Is(err, pkga2a.ErrRequestSpent) {
+				f.spendRequest(ctx, key, base, generation, now)
+			}
+		}
+	}
 	created()
 	if err != nil {
-		if errors.Is(err, pkga2a.ErrRequestSpent) {
-			f.spendRequest(ctx, key, base, generation, now)
-		}
 		return "", err
 	}
 	var left *store.Share
@@ -464,7 +484,8 @@ func (f *Facade) sessionFor(ctx context.Context, msg InboundMessage) (string, er
 
 // spendRequest records on key's thread that the start of generation under
 // base spent its request id: agent-manager answered it with a Session of
-// another Agent, and the controller keeps the request id for that Session. The
+// another Agent, and the controller keeps the request id for that Session, or
+// refused it because it belongs to a deleted Session. The
 // thread's next start under base then takes the generation after it; a
 // later generation already recorded (a concurrent refusal, a store that ran
 // the update twice) stays. The write is detached from the turn's

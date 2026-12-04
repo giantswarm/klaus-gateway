@@ -93,15 +93,27 @@ var (
 	// of a start, so StartSession goes again unnamed.
 	ErrInvalidSessionName = errors.New("a2a: session start refused as invalid")
 
-	// ErrRequestSpent is returned by a SessionStarter whose start was answered
-	// with a Session of another Agent than the one it named: an agent-manager
-	// older than v4.2.0-rc.2 drops public and starts the organization's own
-	// Agent of that name, and one older than 4.0.0 drops organization and
-	// starts the Agent of that name in its default namespace. The controller
-	// keeps the start's request id for that Session and refuses it for any
-	// other Agent, so the conversation's next start names a new one. It wraps
-	// the refusal the start ends with (for public, an AgentUnavailableError).
-	ErrRequestSpent = errors.New("a2a: the start's request id now names a Session of another agent")
+	// ErrRequestSpent is returned by a SessionStarter whose start spent its
+	// request id: the conversation's next start names a new one. The start
+	// was answered with a Session of another Agent than the one it named (an
+	// agent-manager older than v4.2.0-rc.2 drops public and starts the
+	// organization's own Agent of that name, and one older than 4.0.0 drops
+	// organization and starts the Agent of that name in its default
+	// namespace), and the controller keeps the request id for that Session
+	// and refuses it for any other Agent; or the request id belongs to a
+	// Session deleted since (ErrRequestOfDeletedSession). It wraps the
+	// refusal the start ends with (for public, an AgentUnavailableError).
+	ErrRequestSpent = errors.New("a2a: the start's request id is spent")
+
+	// ErrRequestOfDeletedSession is returned by a SessionStarter whose start
+	// was refused because its request id belongs to a Session deleted since:
+	// agent-manager's conflict "requestId … belongs to a session that no
+	// longer exists", kagent's "request_id belongs to a deleted Session"
+	// through an older one. kagent keeps the request id of a Session deleted
+	// on request, whoever deleted it (agent-manager after a start it refused,
+	// a reset, another surface), and nothing releases it. It is
+	// ErrRequestSpent, and wraps the refusal as an AgentUnavailableError.
+	ErrRequestOfDeletedSession = fmt.Errorf("%w: it belongs to a deleted Session", ErrRequestSpent)
 
 	// ErrNoStarter is returned by StartSession on a Client configured without
 	// a SessionStarter: the gateway starts a Session only through
@@ -187,6 +199,24 @@ func (e *AgentNotFoundError) Error() string {
 }
 
 func (e *AgentNotFoundError) Is(target error) bool { return target == ErrAgentUnknown }
+
+// StartRefusedError is agent-manager's refusal of a Session start for a
+// cause it names that no other error here does: a caller it cannot act as
+// (muster refused to bind the Session's sandbox to the person, and
+// agent-manager deleted the Session it had created), a start it takes as
+// invalid, a start it cannot make (the controller mounts no toolchains). A
+// retry does not get past it while the cause lasts. Reason is
+// agent-manager's own sentence. Err is the error the refusal also is
+// (ErrNoIdentity for a caller it cannot act as, ErrInvalidSessionName for an
+// invalid start), whose text it keeps.
+type StartRefusedError struct {
+	Reason string
+	Err    error
+}
+
+func (e *StartRefusedError) Error() string { return e.Err.Error() }
+
+func (e *StartRefusedError) Unwrap() error { return e.Err }
 
 // OrganizationLookupError refuses the Session start of an Agent outside the
 // installation's platform namespace before anything is started: agent-manager's
@@ -293,8 +323,10 @@ type OrganizationNames interface {
 // same target. Their refusals are the errors a channel renders:
 // AgentUnavailableError, ErrNoIdentity, ErrAgentUnknown,
 // ErrInvalidSessionName, OrganizationLookupError, and ErrAgentNotPermitted
-// for a caller the controller refuses the Agent to. A refusal that is also
-// ErrRequestSpent started a Session of another Agent under requestID.
+// for a caller the controller refuses the Agent to; a StartRefusedError
+// carries agent-manager's cause. A refusal that is also ErrRequestSpent
+// spent requestID: it started a Session of another Agent under it, or it
+// belongs to a deleted Session (ErrRequestOfDeletedSession).
 // *agentmanager.Starter satisfies it.
 type SessionStarter interface {
 	Target(ctx context.Context, bearer, namespace, name string) (SessionTarget, error)

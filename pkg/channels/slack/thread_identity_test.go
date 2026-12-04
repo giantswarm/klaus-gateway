@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
-	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 func TestThreadIdentity_IndependentTurnsAndStops(t *testing.T) {
@@ -44,37 +43,46 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 	const thread = "100.000"
 	for _, channel := range []string{"C1", "C2"} {
 		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, SenderID: "U1", Text: "input-" + channel}
-		adapter.storePendingTask(thread, &pendingTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
-		adapter.storeWorkspacePrompt(thread, &workspacePrompt{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}})
-		adapter.parkPendingLogin("U1", &pendingLoginReq{msg: message, slackChannel: channel})
-		adapter.storePendingAccess(thread, "U2", &pendingAccessReq{msg: message, slackChannel: channel})
-		adapter.holdForWorkspaceConnect(message, channel, "U1")
+		storeTask(t, adapter, thread, &interruptedTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
+		require.NoError(t, adapter.openWorkspacePrompt(t.Context(), thread, &workspacePrompt{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}}))
+		_, err := adapter.parkForAccountLink(t.Context(), message, channel, "U1")
+		require.NoError(t, err)
+		_, err = adapter.parkUntilAllowed(t.Context(), message, channel, "U2")
+		require.NoError(t, err)
+		_, err = adapter.parkForWorkspaceAccess(t.Context(), message, channel, "U1")
+		require.NoError(t, err)
 	}
 	for _, channel := range []string{"C1", "C2"} {
-		require.NoError(t, adapter.writeHeld(t.Context(), channel, thread))
 		entry, found, err := adapter.gw.ThreadRecord(t.Context(), ChannelName, channel, thread)
 		require.NoError(t, err)
 		require.True(t, found)
 		var held heldState
 		require.NoError(t, json.Unmarshal(entry.Held, &held))
-		require.Equal(t, "task-"+channel, held.Pending.Task.TaskID)
-		require.Equal(t, "input-"+channel, held.Login["U1"][0].Msg.Text)
-		require.Equal(t, "input-"+channel, held.Access["U2"][0].Msg.Text)
-		require.Equal(t, channel, held.Workspace.SlackChannel)
-		require.Equal(t, channel, held.WorkspaceConnect["U1"][0].SlackChannel)
+		require.Equal(t, "task-"+channel, held.Interrupted.Task.TaskID)
+		require.Equal(t, "input-"+channel, held.AwaitingLink["U1"][0].Msg.Text)
+		require.Equal(t, "input-"+channel, held.AwaitingAccess["U2"][0].Msg.Text)
+		require.Equal(t, channel, held.AwaitingWorkspace.SlackChannel)
+		require.Equal(t, channel, held.AwaitingWorkspaceAccess["U1"][0].SlackChannel)
 	}
-	require.Equal(t, "task-C1", adapter.takePendingTask("C1", thread).TaskID)
-	require.True(t, adapter.hasPendingTask("C2", thread))
-	require.Len(t, adapter.takePendingAccess("C1", thread, "U2"), 1)
-	require.Len(t, adapter.takePendingAccess("C2", thread, "U2"), 1)
-	require.Len(t, adapter.takePendingLogin("U1"), 2)
-	require.Len(t, adapter.takeWorkspaceConnectHeld("C1", thread, "U1"), 1)
-	require.Len(t, adapter.takeWorkspaceConnectHeld("C2", thread, "U1"), 1)
-	first := adapter.openWorkspacePrompt("C1", thread)
+	require.Equal(t, "task-C1", takeTask(t, adapter, "C1", thread).TaskID)
+	require.True(t, adapter.hasInterruptedTask(t.Context(), "C2", thread))
+	for _, channel := range []string{"C1", "C2"} {
+		access, err := adapter.takeMessagesAwaitingThreadAccess(t.Context(), channel, thread, "U2", "")
+		require.NoError(t, err)
+		require.Len(t, access, 1)
+		held, err := adapter.takeWorkspaceAccessMessages(t.Context(), channel, thread, "U1")
+		require.NoError(t, err)
+		require.Len(t, held, 1)
+	}
+	first, err := adapter.peekWorkspacePrompt(t.Context(), "C1", thread)
+	require.NoError(t, err)
 	require.NotNil(t, first)
-	_, taken := adapter.takeWorkspacePrompt(thread, first)
+	_, taken, err := adapter.takeWorkspacePrompt(t.Context(), thread, first)
+	require.NoError(t, err)
 	require.True(t, taken)
-	require.NotNil(t, adapter.openWorkspacePrompt("C2", thread))
+	second, err := adapter.peekWorkspacePrompt(t.Context(), "C2", thread)
+	require.NoError(t, err)
+	require.NotNil(t, second)
 }
 
 func TestThreadIdentity_PromptAnchorsAndSessionConnectsAreIndependent(t *testing.T) {
@@ -122,32 +130,4 @@ func TestThreadIdentity_UsageTitlesAndToolLogsAreIndependent(t *testing.T) {
 	var state inspectViewState
 	require.NoError(t, json.Unmarshal([]byte(view[bkPrivateMetadata].(string)), &state))
 	require.Equal(t, "C2", state.Channel)
-}
-
-func TestThreadIdentity_RestorationDiscardsForeignState(t *testing.T) {
-	adapter, _ := newTestAdapter(t)
-	const thread = "100.000"
-	message := channels.InboundMessage{Channel: ChannelName, ChannelID: "C2", ThreadID: thread, SenderID: "U1", Text: "foreign input"}
-	held := heldMessageOf(message, "C2", time.Now())
-	state := heldState{
-		Login:            map[string][]heldMessage{"U1": {held}},
-		Access:           map[string][]heldMessage{"U1": {held}},
-		Pending:          &heldTask{Task: pendingTask{TaskID: "foreign-task", Channel: "C2", ChannelID: "C2"}, StoredAt: time.Now()},
-		Workspace:        &workspacePrompt{SlackChannel: "C2", StoredAt: time.Now(), Messages: []heldMessage{held}},
-		WorkspaceConnect: map[string][]heldMessage{"U1": {held}},
-	}
-	raw, err := state.marshal()
-	require.NoError(t, err)
-	require.NoError(t, adapter.gw.UpdateThreadRecord(t.Context(), ChannelName, "C1", thread, func(entry *store.Entry, _ bool) bool {
-		entry.AgentRef, entry.Held = "worker", raw
-		return true
-	}))
-	adapter.Open()
-	select {
-	case <-*adapter.heldRestored.Load():
-	case <-time.After(flowWait):
-		t.Fatal("held state was not restored")
-	}
-	require.True(t, adapter.heldSnapshot("C1", thread).empty())
-	require.True(t, adapter.heldSnapshot("C2", thread).empty())
 }

@@ -368,7 +368,7 @@ func TestPostApprovalPrompt_EscapesMrkdwn(t *testing.T) {
 	defer srv.Close()
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
-	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", approvalCard(nil, "run <!channel> now?"), "U1")
+	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", "", approvalCard(nil, "run <!channel> now?"), "U1")
 	require.NoError(t, err)
 	raw, _ := body.Load().(string)
 	var payload struct {
@@ -474,7 +474,7 @@ func TestPostChoiceWidgetPrompt_EscapesQuestion(t *testing.T) {
 	defer srv.Close()
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
-	_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "notify <!here>?", []string{"yes", "no"}, false)
+	_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "", "notify <!here>?", []string{"yes", "no"}, false)
 	require.NoError(t, err)
 	raw, _ := body.Load().(string)
 	var payload struct {
@@ -534,7 +534,7 @@ func TestPostChoiceWidgetPrompt_SingleUsesRadioMultiUsesCheckbox(t *testing.T) {
 
 			client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
 			choices := []string{"alpha", "beta", "gamma"}
-			_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "pick", choices, tc.multiple)
+			_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "", "pick", choices, tc.multiple)
 			require.NoError(t, err)
 
 			p := decodeChoicePayload(t, body.Load().(string))
@@ -582,7 +582,7 @@ func TestPostChoiceFormPrompt_PerQuestionBlocks(t *testing.T) {
 		{Question: "Database?", Choices: []string{"PostgreSQL", "MySQL"}},
 		{Question: "Features?", Multiple: true, Choices: []string{"Auth", "Logging", "Caching"}},
 	}
-	_, err := client.postChoiceFormPrompt(t.Context(), "C1", "T1", "task-1", questions)
+	_, err := client.postChoiceFormPrompt(t.Context(), "C1", "T1", "task-1", "", questions)
 	require.NoError(t, err)
 
 	p := decodeChoicePayload(t, body.Load().(string))
@@ -634,7 +634,7 @@ func TestPostChoiceFormPrompt_FreeTextQuestionIsTextInput(t *testing.T) {
 		{Question: "Which do you like best?", Choices: []string{"Option A", "Option B"}},
 		{Question: "Anything else?"},
 	}
-	_, err := client.postChoiceFormPrompt(t.Context(), "C1", "T1", "task-1", questions)
+	_, err := client.postChoiceFormPrompt(t.Context(), "C1", "T1", "task-1", "", questions)
 	require.NoError(t, err)
 
 	var p struct {
@@ -679,7 +679,7 @@ func TestPostChoiceWidgetPrompt_TruncatesOversizedQuestion(t *testing.T) {
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
 	oversized := strings.Repeat("q", 5000)
-	_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", oversized, []string{"yes"}, false)
+	_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "", oversized, []string{"yes"}, false)
 	require.NoError(t, err)
 
 	raw, _ := body.Load().(string)
@@ -705,7 +705,7 @@ func TestPostChoiceSectionPrompt_DoesNotTruncateLongChoice(t *testing.T) {
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
 	long := strings.Repeat("a", choiceLabelWidgetMax+50) // > 75 runes, < 3000
-	_, err := client.postChoiceSectionPrompt(t.Context(), "C1", "T1", "task-1", "pick", []string{long, "short"}, false)
+	_, err := client.postChoiceSectionPrompt(t.Context(), "C1", "T1", "task-1", "", "pick", []string{long, "short"}, false)
 	require.NoError(t, err)
 
 	p := decodeChoicePayload(t, body.Load().(string))
@@ -746,7 +746,7 @@ func TestPostApprovalPrompt_TruncatesOversizedSection(t *testing.T) {
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
 	oversized := strings.Repeat("日", 5000)
-	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", approvalCard(nil, oversized), "U1")
+	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", "", approvalCard(nil, oversized), "U1")
 	require.NoError(t, err)
 
 	raw, _ := body.Load().(string)
@@ -822,7 +822,7 @@ func TestPostJSON_IdentityDoesNotMutateCallerBody(t *testing.T) {
 		"the caller's body map must stay unmodified")
 }
 
-// musterCallToolResult is a call_tool result as muster (≥ 5.36.0) returns it:
+// musterCallToolResult is a call_tool result as muster returns it:
 // the envelope, serialized into the result's leading text item, ending with
 // the tool muster dispatched.
 func musterCallToolResult(t *testing.T, dispatched map[string]any, innerText string) map[string]any {
@@ -856,16 +856,16 @@ func TestEffectiveToolName(t *testing.T) {
 				"isError": false, "content": []any{}, "tool": map[string]any{"name": "x_kubernetes_get", "server": "kubernetes"},
 			})},
 		}, "x_kubernetes_get"},
-		{"legacy result metadata", &channels.ToolActivity{
+		{"legacy result metadata ignored", &channels.ToolActivity{
 			Name: musterCallToolMetaTool, Response: map[string]any{
-				"_meta": map[string]any{legacyMusterDispatchedToolMetaKey: map[string]any{"name": "x_legacy_read"}},
+				"_meta": map[string]any{"muster.giantswarm.io/tool": map[string]any{"name": "x_legacy_read"}},
 			},
-		}, "x_legacy_read"},
+		}, musterCallToolMetaTool},
 		{"canonical metadata takes precedence", &channels.ToolActivity{
 			Name: musterCallToolMetaTool, Response: map[string]any{
 				"_meta": map[string]any{
-					musterDispatchedToolMetaKey:       map[string]any{"name": "x_current_read"},
-					legacyMusterDispatchedToolMetaKey: map[string]any{"name": "x_legacy_read"},
+					musterDispatchedToolMetaKey: map[string]any{"name": "x_current_read"},
+					"muster.giantswarm.io/tool": map[string]any{"name": "x_legacy_read"},
 				},
 			},
 		}, "x_current_read"},

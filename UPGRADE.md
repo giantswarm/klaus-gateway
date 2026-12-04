@@ -9,7 +9,25 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next: a Slack thread's turn is held through a lock on Valkey
+## Next - Slack prompt request binding
+
+Approval and question controls identify the exact HITL request, including repeated
+interruptions of one A2A task. Older public controls are accepted only from their recorded
+Slack message. An older URL elicitation's **Not now** control may be rejected because it
+cannot identify its request; reply `Not now` in the thread or use a newly posted prompt.
+
+## 4.22.1 - canonical Muster metadata keys
+
+Run Muster 5.68.1 or later, or 6.0.0-rc.25 or later on the 6.0 candidate line.
+The gateway reads tool identity from `io.giantswarm.muster/tool` only.
+
+## 4.22.0 - Muster metadata keys
+
+The gateway accepts both `io.giantswarm.muster/tool` and the legacy
+`muster.giantswarm.io/tool` key when identifying a dispatched tool. Upgrade the
+gateway before deploying a Muster release that emits the canonical prefix.
+
+## 4.22.0 - a Slack thread's turn is held through a lock on Valkey
 
 On the `valkey` routing store, a Slack thread's turn now takes a lock under
 `klaus-gateway:lock:` (the routing prefix with `route:` swapped for `lock`), held for 5 s and
@@ -30,7 +48,7 @@ exactly-once Slack delivery. Keep pod clocks synchronized and the Valkey lock ke
 The shared `secret` account-link store and the remaining prompt-state work are required
 before lifting the chart's replica limit.
 
-## Next: Slack events are deduplicated in the routing store
+## 4.22.0 - Slack events are deduplicated in the routing store
 
 The Slack adapter now keeps the event ids and message timestamps it deduplicates on in the
 routing store instead of in process memory, so a gateway process sharing a `valkey` store with
@@ -43,7 +61,7 @@ On `bolt` the keys go into a new `dedup` bucket. Deduplication is best effort du
 outages and crashes; acceptance does not guarantee a command executed after acknowledgement.
 Nothing needs to be done; the chart still runs the Slack adapter as one replica.
 
-## Next — a Slack thread starts a fresh Session after its Session was deleted
+## 4.22.0 - a Slack thread starts a fresh Session after its Session was deleted
 
 When the gateway resets a thread's Session (the recovery from a corrupt history) or finds it
 deleted from another surface, the thread's next turn now starts a fresh Session. Before, kagent
@@ -53,10 +71,26 @@ deleted Session's request id as spent in the thread's routing row (`request_gene
 the thread's next start of that agent takes a new request id. Every other agent of the thread
 keeps its request id and its Session.
 
-- A thread whose Session an older gateway reset, or found deleted, has no such record: its
-  starts of that agent stay refused. The person starts a new thread.
+- A thread whose Session an older gateway reset, or found deleted, has no such record. Its
+  next start meets kagent's refusal, and the gateway then records the request id as spent and
+  starts once more under a new one (below).
 
-## Next — a Slack thread starts the public agent after agent-manager's upgrade
+## 4.22.0 - a Slack thread starts again after a Session deleted without a record
+
+A start whose request id belongs to a Session deleted where the thread keeps no record of it
+now records that request id as spent and starts once more, in the same turn, under a new one.
+This covers the Session agent-manager deletes after a start it refused (muster refused to bind
+its sandbox to the person), so the message a workspace prompt held runs once the person
+chooses, a thread an older gateway reset, and a thread whose row the store dropped after
+twice `--thread-ttl`. Before, every later start of that agent in the thread failed.
+
+`klaus_gateway_turn_total` and the `turn_complete` record have two new `failure_class` values
+for turns that were `unknown` before: `session_start` (agent-manager refused to start the
+Session for a cause it names, which the thread now shows instead of "Send the message again
+to retry") and `session_deleted` (the start under the new request id was refused the same
+way; the person's next message starts under another one). Nothing needs to be done.
+
+## 4.22.0 - a Slack thread starts the public agent after agent-manager's upgrade
 
 When an agent-manager older than v4.2.0-rc.2 answers a public agent's start in a Slack thread
 with a Session of the organization's own agent of that name, the gateway still refuses it and

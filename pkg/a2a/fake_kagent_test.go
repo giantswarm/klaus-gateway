@@ -81,6 +81,11 @@ type fakeKagent struct {
 	// organization name -> namespace. Unset, list_organizations is not behind
 	// muster, so only an Agent of kagent starts.
 	organizations map[string]string
+	// bindRefusal, when set, is the fake agent-manager's answer to every
+	// start whose Session the controller created: muster refused the bind of
+	// its sandbox to the person, so agent-manager deletes the Session again
+	// and refuses the start. %s is the Session's id.
+	bindRefusal string
 
 	serverOpts []grpc.ServerOption // the controller's gRPC options (size limits)
 	clientOpts []grpc.DialOption   // the client connection's extra options
@@ -560,7 +565,11 @@ func (f *fakeKagent) CreateSession(ctx context.Context, req *apiv1alpha1.CreateS
 	}
 	key := who + "|" + req.GetRequestId()
 	if id, ok := f.byRequest[key]; ok {
-		existing := f.sessions[id]
+		existing, live := f.sessions[id]
+		if !live {
+			// kagent keeps the request id of a Session deleted on request.
+			return nil, status.Error(codes.FailedPrecondition, "request_id belongs to a deleted Session")
+		}
 		if existing.GetAgent().GetName() != req.GetAgent().GetName() {
 			return nil, status.Error(codes.AlreadyExists, "request_id was already used for a different Session")
 		}
