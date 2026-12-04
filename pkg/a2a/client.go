@@ -667,10 +667,8 @@ func (c *Client) resumeIfSuspended(ctx context.Context, sessionID string, refusa
 	return true
 }
 
-// Subscribe attaches to a task the Session is already running and yields its
-// events from here on: a task that has since quiesced arrives whole, as its
-// one and only event. This is how a restarted gateway picks up the turns its
-// predecessor left running.
+// Subscribe yields updates for a nonterminal task. A terminal task is read
+// with GetTask; SubscribeToTask may refuse it with ErrUnsupportedOperation.
 func (c *Client) Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Seq2[a2apkg.Event, error] {
 	return func(yield func(a2apkg.Event, error) bool) {
 		callCtx, err := c.a2aCtx(ctx)
@@ -762,7 +760,7 @@ func (c *Client) AgentCard(ctx context.Context) (*a2apkg.AgentCard, error) {
 	return card, nil
 }
 
-// CancelTask cancels a running task server-side and returns its final state.
+// CancelTask requests server-side cancellation and returns the updated task.
 func (c *Client) CancelTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
 	callCtx, err := c.a2aCtx(ctx)
 	if err != nil {

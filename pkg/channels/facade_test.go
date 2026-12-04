@@ -1192,11 +1192,11 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 
 	t.Run("artifacts", func(t *testing.T) {
 		agent := newFakeAgent()
-		agent.subscribeEvents = []a2apkg.Event{&a2apkg.Task{
+		agent.tasks["task-7"] = &a2apkg.Task{
 			ID: "task-7", ContextID: "ctx-1",
 			Status:    a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 			Artifacts: []*a2apkg.Artifact{{ID: "a1", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("the answer")}}},
-		}}
+		}
 		f, routes := seed(t, agent)
 
 		turns, err := f.InFlightTurns(t.Context(), "slack")
@@ -1223,8 +1223,9 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		require.NoError(t, f.CompleteDelivery(t.Context(), msg, turn.TaskID))
 
 		agent.mu.Lock()
-		require.Equal(t, []a2apkg.TaskID{"task-7"}, agent.subscribed)
-		require.Equal(t, []string{"kagent/worker"}, agent.subscribedOn, "the resubscription is addressed to the thread's agent")
+		require.Empty(t, agent.subscribed, "terminal tasks are read rather than subscribed to")
+		require.Equal(t, []a2apkg.TaskID{"task-7"}, agent.gotTasks)
+		require.Equal(t, []string{msg.BearerToken}, agent.readAs)
 		agent.mu.Unlock()
 		entry, ok, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
@@ -1239,11 +1240,11 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 
 	t.Run("history fallback", func(t *testing.T) {
 		agent := newFakeAgent()
-		agent.subscribeEvents = []a2apkg.Event{&a2apkg.Task{
+		agent.tasks["task-7"] = &a2apkg.Task{
 			ID: "task-7", ContextID: "ctx-1",
 			Status:  a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 			History: []*a2apkg.Message{a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("q")), a2apkg.NewMessage(a2apkg.MessageRoleAgent, a2apkg.NewTextPart("from history"))},
-		}}
+		}
 		f, _ := seed(t, agent)
 		msg := slackMsg("")
 		ch, err := f.ResumeTurn(t.Context(), msg, "task-7")
@@ -1270,6 +1271,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 				{ID: "a2", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("Here's the full picture.")}},
 			},
 		}
+		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
 		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
@@ -1295,6 +1297,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 			ID: "task-7", ContextID: "ctx-1", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 			Artifacts: []*a2apkg.Artifact{{ID: "a1", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("13 is considered unlucky by the superstitious.")}}},
 		}
+		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
 		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
@@ -1314,7 +1317,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		require.True(t, deltas[len(deltas)-1].Done)
 		agent.mu.Lock()
 		defer agent.mu.Unlock()
-		require.Equal(t, []a2apkg.TaskID{"task-7"}, agent.gotTasks, "the answer is read back once the task completed")
+		require.Equal(t, []a2apkg.TaskID{"task-7", "task-7"}, agent.gotTasks, "recovery reads the task before subscribing and after completion")
 	})
 
 	// The calls made before the resubscription are in the snapshot only; the
@@ -1339,6 +1342,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 			ID: "task-7", ContextID: "ctx-1", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 			Artifacts: []*a2apkg.Artifact{before, streamed},
 		}
+		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
 		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
@@ -1370,6 +1374,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 
 	t.Run("transient failure keeps the record", func(t *testing.T) {
 		agent := newFakeAgent()
+		agent.tasks["task-7"] = &a2apkg.Task{ID: "task-7", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateWorking}}
 		agent.subscribeErr = errors.New("controller unavailable")
 		f, routes := seed(t, agent)
 		_, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")

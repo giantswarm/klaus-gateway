@@ -982,9 +982,11 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   working reaction is cleared, the reply's stream is closed where it stands, and the task is
   **left running** at the controller. On Valkey the process releases the thread's turn lock, and
   any process that finds the turn recorded with no holder (every 15 s, or the thread's next reply)
-  takes the lock and delivers it. The new gateway process resubscribes to it on start (A2A
-  `SubscribeToTask` on the thread's Session, under the same user's freshly minted
-  token) and streams what is left into the thread, with the working reaction back on the
+  takes the lock and delivers it. The new gateway process reads it with A2A `GetTask`,
+  delivers a finished or waiting task's snapshot, or uses `SubscribeToTask` while it works.
+  If it completes between the read and the subscription, the gateway reads it again.
+  Those calls use the same user's freshly minted token and deliver what is left into the thread,
+  with the working reaction back on the
   original message while it does. The answer text arrives whole when the task completes (the
   resubscription does not replay what streamed before it), so the process continues the
   reply where its predecessor left it rather than repeating it: the thread's row records, as

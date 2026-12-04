@@ -61,8 +61,8 @@ type Gateway interface {
 	// InFlightTurn is the one on msg's thread, if any.
 	InFlightTurns(ctx context.Context, channel string) ([]InFlightTurn, error)
 	InFlightTurn(ctx context.Context, msg InboundMessage) (InFlightTurn, bool, error)
-	// ResumeTurn resubscribes to taskID on msg's thread and streams its remaining
-	// result, including a completed task's reply. CompleteDelivery acknowledges rendering.
+	// ResumeTurn reads taskID on msg's thread and subscribes if it is still working,
+	// yielding its remaining result. CompleteDelivery acknowledges rendering.
 	ResumeTurn(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error)
 	// CancelTurn cancels taskID, a turn on msg's thread that another process
 	// streams, under msg's identity: that process sees the task end.
@@ -119,7 +119,9 @@ type InboundMessage struct {
 	// the user is asking. It is never thread state: only the turn that opens a
 	// conversation, or the turn that ends a mute, carries it.
 	Context string
-	// Subject is the authenticated user's OAuth `sub` when available.
+	// Subject identifies the sender within the channel. Slack supplies its user
+	// ID, then resolves it to an email for attribution when possible. The
+	// authenticated identity comes from BearerToken's claims.
 	Subject string
 	// BearerToken is the person's token (the Slack user's Dex id_token),
 	// forwarded on the A2A request so kagent sees the end-user identity. A turn

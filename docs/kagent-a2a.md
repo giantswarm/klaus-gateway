@@ -375,6 +375,8 @@ A task paused on a prompt is resolved by a rejection rather than canceled.
 
 Losing the local turn lock closes this process's subscription and preserves its delivery
 record. It does not cancel the A2A task: [task and stream lifetimes are independent](https://a2a-protocol.org/latest/specification/#352-streaming-event-delivery).
+Recovery uses `GetTask` for finished or waiting tasks and `SubscribeToTask` for active work;
+a task that finishes between those calls is read again after the subscription refusal.
 `CompleteDelivery` is gateway bookkeeping after rendering, not an A2A operation or task state.
 
 ## Configuration

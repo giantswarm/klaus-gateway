@@ -29,13 +29,12 @@ import (
 type AgentClient interface {
 	// Stream sends msg to the session and yields the task's events.
 	Stream(ctx context.Context, sessionID string, msg *a2apkg.Message) iter.Seq2[a2apkg.Event, error]
-	// Subscribe attaches to a task already running on the agent's session and
-	// yields its events; a task that has quiesced arrives whole, as the only
-	// event.
+	// Subscribe yields updates for a nonterminal task. Terminal tasks must be
+	// read with GetTask instead.
 	Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Seq2[a2apkg.Event, error]
 	// GetTask returns one task of the agent's session.
 	GetTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error)
-	// CancelTask cancels a running task server-side.
+	// CancelTask requests cancellation and returns the task's updated state.
 	CancelTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error)
 	// StartSession starts (idempotently per requestID) the session for a
 	// conversation with agentRef, named name, through agent-manager's
@@ -612,9 +611,9 @@ func inFlightTurn(key store.Key, entry store.Entry) InFlightTurn {
 	}
 }
 
-// ResumeTurn resubscribes to taskID on msg's thread and streams its remaining
-// result as OutboundDeltas under msg's identity. The delivery record stays until
-// CompleteDelivery acknowledges rendering or a persisted pending prompt. A task
+// ResumeTurn reads taskID on msg's thread and subscribes if it is still working,
+// yielding its remaining result as OutboundDeltas under msg's identity. The delivery
+// record stays until CompleteDelivery acknowledges rendering or a persisted pending prompt. A task
 // the controller no longer knows has no result to deliver, so its record is cleared;
 // other subscription failures keep the record for a later attempt.
 func (f *Facade) ResumeTurn(ctx context.Context, msg InboundMessage, taskID string) (<-chan OutboundDelta, error) {
@@ -623,7 +622,24 @@ func (f *Facade) ResumeTurn(ctx context.Context, msg InboundMessage, taskID stri
 		return nil, err
 	}
 	id := a2apkg.TaskID(taskID)
-	out, err := f.streamTask(ctx, key, sessionID, id, nil, nil, f.Agent.Subscribe(ctx, id))
+	events := func(yield func(a2apkg.Event, error) bool) {
+		event, next, stop, err := f.pickUpOnce(ctx, id)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		defer stop()
+		if !yield(event, nil) {
+			return
+		}
+		for {
+			event, err, more := next()
+			if !more || !yield(event, err) {
+				return
+			}
+		}
+	}
+	out, err := f.streamTask(ctx, key, sessionID, id, nil, nil, events)
 	if err != nil {
 		if errors.Is(err, a2apkg.ErrTaskNotFound) || pkga2a.IsNotFound(err) {
 			f.forgetTask(ctx, key, id)
