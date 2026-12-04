@@ -218,7 +218,7 @@ func TestDedupPendingDuplicateHasBoundedWait(t *testing.T) {
 		first, second := newInboundDedup(adapter), newInboundDedup(adapter)
 		_, err := first.reserve(t.Context(), "event")
 		require.NoError(t, err)
-		ctx, cancel := context.WithTimeout(t.Context(), inboundTimeout)
+		ctx, cancel := context.WithTimeout(t.Context(), inboundPreparationTimeout)
 		defer cancel()
 		_, err = second.reserve(ctx, "event")
 		require.ErrorIs(t, err, context.DeadlineExceeded)

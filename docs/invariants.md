@@ -156,7 +156,7 @@ or `helm/`. Add a line when a review finds a new one.
   as it is: the inbox is written before Slack is answered, also before the start-up restore has
   read the row back (#528).
 - **Delivery deduplication records acceptance, not execution.** The `event_id` and the
-  message's (channel, ts) are reserved as `store.DedupRecord` entries for 4 s. Successful
+  message's (channel, ts) are reserved as `store.DedupRecord` entries for 5 s. Successful
   preparation before acknowledgement sets `Accepted` and retains the keys for two hours,
   covering Slack's [default delivery window](https://docs.slack.dev/apis/events-api/#delayed-events-retry).
   Delayed Events is not enabled by the app manifest; enabling that optional Slack setting
