@@ -10,14 +10,19 @@ import (
 )
 
 const (
-	// inboundTimeout bounds preparation before Slack is acknowledged.
-	inboundTimeout = 2500 * time.Millisecond
-	// dedupFinishTimeout leaves the outcome write within Slack's 3 s acknowledgement budget.
+	// inboundPreparationTimeout bounds preparation before Slack is acknowledged. With
+	// dedupFinishTimeout it leaves half a second of Slack's 3 s
+	// acknowledgement budget to the network and the response.
+	inboundPreparationTimeout = 2000 * time.Millisecond
+	// dedupFinishTimeout bounds the write of a delivery's outcome after
+	// preparation.
 	dedupFinishTimeout = 500 * time.Millisecond
 	// reservationTTL bounds how long a crashed delivery blocks its retry.
-	reservationTTL = 2 * inboundTimeout
+	reservationTTL = 5 * time.Second
 	// acceptedTTL covers Slack's default two-hour delivery window.
-	acceptedTTL       = 2 * time.Hour
+	acceptedTTL = 2 * time.Hour
+	// dedupStoreTimeout bounds one call to the dedup store, so a slow store
+	// lets the delivery through within inboundPreparationTimeout instead of failing it.
 	dedupStoreTimeout = 500 * time.Millisecond
 	// dedupPollInterval bounds reads while another delivery holds a reservation.
 	dedupPollInterval = 100 * time.Millisecond
@@ -36,7 +41,7 @@ func newInboundDedup(adapter *Adapter) *inboundDedup {
 }
 
 func (a *Adapter) handleInbound(ctx context.Context, event slackInnerEvent, eventID string) (func(context.Context), error) {
-	ctx, cancel := context.WithTimeout(ctx, inboundTimeout)
+	ctx, cancel := context.WithTimeout(ctx, inboundPreparationTimeout)
 	defer cancel()
 	dedup := newInboundDedup(a)
 	accepted := false
