@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -149,6 +150,11 @@ type Adapter struct {
 	// Dedup shares delivery reservations and accepted delivery markers across replicas.
 	// Nil keeps them in process memory.
 	Dedup store.DedupStore
+	// Locker takes each thread's turn lock across the processes sharing the
+	// routing store (valkeystore.Locker), so one turn runs per thread
+	// whichever process receives its message. Nil, as on a memory or bolt
+	// store one process serves, orders a thread's turns within this process.
+	Locker Locker
 	// RefusalWindow is how long one egress refusal notice covers its agent
 	// and destination; zero is DefaultRefusalWindow.
 	RefusalWindow time.Duration
@@ -281,6 +287,10 @@ type Adapter struct {
 	// store survives the restart and cannot tell.
 	seenThreadsMu sync.Mutex
 	seenThreads   map[store.Key]ttlEntry[struct{}]
+
+	// Task-ID cooldowns bound repeated recovery attempts during dependency failures.
+	deliveryRecoveryCooldownsMu sync.Mutex
+	deliveryRecoveryCooldowns   map[string]ttlEntry[struct{}]
 
 	// parkedDropNoticedMu guards parkedDropNoticed, the (user, thread) pairs
 	// already told that parked messages past the cap were dropped within the
@@ -718,23 +728,16 @@ func (a *Adapter) cachedUserEmail(ctx context.Context, slackUserID string) (stri
 	return email, nil
 }
 
-// resolveSubjectEmail replaces the Slack user ID in msg.Subject with the user's
-// workspace email when it can be resolved, so downstream identity claims carry
-// the email rather than the opaque Slack ID. A lookup failure leaves the ID in
-// place (logged, never fatal). Shared by the message-dispatch and button-click
-// paths.
-func (a *Adapter) resolveSubjectEmail(ctx context.Context, msg *channels.InboundMessage) {
-	if msg.Subject == "" {
+func (a *Adapter) resolveSenderEmail(ctx context.Context, msg *channels.InboundMessage) {
+	if msg.SenderID == "" {
 		return
 	}
-	email, err := a.cachedUserEmail(ctx, msg.Subject)
+	email, err := a.cachedUserEmail(ctx, msg.SenderID)
 	if err != nil {
-		a.Logger.Warn("slack: user email lookup failed, falling back to user ID", "user", msg.Subject, "error", err)
+		a.Logger.Warn("slack: user email lookup failed", "user", msg.SenderID, "error", err)
 		return
 	}
-	if email != "" {
-		msg.Subject = email
-	}
+	msg.SenderEmail = email
 }
 
 // apiBase is the Slack Web API base URL: APIBase, or Slack's own.
@@ -1905,7 +1908,7 @@ func (a *Adapter) handleSessionStopped(ctx context.Context, inner slackInnerEven
 		}
 		return
 	}
-	if !a.stopThread(inner.Channel, inner.ThreadTS) {
+	if !a.stopThread(ctx, inner.Channel, inner.ThreadTS) {
 		if a.hasPendingTask(inner.Channel, inner.ThreadTS) {
 			a.Logger.Debug("slack: stop button pressed on a thread waiting on a prompt, leaving its status alone",
 				"channel", inner.Channel, "thread", inner.ThreadTS, "user", inner.User)
@@ -2074,10 +2077,10 @@ func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eve
 			if bare.Name == cmdAgents {
 				// The listing reads the agent catalogue at the kagent controller,
 				// which serves it to a human identity, so it runs as the caller.
-				a.listAgents(a.withCallerToken(ctx, msg.Subject), msg, inner.Channel)
+				a.listAgents(a.withCallerToken(ctx, msg.SenderID), msg, inner.Channel)
 				return
 			}
-			if a.handleCommand(ctx, bare, msg.Subject, inner.Channel, msg.ThreadID) {
+			if a.handleCommand(ctx, bare, msg.SenderID, inner.Channel, msg.ThreadID) {
 				a.Logger.Debug("slack: command consumed", "command", bare.Name, "channel", inner.Channel, "thread", msg.ThreadID)
 				return
 			}
@@ -2086,9 +2089,9 @@ func (a *Adapter) prepareInbound(ctx context.Context, inner slackInnerEvent, eve
 	}
 	// A bare "stop" while a turn runs means a stop; an idle thread still hands
 	// the word to the agent, or to a paused prompt as a deny.
-	if isBareStop(msg.Text) && a.turnRunning(inner.Channel, msg.ThreadID) {
+	if isBareStop(msg.Text) && (a.turnRunning(inner.Channel, msg.ThreadID) || a.lockedElsewhere(ctx, inner.Channel, msg.ThreadID)) {
 		return func(ctx context.Context) {
-			if a.handleCommand(ctx, &command{Name: cmdStop}, msg.Subject, inner.Channel, msg.ThreadID) {
+			if a.handleCommand(ctx, &command{Name: cmdStop}, msg.SenderID, inner.Channel, msg.ThreadID) {
 				a.Logger.Debug("slack: bare stop consumed as the stop command", "channel", inner.Channel, "thread", msg.ThreadID)
 				return
 			}
@@ -2163,20 +2166,23 @@ func isReplayContext(ctx context.Context) bool {
 // the mute's stop freed, runs nothing (droppedByMute).
 func (a *Adapter) replayDispatch(ctx context.Context, msg channels.InboundMessage, slackChannel string) error {
 	ctx = context.WithValue(ctx, replayContextKey{}, true)
+	again := recoverBackoff()
 	for {
 		if a.droppedByMute(ctx, msg, slackChannel) {
 			return nil
 		}
 		err := a.dispatch(ctx, msg, slackChannel)
+		if errors.Is(err, errTurnRecoveryPending) {
+			if !again(ctx) {
+				return err
+			}
+			continue
+		}
 		if !errors.Is(err, errThreadBusy) {
 			return err
 		}
-		idle := make(chan struct{})
-		a.whenThreadIdle(msg.ChannelID, msg.ThreadID, func() { close(idle) })
-		select {
-		case <-idle:
-		case <-ctx.Done():
-			return ctx.Err()
+		if err := a.waitThreadIdle(ctx, msg.ChannelID, msg.ThreadID); err != nil {
+			return err
 		}
 	}
 }
@@ -2221,7 +2227,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 		return errors.New("slack: adapter not started")
 	}
 
-	slackUser := msg.Subject // raw Slack user ID; keys access control
+	slackUser := msg.SenderID // raw Slack user ID; keys access control
 
 	// The turn's timeline starts when Slack's event arrived, and its root span
 	// is the parent of every call the turn makes. A message that never becomes
@@ -2264,11 +2270,8 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 		bound = e.AgentRef
 	}
 
-	// True the first time THIS process handles a turn in the thread (typically a
-	// reply after a restart): the case the leftover-turn delivery and the resume
-	// check target. Kept in memory on purpose — the thread record in the store
-	// survives the restart, so it cannot tell a restarted process from a running
-	// one; the pending-task check keeps a paused HITL thread from counting as new.
+	// Resume announcements are once per process; a paused HITL task already
+	// belongs to this process's active conversation state.
 	firstSight := markOnce(&a.seenThreadsMu, &a.seenThreads, slackThreadKey(slackChannel, msg.ThreadID), threadStateTTL) && !a.hasPendingTask(msg.ChannelID, msg.ThreadID)
 
 	// Access control. The first user to interact becomes the thread initiator and
@@ -2359,7 +2362,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	token, ok, signIn := a.humanToken(ctx, slackChannel, msg.ThreadID, slackUser)
 	if signIn {
 		// Hold the message so it is answered after the user signs in, rather than
-		// dropped and re-typed. msg.Subject still carries the raw Slack user ID
+		// dropped and re-typed. msg.SenderID still carries the raw Slack user ID
 		// at this point; pin it on the parked copy so the replay keys access
 		// control the same way this dispatch did. The resolved agent ref is
 		// cleared so the replay re-resolves it (the conversation binding is
@@ -2367,7 +2370,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 		// immediate drain (already-linked race) replays once the thread slot is
 		// free.
 		parked := msg
-		parked.Subject = slackUser
+		parked.SenderID = slackUser
 		parked.AgentRef = ""
 		a.parkForLogin(ctx, parked, slackChannel, slackUser)
 	}
@@ -2382,18 +2385,14 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	// (the thread's inbox, a replay) waits for the slot and sends it again.
 	// Acquire before taking the pending task so a rejected turn leaves it for
 	// later.
-	if !a.acquireThread(msg.ChannelID, msg.ThreadID) {
+	if !a.acquireThread(ctx, msg.ChannelID, msg.ThreadID) {
 		return errThreadBusy
 	}
 	defer a.releaseThread(msg.ChannelID, msg.ThreadID)
 
-	// A reply into a thread this process has no record of may find a turn a
-	// previous process left running, whose result the recovery at start could
-	// not deliver (no token for its user then, the controller unreachable).
-	// Deliver it first, on the slot just taken, so the thread reads in order;
-	// the reply then runs as usual.
-	if firstSight {
-		a.deliverLeftoverTurn(ctx, msg, slackChannel, slackUser)
+	// Retained delivery precedes new input on every store, under the thread slot.
+	if a.recoverDeliveryBeforeInput(ctx, msg) != recoverDone {
+		return errTurnRecoveryPending
 	}
 
 	// A thread whose Session is about to start without a workspace choice
@@ -2679,7 +2678,7 @@ func (a *Adapter) logTurnDispatch(ctx context.Context, msg channels.InboundMessa
 		"agent", msg.AgentRef,
 		"agent_source", agentSource,
 		"slack_user", slackUser,
-		"subject", msg.Subject,
+		"subject", cmp.Or(msg.SenderEmail, msg.SenderID),
 		"sub", sub,
 		"channel_id", msg.ChannelID,
 		"thread_id", msg.ThreadID,
@@ -2715,7 +2714,7 @@ func (a *Adapter) completeTurn(ctx context.Context, msg channels.InboundMessage,
 	channels.CompleteTurn(ctx, a.Logger, a.Turns, ChannelName, outcome, err,
 		"agent", msg.AgentRef,
 		"slack_user", slackUser,
-		"subject", msg.Subject,
+		"subject", cmp.Or(msg.SenderEmail, msg.SenderID),
 		"channel_id", msg.ChannelID,
 		"thread_id", msg.ThreadID,
 		"message_id", msg.MessageID,
@@ -2771,20 +2770,9 @@ func (a *Adapter) humanToken(ctx context.Context, slackChannel, threadID, slackU
 	}
 }
 
-// applySessionOwner marks a granted collaborator's turn as one on a
-// conversation that is not theirs. The thread is bound to one Session,
-// which its creator (the initiator, or the collaborator whose turn opened the
-// binding while the initiator was signed out) owns; the turn keeps the
-// sender's own token, so the agent acts with the sender's rights, and reaches
-// the session through the thread's share (see
-// channels.InboundMessage.Collaborator). The creator's token rides along as
-// OwnerToken for what only the session's creator may do (creating the
-// session, minting and revoking its share); when it cannot be minted, the
-// share the thread already holds is what the turn goes through. The sender
-// (msg.Subject, best-effort resolved to an email) is recorded as attribution.
-// Call after the sender's token and email are resolved.
+// applySessionOwner uses the creator's token for Session management while
+// preserving the sender's own token for task calls.
 func (a *Adapter) applySessionOwner(ctx context.Context, msg *channels.InboundMessage, threadID, slackUser string) {
-	msg.SenderID = slackUser
 	if a.OBO == nil {
 		return
 	}
@@ -2794,7 +2782,7 @@ func (a *Adapter) applySessionOwner(ctx context.Context, msg *channels.InboundMe
 	}
 	msg.Collaborator = true
 	msg.OwnerID = owner
-	msg.Author = msg.Subject
+	msg.Author = cmp.Or(msg.SenderEmail, msg.SenderID)
 	mint := channels.TurnTimerFromContext(ctx).Span(channels.PhaseTokenMint)
 	ownerToken, err := a.OBO.TokenFor(ctx, owner)
 	mint()
@@ -2814,14 +2802,17 @@ func (a *Adapter) applySessionOwner(ctx context.Context, msg *channels.InboundMe
 // ctx is the turn context (a stop cancels it); carried seeds the usage counters
 // when the turn resumes a paused one so usage reports the whole turn;
 // delivered is what a previous process posted of the turn when this one
-// continues it after a restart (deliverInFlight), the zero value otherwise.
-// slackUser is the RAW Slack user ID (never the resolved email in msg.Subject),
+// continues it after a restart (deliverRecordedTurn), the zero value otherwise.
+// slackUser is the channel's stable sender identifier,
 // so the ephemeral connector prompt reaches a valid chat.postEphemeral user.
 // initiator is the thread's owner as the caller's own access check read it (""
 // when the caller holds none); it names the agent session's starter.
-func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, deltas <-chan channels.OutboundDelta, msg channels.InboundMessage, slackUser, slackChannel, threadID, triggerTS, initiator string, carried channels.TurnUsage, delivered store.Delivered, approved []channels.HitlTool) (err error) {
+func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, deltas <-chan channels.OutboundDelta, msg channels.InboundMessage, slackUser, slackChannel, threadID, triggerTS, initiator string, carried channels.TurnUsage, delivered store.DeliveryProgress, approved []channels.HitlTool) (err error) {
+	if err := a.waitHeldRestored(ctx); err != nil {
+		return err
+	}
 	// A turn dispatched here carries its timeline from the events POST on; the
-	// delivery of a turn a previous process left running (deliverInFlight) has
+	// delivery of a turn a previous process left running (deliverRecordedTurn) has
 	// none yet and gets one from here, so it leaves a turn_complete record too.
 	timer := channels.TurnTimerFromContext(ctx)
 	if timer == nil {
@@ -2834,6 +2825,15 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 	prog := a.startProgress(ctx, client, slackChannel, triggerTS)
 
 	w := newBatchedWriterWithClient(client, slackChannel, threadID, a.Logger)
+	w.taskID = msg.TaskID
+	deliverySettled := false
+	defer func() {
+		if deliverySettled && !channels.PreserveDeliveryRecord(ctx) {
+			if deliveryErr := a.gw.AcknowledgeDelivery(ctx, msg, w.taskID); deliveryErr != nil {
+				a.Logger.Warn("slack: delivery completion not recorded", "thread", threadID, "task", w.taskID, "error", deliveryErr)
+			}
+		}
+	}()
 	w.turnUsage = carried
 	w.approvedCalls = approved
 	w.adapter = a
@@ -2852,7 +2852,15 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		w.recipientTeam = a.botTeam(ctx)
 	}
 	w.continueFrom(delivered)
-	w.onDelivered = func(ctx context.Context, d store.Delivered) { a.recordDelivered(ctx, slackChannel, threadID, d) }
+	turnCtx := ctx
+	w.onDeliveryProgress = func(_ context.Context, d store.DeliveryProgress) {
+		// A process that lost the thread's lock leaves the record to the
+		// process that took the turn over.
+		if errors.Is(context.Cause(turnCtx), channels.ErrTurnLockLost) {
+			return
+		}
+		a.recordDeliveryProgress(turnCtx, slackChannel, threadID, w.taskID, d)
+	}
 
 	// cleanupCtx survives the turn context so a stop-cancelled turn still gets
 	// its progress indicator cleared and terminal notes posted.
@@ -2865,6 +2873,11 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 	// recorded only when the turn actually ends.
 	if err := w.run(ctx, deltas); err != nil {
 		timer.Mark(channels.PhaseFinalFlush)
+		if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+			outcome = channels.OutcomeLockLost
+			a.Logger.Warn("slack: thread lock lost; delivery left recorded for recovery", "thread", threadID)
+			return err
+		}
 		a.recordTurnUsage(threadID, slackChannel, w.turnUsage)
 		cctx, cancel := cleanupCtx()
 		defer cancel()
@@ -2874,6 +2887,7 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		// person's turn as canceled (klaus-gateway#242). What did land stays;
 		// the note explains that the reply is incomplete.
 		if rerr, ok := errors.AsType[*renderError](err); ok {
+			deliverySettled = w.streamFailed != nil
 			outcome = channels.OutcomeRenderFailed
 			a.Logger.Error("slack: reply could not be delivered in full", "channel", slackChannel, "thread", threadID, "error", rerr.err)
 			prog.failed(cctx)
@@ -2901,9 +2915,16 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 				a.postTerminalNote(cctx, client, slackChannel, threadID, a.restartedNotice(cctx, msg.AgentRef))
 				return err
 			}
+			deliverySettled = true
+			for delta := range deltas {
+				if delta.TaskID != "" {
+					w.taskID = delta.TaskID
+				}
+			}
 			return err
 		}
 		outcome = channels.OutcomeFailed
+		deliverySettled = true
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			outcome = channels.OutcomeTimeout
 		}
@@ -2934,6 +2955,14 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		return err
 	}
 	timer.Mark(channels.PhaseFinalFlush)
+	if channels.PreserveDeliveryRecord(ctx) {
+		if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+			outcome = channels.OutcomeLockLost
+		} else {
+			outcome = channels.OutcomeShutdown
+		}
+		return ctx.Err()
+	}
 
 	if pd := w.promptDelta; pd != nil {
 		outcome = channels.OutcomeInputRequired
@@ -2949,8 +2978,17 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 			PromptText: pd.Content,
 			Usage:      w.turnUsage,
 		})
-		return a.postHitlPrompt(cctx, client, slackChannel, threadID, slackUser, pd)
+		promptErr := a.postHitlPrompt(cctx, client, slackChannel, threadID, slackUser, pd)
+		if promptErr == nil {
+			if persistErr := a.writeHeld(ctx, slackChannel, threadID); persistErr == nil {
+				deliverySettled = true
+			} else {
+				a.Logger.Warn("slack: pending prompt not persisted; delivery remains recoverable", "thread", threadID, "task", pd.TaskID, "error", persistErr)
+			}
+		}
+		return promptErr
 	}
+	deliverySettled = true
 	a.recordTurnUsage(threadID, slackChannel, w.turnUsage)
 	prog.done(ctx)
 	// A turn that produced no output would otherwise be silent (at most a done
@@ -3131,11 +3169,8 @@ func (e slackInnerEvent) toInboundMessage(threadReplyOnly bool) (channels.Inboun
 		MessageID:   e.TS, // triggering message; progress-reaction target
 		Text:        text,
 		Attachments: attachments,
-		// Subject carries the raw Slack user ID. It keys per-thread access
-		// control only; mapping it to an email/OAuth sub for downstream
-		// identity is deferred to the auth phase that actually consumes it.
-		Subject:    e.User,
-		ReceivedAt: e.receivedAt,
+		SenderID:    e.User,
+		ReceivedAt:  e.receivedAt,
 	}, true
 }
 

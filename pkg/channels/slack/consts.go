@@ -582,6 +582,8 @@ const parkedDropNoticeTTL = time.Hour
 // turn and no pending prompt, instead of falsely confirming a stop.
 const stopNothingRunningNotice = "Nothing is running in this thread."
 
+const stopUnconfirmedNotice = "The running turn could not be stopped. Try again."
+
 // stopStoppedNotice confirms a turn interrupted by the stop command. The
 // command's own message is in the thread above it, so the thread can already
 // see who asked.

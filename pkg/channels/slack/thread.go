@@ -52,6 +52,10 @@ type turnSlot struct {
 	stopPending bool
 	// turn is the cancelable in-flight turn, set by registerTurn.
 	turn *turn
+	// held is the thread's turn lock (lockTurn), done once the lock is lost,
+	// and release releases it; both nil without a Locker.
+	held    context.Context
+	release context.CancelFunc
 }
 
 // turn is an in-flight agent turn. The pointer identity lets a turn's cleanup
@@ -109,22 +113,44 @@ func (a *Adapter) withThread(slackChannel, threadID string, fn func(st *threadSt
 	}
 }
 
-// acquireThread reserves the single in-flight turn slot for threadID, returning
-// false when a turn is already running (the caller rejects the new turn).
-func (a *Adapter) acquireThread(slackChannel, threadID string) bool {
-	acquired := false
+// acquireThread reserves the single in-flight turn slot for threadID, with its
+// turn lock when processes share the store, returning false when a turn is
+// already running here or on another process (the caller rejects the new
+// turn).
+func (a *Adapter) acquireThread(ctx context.Context, slackChannel, threadID string) bool {
+	var slot *turnSlot
 	a.withThread(slackChannel, threadID, func(st *threadState) {
 		if st.slot == nil {
-			st.slot = &turnSlot{}
-			acquired = true
+			slot = &turnSlot{}
+			st.slot = slot
 		}
 	})
-	return acquired
+	if slot == nil {
+		return false
+	}
+	if a.lockTurn(ctx, slot, slackChannel, threadID) {
+		return true
+	}
+	a.withThread(slackChannel, threadID, func(st *threadState) {
+		if st.slot == slot {
+			st.slot = nil
+		}
+	})
+	return false
 }
 
-// releaseThread frees the thread's turn slot and runs any deferred replays,
-// each on its own goroutine, outside the lock.
+// releaseThread frees the thread's turn slot and its turn lock, and runs any
+// deferred replays, each on its own goroutine, outside the lock.
 func (a *Adapter) releaseThread(slackChannel, threadID string) {
+	var releaseLock context.CancelFunc
+	a.withThread(slackChannel, threadID, func(st *threadState) {
+		if st.slot != nil {
+			releaseLock = st.slot.release
+		}
+	})
+	if releaseLock != nil {
+		releaseLock()
+	}
 	var waiters []func()
 	a.withThread(slackChannel, threadID, func(st *threadState) {
 		st.slot = nil
@@ -137,8 +163,9 @@ func (a *Adapter) releaseThread(slackChannel, threadID string) {
 	a.wakeInbox(slackThreadKey(slackChannel, threadID))
 }
 
-// stopThread cancels the thread's in-flight turn, reporting whether there was
-// one to stop. A turn spends its network-bound start window (email lookup,
+// stopThread cancels the thread's in-flight turn, here or, through the
+// controller, on the process that holds the thread (stopTurnElsewhere),
+// reporting whether there was one to stop. A turn spends its network-bound start window (email lookup,
 // initiator token mint, resume check, agent resolve) holding the slot before
 // it registers a cancelable turn; a stop landing in that window is recorded
 // on the slot for registerTurn to consume, so it still stops the turn. The
@@ -146,7 +173,14 @@ func (a *Adapter) releaseThread(slackChannel, threadID string) {
 // during it finds no turn: it is dispatched like any message and races the
 // first for the slot, so it becomes a turn for the agent, or it finds the
 // thread busy and stops the turn.
-func (a *Adapter) stopThread(slackChannel, threadID string) bool {
+func (a *Adapter) stopThread(ctx context.Context, slackChannel, threadID string) bool {
+	if a.stopLocalTurn(slackChannel, threadID) {
+		return true
+	}
+	return a.stopTurnElsewhere(ctx, slackChannel, threadID)
+}
+
+func (a *Adapter) stopLocalTurn(slackChannel, threadID string) bool {
 	stopped := false
 	a.withThread(slackChannel, threadID, func(st *threadState) {
 		switch {
@@ -190,19 +224,31 @@ const maxTurnDuration = 30 * time.Minute
 // cancel it, and returns the turn context plus a cleanup func that cancels the
 // turn and releases only this turn's registration. A stop that arrived during
 // the turn's start window (before this registration) is honoured by cancelling
-// the turn immediately. The caller must hold the thread's slot.
+// the turn immediately. A lost turn lock cancels the turn with
+// channels.ErrTurnLockLost. The caller must hold the thread's slot.
 func (a *Adapter) registerTurn(ctx context.Context, slackChannel, threadID string) (context.Context, func()) {
-	turnCtx, cancel := context.WithTimeout(ctx, maxTurnDuration)
+	lockCtx, loseLock := context.WithCancelCause(ctx)
+	turnCtx, cancel := context.WithTimeout(lockCtx, maxTurnDuration)
 	t := &turn{cancel: cancel}
+	stopWatching := func() bool { return false }
 	a.withThread(slackChannel, threadID, func(st *threadState) {
 		st.slot.turn = t
 		if st.slot.stopPending {
 			st.slot.stopPending = false
 			cancel()
 		}
+		if st.slot.held != nil {
+			if st.slot.held.Err() != nil {
+				loseLock(channels.ErrTurnLockLost)
+			} else {
+				stopWatching = context.AfterFunc(st.slot.held, func() { loseLock(channels.ErrTurnLockLost) })
+			}
+		}
 	})
 	return turnCtx, func() {
+		stopWatching()
 		cancel()
+		loseLock(nil)
 		a.withThread(slackChannel, threadID, func(st *threadState) {
 			if st.slot != nil && st.slot.turn == t {
 				st.slot.turn = nil

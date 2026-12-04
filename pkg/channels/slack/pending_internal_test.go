@@ -153,7 +153,7 @@ func (h *inboxHarness) sentEphemerals() []map[string]any {
 }
 
 func queuedAt(text, ts string, at time.Time) queuedMessage {
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "100.000", MessageID: ts, Text: text, Subject: "U1"}
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "100.000", MessageID: ts, Text: text, SenderID: "U1"}
 	return queuedMessage{heldMessage: heldMessageOf(msg, "C1", at)}
 }
 

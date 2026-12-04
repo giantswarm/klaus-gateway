@@ -115,7 +115,7 @@ func TestDispatch_EmitsTurnCompleteRecord(t *testing.T) {
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", a.DefaultAgent))
 
 	received := time.Now().Add(-300 * time.Millisecond)
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", Subject: "U1", Text: "hello", ReceivedAt: received}
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", SenderID: "U1", Text: "hello", ReceivedAt: received}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 
 	records := h.findAll("record", channels.RecordTurnComplete)
@@ -190,7 +190,7 @@ func TestDispatch_TurnCompleteOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, h, rec := newRecordedAdapter(t, tc.gw)
 			require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T-"+tc.name, a.DefaultAgent))
-			msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T-" + tc.name, MessageID: "M1", Subject: "U1", Text: "hello"}
+			msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T-" + tc.name, MessageID: "M1", SenderID: "U1", Text: "hello"}
 			_ = a.dispatch(t.Context(), msg, "D1")
 			records := h.findAll("record", channels.RecordTurnComplete)
 			require.Len(t, records, 1)
@@ -220,7 +220,7 @@ func TestDispatch_ParkedMessageLeavesNoTurnRecord(t *testing.T) {
 	a.OBO = deadLinkOBO{}
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", a.DefaultAgent))
 
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", Subject: "U1", Text: "hello"}
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", SenderID: "U1", Text: "hello"}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 	require.Empty(t, h.findAll("record", channels.RecordTurnComplete))
 	_, outcome, _ := rec.last()

@@ -257,7 +257,8 @@ ServiceMonitor). Beside the public mux's `klaus_gateway_requests_total` /
 
 - `klaus_gateway_turn_total{channel, outcome, failure_class}` -- turns that ended, by outcome:
   `completed`, `input_required` (paused on a prompt), `canceled` (the `stop` word, the stop button, a
-  closed stream), `shutdown` (the gateway's restart cut it short), `timeout` (the 30-minute turn
+  closed stream), `shutdown` (the gateway's restart cut it short), `lock_lost` (the process lost
+  the thread's turn lock; the process that takes it delivers the turn), `timeout` (the 30-minute turn
   deadline), `failed` (the task failed or the stream broke), `render_failed` (the task completed
   but the channel refused part of the answer), `send_failed` (the turn died before it was
   sent: the controller refused it), `connect_required` (the Session could not start: a

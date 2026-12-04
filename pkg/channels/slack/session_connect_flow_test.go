@@ -161,7 +161,8 @@ func TestSessionConnect_ChannelThreadPromptsEverywhereAndRunsTheHeldMessage(t *t
 	}
 	require.Equal(t, 1, gw.dispatchCount())
 	dispatched.mu.Lock()
-	require.Equal(t, "u1@example.com", dispatched.msgs[0].Subject, "the turn ran under the resolved e-mail")
+	require.Equal(t, "u1@example.com", dispatched.msgs[0].SenderEmail)
+	require.Equal(t, "U1", dispatched.msgs[0].SenderID)
 	dispatched.mu.Unlock()
 
 	record := logLine(logs, "record=session_connect_required")
@@ -198,7 +199,7 @@ func TestSessionConnect_ChannelThreadPromptsEverywhereAndRunsTheHeldMessage(t *t
 	replayed := dispatched.msgs[1]
 	dispatched.mu.Unlock()
 	require.Equal(t, "how many nodes in example?", replayed.Text, "the held message itself, not a synthetic continuation")
-	require.Equal(t, "u1@example.com", replayed.Subject, "admitted again as the person, not as their e-mail")
+	require.Equal(t, "u1@example.com", replayed.SenderEmail)
 	require.Equal(t, "U1", replayed.SenderID)
 	require.NotContains(t, allText(fake.pathCalls("chat.postEphemeral")), "Sign in to Giant Swarm", "no sign-in prompt: the replay knows the person")
 	require.Eventually(t, func() bool {

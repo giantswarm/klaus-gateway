@@ -36,7 +36,8 @@ func TestPlatformVerifierKeepsProxyPrivateAddressAndCATrust(t *testing.T) {
 		wantProxy    int32
 		wantSuccess  bool
 	}{
-		"public target through HTTPS proxy":  {target: "203.0.113.1", trustCA: true, wantProxy: 1, wantSuccess: true},
+		"public target through HTTPS proxy":  {target: "1.1.1.1", trustCA: true, wantProxy: 1, wantSuccess: true},
+		"documentation target is restricted": {target: "203.0.113.1", trustCA: true},
 		"private target through HTTPS proxy": {target: "10.0.0.1", allowPrivate: true, trustCA: true, wantProxy: 1, wantSuccess: true},
 		"unlisted private target":            {target: "10.0.0.1", trustCA: true},
 		"private CA is required":             {target: "10.0.0.1", allowPrivate: true, wantProxy: 1},

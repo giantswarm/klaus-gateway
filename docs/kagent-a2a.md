@@ -384,10 +384,22 @@ attempts, as the timeline of such a delivery begins after the resubscription.
 
 ## Stop
 
-`/stop` cancels the gateway-side turn and then calls
-`CancelTask` on the running task, so the agent stops working server-side; `GetTask` reports the
-task canceled. A task paused on a prompt is not canceled by a stop — it is resolved by a
-decision (the Slack `/stop` on a paused thread is routed as a rejection).
+`stop` cancels the gateway-side turn and requests server-side cancellation with
+[`CancelTask`](https://a2a-protocol.org/latest/specification/#315-cancel-task).
+A stop on another gateway process makes that call as the person the turn runs for and
+reports success only when the returned Task is `canceled`. Cancellation can be refused.
+kagent's Session-creator and Session-share rules determine who may access the task;
+those are kagent policy, while [A2A authorization scoping](https://a2a-protocol.org/latest/specification/#131-data-access-and-authorization-scoping)
+requires each call to respect the authenticated caller's permissions.
+A task paused on a prompt is resolved by a rejection rather than canceled.
+
+Losing the local turn lock closes this process's subscription and preserves its delivery
+record. It does not cancel the A2A task: [task and stream lifetimes are independent](https://a2a-protocol.org/latest/specification/#352-streaming-event-delivery).
+Recovery uses `GetTask` for finished or waiting tasks and `SubscribeToTask` for active work;
+a task that finishes between those calls is read again after the subscription refusal.
+`AcknowledgeDelivery` retires the local delivery record after rendering, persisted prompt handoff,
+explicit cancellation or a permanent channel refusal. Transient rendering failures retain the record.
+Acknowledgment does not change A2A task state. The [glossary](../GLOSSARY.md) defines these local delivery terms.
 
 ## Configuration
 
