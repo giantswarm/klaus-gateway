@@ -63,7 +63,7 @@ keeps its request id and its Session.
   next start meets kagent's refusal, and the gateway then records the request id as spent and
   starts once more under a new one (below).
 
-## Next — a Slack thread starts again after a Session deleted without a record
+## 4.22.0 - a Slack thread starts again after a Session deleted without a record
 
 A start whose request id belongs to a Session deleted where the thread keeps no record of it
 now records that request id as spent and starts once more, in the same turn, under a new one.
