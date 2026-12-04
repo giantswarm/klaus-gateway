@@ -89,17 +89,7 @@ func TestThreadIdentity_PromptAnchorsAndSessionConnectsAreIndependent(t *testing
 	adapter := &Adapter{}
 	const thread = "100.000"
 	for _, channel := range []string{"C1", "C2"} {
-		adapter.recordSignInAnchor(channel, "U1", thread, signInAnchor{channel: channel, ephemeral: true, promptID: channel})
-		adapter.recordSignInDM(channel, "U1", thread, signInAnchor{channel: "D1", ts: channel, dm: true})
 		adapter.recordSessionConnect("U1", thread, sessionConnectSurfaces{channel: channel, lineTS: channel})
-	}
-	adapter.recordSignInClick("C1", "U1", encodeSignInValue(thread, "C1"), "https://example.test/response")
-	anchors := adapter.takeSignInAnchors("U1")
-	require.Len(t, anchors, 4)
-	for _, anchor := range anchors {
-		if anchor.ephemeral {
-			require.Equal(t, anchor.originChannel == "C1", anchor.responseURL != "")
-		}
 	}
 	first, found := adapter.takeSessionConnect("C1", "U1", thread)
 	require.True(t, found)

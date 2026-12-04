@@ -217,8 +217,8 @@ or `helm/`. Add a line when a review finds a new one.
   compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
   Parked messages in the row (#648) and URL elicitation prompts in the row (#650) are required before
   multiple Slack replicas are safe (#651). State that stays
-  per pod on purpose, because losing it costs a repeated notice or a cache miss: sign-in card
-  anchors (`signInPrompted`, `signInDMs`, `signInNotices`, `sessionConnects`), open
+  per pod on purpose, because losing it costs a repeated notice or a cache miss: Session Connect
+  surfaces (`sessionConnects`), short-lived ephemeral response handles, open
   authorization modals, usage totals, the inspect tool logs, Session titles, the once-per-window
   notice throttles and the email and display-name caches.
   Shutdown leaves queued input for recovery on durable stores; the memory store drains until
@@ -232,6 +232,17 @@ or `helm/`. Add a line when a review finds a new one.
   must never present a refresh token another one may be presenting: every refresh of a link the
   store holds takes the link's refresh lease first (`pkg/auth/musterlink/lease.go`), and a test stub that answers a replay
   with a plain `invalid_grant` hides the bug (#568).
+
+- **Account-link presentation converges from the thread row.** Ordinary sign-in cards and the
+  shared thread notice use recorded message references, prompt IDs and delivery revisions.
+  Posting, rewriting and acknowledgment use a separate `account-link:` lock; Slack calls never
+  run inside compare-and-set callbacks. Startup, account-link callbacks and the held-state pass
+  retry unfinished delivery, including rows with no parked input. A successful account link is
+  independent of Slack availability. Authorization URLs, credentials and `response_url` handles
+  are not stored in held state. A crash between a Slack post and its reference write can leave a
+  duplicate; lock loss can allow stale Slack writes even when their acknowledgment is rejected.
+  A successful channel ephemeral settles delivery when its optional DM is unavailable. An
+  expired thread notice is updated before its message reference is discarded.
 
 ## Tests
 

@@ -2,6 +2,7 @@ package slack_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +21,14 @@ func heldIn(t *testing.T, rec *slackadapter.MemoryRecorder, channelID, threadID 
 	t.Helper()
 	row, ok, err := rec.ThreadRecord(t.Context(), "slack", channelID, threadID)
 	require.NoError(t, err)
-	return ok && len(row.Held) > 0
+	if !ok || len(row.Held) == 0 {
+		return false
+	}
+	var sections map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(row.Held, &sections))
+	delete(sections, "account_link_prompts")
+	delete(sections, "account_link_notice")
+	return len(sections) > 0
 }
 
 // parkedIn reports whether the thread's row holds the given kind of held

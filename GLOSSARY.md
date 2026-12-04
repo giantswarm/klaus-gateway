@@ -38,3 +38,15 @@ _Avoid_: Paused task, pending authorization
 **Thread inbox**:
 The messages queued for a thread's next available turn, including released parked messages. Being queued does not establish that the sender is authorized when the message runs.
 _Avoid_: A2A task queue
+
+**Account-link prompt**:
+A request for one person to link their Slack account to their sign-in identity. Its presentation does not establish an account link or grant thread access.
+_Avoid_: Authorization, elicitation completion
+
+**Account-link notice**:
+A thread's shared message naming the people awaiting account linking and those who have linked their accounts.
+Its linked users describe completed account links, not current token validity or thread access. Prompt identities and delivery revisions are local presentation records, not OAuth grants, MCP elicitation identities or A2A task states.
+
+**Slack message reference**:
+The channel ID and message timestamp that together identify a Slack message.
+_Avoid_: Anchor

@@ -606,16 +606,10 @@ const stopStoppedByNotice = "Stopped by <@%s>"
 // stop button, which enforce the same per-thread rule.
 const notPermittedNotice = "You can read this thread, but only the people the thread owner allowed can instruct the agent, and that includes commands. Post a message, and the owner can let you in."
 
-// signInLinkExpiredNote replaces a sign-in prompt whose link outlived its
-// state TTL once a fresh prompt is posted, so the dead button cannot be
-// mistaken for the live one. Only a DM prompt is rewritten this way; a channel
-// prompt is ephemeral and has no addressable ts.
-const signInLinkExpiredNote = "This sign-in link expired. Use the newer one below."
-
 // signInLinkSupersededNote leads a channel sign-in prompt that replaces one
 // whose link expired. Slack cannot rewrite or delete an ephemeral, so the dead
 // button stays on the user's screen until their client reloads; the fresh
-// prompt carries the warning that a DM's predecessor is rewritten to carry.
+// prompt identifies the replacement link.
 const signInLinkSupersededNote = "The earlier sign-in link expired. Use this one."
 
 // The sign-in card: its title, its body (%d is the link's lifetime in
@@ -640,9 +634,10 @@ const (
 // person whose Slack client was closed when the ephemeral went out. %s is the
 // people, as mentions.
 const (
-	signInWaitingFormat  = "Waiting for %s to sign in to Giant Swarm"
-	signInWaitingDMHint  = " (the sign-in link is in a direct message from the app)"
-	signInSignedInFormat = "%s signed in to Giant Swarm"
+	signInWaitingFormat        = "Waiting for %s to sign in to Giant Swarm"
+	signInWaitingDMHint        = " (the sign-in link is in a direct message from the app)"
+	signInSignedInFormat       = "%s signed in to Giant Swarm"
+	signInPromptsExpiredNotice = "The sign-in prompts in this thread expired. Send your message again to get a new link."
 )
 
 // The context line that leads a channel prompt's DM card: where the sign-in was

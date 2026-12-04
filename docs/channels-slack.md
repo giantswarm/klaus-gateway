@@ -1164,19 +1164,18 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
   ephemeral something to render against. The
   thread has one notice for every unlinked user in it: it adds a second person, drops each
   person who signs in, and once nobody waits it names who signed in ("@Pau signed in to Giant
-  Swarm"). The list is in memory, so after a restart a notice can keep naming someone until
-  they write again. In a DM the prompt is a
+  Swarm"). Its users and message reference live in the thread row, so another process or
+  a restarted gateway can update the notice. In a DM the prompt is a
   real threaded message and lands in the Slack
   Assistant pane. Once the link completes, a DM prompt is rewritten in place to the
-  signed-in confirmation, with the agent hand-off folded in when a held message is about to
-  replay. A channel prompt is an ephemeral and has no message id: it is replaced with the
+  signed-in confirmation; replay is independent of that confirmation. A channel prompt is an ephemeral and has no message id: it is replaced with the
   confirmation through the `response_url` of its **Sign in** click, and when that click did not
   reach this process (or the replace fails) the confirmation is a fresh ephemeral to the same
   user. The sign-in link is per-user and the
   callback also verifies the OAuth identity's email against the Slack profile email. The
   link in the button expires after 15 minutes; a message sent after that gets a fresh
-  prompt. A DM prompt is rewritten to say its link expired; a channel prompt cannot be
-  rewritten, so the fresh ephemeral says the earlier link expired instead, and its DM card
+  prompt. A recorded DM prompt is updated in place with a fresh link; a channel prompt cannot be
+  updated through `chat.update`, so the fresh ephemeral says the earlier link expired instead, and its DM card
   is refreshed to the fresh link. Messages sent
   before
   signing in are held and replayed after the link completes, unless a `mute` in their thread
@@ -1298,3 +1297,34 @@ POST /channels/slack/commands      the slash command
 Every endpoint verifies the `x-slack-signature` HMAC header using the signing secret and acks
 within Slack's 3-second window before doing any work. The events endpoint also answers
 `url_verification` challenges with the `challenge` value.
+
+## Account-link prompt recovery
+
+Ordinary account-link cards and the shared thread notice are recorded in the thread row.
+The gateway can update them after restart, or when another process serves account linking.
+Unfinished updates retry at startup and during the 10-minute held-state pass, even after the
+parked messages have run. Prompts expire after 24 hours; their nudge timing remains tied to
+the sign-in link lifetime, with earlier ephemeral reissues in channel threads.
+
+Account linking and message admission do not depend on these Slack updates succeeding.
+The recorded state contains message references and delivery progress, without tokens or
+sign-in URLs. A click's short-lived `response_url` stays in the receiving process; ephemeral
+replacement is best effort. Real DM cards and the public thread notice provide durable
+confirmation, without putting sign-in links in public messages.
+
+The companion DM in a channel is optional: if Slack refuses it, a successful ephemeral
+prompt settles delivery and the notice omits the DM hint. Recovery does not repeat that
+ephemeral without a new message from the person. Expiry updates the public notice before
+discarding its reference; a failed update remains recoverable on another process.
+
+These are application presentation records, separate from OAuth authorization grants,
+MCP URL-mode elicitations and A2A task states. `PromptID` identifies a Slack prompt,
+not an MCP `elicitationId`. `LinkedUsers` records completed account links, without
+asserting that a credential is still valid or that the person has thread access.
+
+A crash after Slack accepts a new post but before its timestamp is recorded can leave a
+repeated card. Pending updates retry after transient errors; delivery is not exactly once.
+An accepted Slack request can outlast lock ownership and overwrite a newer rendering.
+Rejecting its stale acknowledgment protects the stored state, but cannot fence that Slack write.
+Session Connect continuations and URL elicitation have their own lifecycle. The chart
+continues to require one Slack replica with `Recreate` updates.

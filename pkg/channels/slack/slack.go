@@ -3,7 +3,6 @@ package slack
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -238,29 +237,9 @@ type Adapter struct {
 	cmdHandler http.Handler      // slash commands endpoint; nil in socketmode
 	socketMode *socketModeClient // the Socket Mode connection Open runs; nil in Events API mode
 
-	// signInPromptedMu guards signInPrompted, the (user, thread) pairs already
-	// given a parked-message sign-in prompt within the current heldTTL
-	// window, so a burst of parked messages nudges once. Entries carry the
-	// posted prompt's message coordinates so a completed link can rewrite the
-	// prompt in place. Drained for a user when their link completes, so a
-	// later logout re-prompts.
-	//
-	// signInDMs, under the same lock and key, holds the DM card a channel
-	// prompt sent to its user: a second anchor for the same (user, thread),
-	// refreshed in place by a re-issued prompt and rewritten by the completed
-	// link, kept apart so the throttle reservation never overwrites it.
-	signInPromptedMu sync.Mutex
-	signInPrompted   map[userThread]ttlEntry[signInAnchor]
-	signInDMs        map[userThread]ttlEntry[signInAnchor]
-
-	// signInNoticesMu guards signInNotices, the thread notice that anchors a
-	// channel's ephemeral sign-in prompts, keyed by (channel, thread). One
-	// notice serves every unlinked user in the thread and names them; its
-	// lifetime is the thread's, not any one prompt's, which is why it does not
-	// live in signInAnchor (a drained anchor would take it with it and the next
-	// prompt would post a duplicate).
-	signInNoticesMu sync.Mutex
-	signInNotices   map[store.Key]ttlEntry[*signInNotice]
+	accountLinkMu        sync.Mutex
+	accountLinkLocks     map[store.Key]*accountLinkLock
+	accountLinkResponses map[userThread]accountLinkResponse
 
 	// sessionConnectMu guards sessionConnects, where a Session start's Connect
 	// prompt put its button per (user, thread): the thread's waiting line and
@@ -418,11 +397,8 @@ const userEmailCacheTTL = time.Hour
 // and account linking, or per thread for workspace selection.
 const maxParkedMessages = 5
 
-// heldTTL bounds how long anything a thread holds is kept: a parked message,
-// a queued one, an interrupted task, a workspace choice. An entry this old is
-// abandoned: the interrupted A2A task has long been resumable by nobody. The
-// sign-in anchors and notices that a parked message's sign-in rewrites live as
-// long, so they outlast the messages they serve.
+// heldTTL bounds parked and queued messages, interrupted tasks, workspace
+// choices and account-link presentation records.
 const heldTTL = 24 * time.Hour
 
 // localStore owns the fallback review and delivery records until Stop.
@@ -931,155 +907,6 @@ func (a *Adapter) isAppName(ctx context.Context, name string) bool {
 	return appName != "" && strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(appName))
 }
 
-// signInAnchor is the message coordinates of a posted sign-in prompt, kept so
-// a completed link can confirm on the surface that carries the prompt. threadID
-// is filled by takeSignInAnchors from the map key so a failed rewrite can be
-// re-recorded under the same (user, thread) key for a later retry.
-//
-// The two surfaces fill different fields. A DM prompt is a real message: ts
-// addresses it and the completed link rewrites it in place (chat.update). A
-// channel prompt is ephemeral and has no addressable ts: it is marked by
-// ephemeral, and the thread notice that anchors it (klaus-gateway#156) is
-// tracked per thread in signInNotices, not here. The DM card a channel prompt
-// sends along is a real message too, marked by dm and kept in signInDMs.
-//
-// The entry plays two roles with different lifetimes: as a rewrite anchor it
-// must stay addressable for heldTTL (a link can complete long after the
-// prompt posted), while as the nudge throttle it expires with the link URL's
-// state lifetime (nudgedAt vs signInNudgeTTL), so a user facing a dead button
-// gets a fresh prompt instead of silence.
-type signInAnchor struct {
-	originChannel string
-	channel       string
-	ts            string
-	threadID      string
-	ephemeral     bool
-	dm            bool // a channel prompt's DM card, kept in signInDMs
-	// promptID names the ephemeral prompt in its button value, so only a click
-	// on this card fills responseURL.
-	promptID string
-	// responseURL is the Sign in click's response_url on an ephemeral prompt:
-	// the one handle that can replace it. "" until the click arrives, and for a
-	// prompt the click of which reached another process or none at all.
-	responseURL string
-	nudgedAt    time.Time // when the prompt for this (user, thread) last posted
-}
-
-// addressable reports whether the anchor points at a message that was posted,
-// as opposed to a bare throttle reservation made before the post.
-func (s signInAnchor) addressable() bool { return s.ts != "" || s.ephemeral }
-
-// postSignIn posts the "Sign in" prompt for the account-linking flow and
-// records the anchor its surface needs, so the completed link is confirmed
-// where the prompt was shown. It is driven by the explicit login command and
-// by an unlinked user's first turn (which is aborted, not run as the SA). A
-// failure to post is logged and swallowed.
-//
-// supersedes marks a prompt that replaces an ephemeral one whose link expired.
-// Slack cannot rewrite or delete an ephemeral, so the dead button stays on the
-// user's screen until their client reloads; the fresh prompt says so itself
-// instead, the way a DM prompt's predecessor is rewritten to say it.
-//
-// trigger is what asked for the prompt; it picks the card's last line.
-func (a *Adapter) postSignIn(ctx context.Context, slackChannel, threadID, slackUser string, supersedes bool, trigger signInTrigger) {
-	if !a.postSignInCard(ctx, slackChannel, threadID, slackUser, supersedes, trigger) {
-		return
-	}
-	// The post ran outside any lock, so a link callback may have drained the
-	// anchors while the prompt was in flight; the just-recorded anchor would
-	// then keep a live sign-in button for an already-linked user and suppress
-	// re-prompts for the full window. Re-check and converge.
-	if _, err := a.OBO.TokenFor(ctx, slackUser); err == nil {
-		a.updateSignInAnchors(ctx, slackUser)
-	}
-}
-
-// postSignInCard posts the sign-in prompt and records its anchor, without the
-// re-check postSignIn ends with. It reports whether the prompt was posted. The
-// login command calls it directly for a link whose refresh muster's token
-// endpoint just failed: the re-check would send that endpoint a second refresh,
-// hold the person's lock while it waits, and could present a token muster
-// already rotated.
-func (a *Adapter) postSignInCard(ctx context.Context, slackChannel, threadID, slackUser string, supersedes bool, trigger signInTrigger) bool {
-	url := a.OBO.LinkURL(slackUser)
-	if url == "" {
-		a.Logger.Warn("slack: empty sign-in link URL, skipping prompt", "user", slackUser)
-		a.clearSignInReservation(slackChannel, slackUser, threadID)
-		return false
-	}
-	anchor, err := a.postSignInPrompt(ctx, slackChannel, threadID, slackUser, url, supersedes, trigger)
-	if err != nil {
-		a.Logger.Warn("slack: post sign-in prompt failed", "user", slackUser, "error", err)
-		a.clearSignInReservation(slackChannel, slackUser, threadID)
-		return false
-	}
-	a.recordSignInAnchor(slackChannel, slackUser, threadID, anchor)
-	return true
-}
-
-// postSignInPrompt posts the prompt on the terms of its surface and returns
-// the anchor to record for it.
-//
-// In a DM the prompt is a real threaded message: the thread has one reader, so
-// an ephemeral hides nothing, only thread replies render in the assistant pane,
-// and the returned ts lets the completed link rewrite the prompt in place.
-//
-// In a channel the link is minted for one identity, so the prompt is ephemeral
-// and the thread's bystanders never see it (klaus-gateway#185). An ephemeral
-// reaches only a Slack client that is open when it is sent, so the same card
-// also goes to the person's DM, where it waits (sendSignInDM). Slack does not
-// surface a thread-scoped ephemeral in a thread that shows no message, so a
-// notice that carries no link is posted first (klaus-gateway#156). One notice
-// serves the whole thread, names everyone it is waiting for and says where
-// their links are. A prompt outside a thread needs no notice: Slack shows a
-// channel-scoped ephemeral on its own.
-func (a *Adapter) postSignInPrompt(ctx context.Context, slackChannel, threadID, slackUser, url string, supersedes bool, trigger signInTrigger) (signInAnchor, error) {
-	client := a.apiClient()
-	if isDMChannelID(slackChannel) {
-		ts, err := client.postSignInPrompt(ctx, slackChannel, threadID, url, trigger)
-		if err != nil {
-			return signInAnchor{}, err
-		}
-		return signInAnchor{channel: slackChannel, ts: ts}, nil
-	}
-	dmed := a.sendSignInDM(ctx, client, slackChannel, threadID, slackUser, url, trigger)
-	if threadID != "" {
-		if err := a.ensureSignInNotice(ctx, client, slackChannel, threadID, slackUser, dmed); err != nil {
-			return signInAnchor{}, err
-		}
-	}
-	promptID := rand.Text()
-	if err := client.postSignInPromptEphemeral(ctx, slackChannel, threadID, slackUser, url, promptID, supersedes, trigger); err != nil {
-		return signInAnchor{}, err
-	}
-	return signInAnchor{channel: slackChannel, ephemeral: true, promptID: promptID}, nil
-}
-
-// sendSignInDM puts a channel prompt's sign-in card into slackUser's DM and
-// reports whether it is there. A card already sent for this (user, thread) is
-// rewritten to the fresh link, so the DM holds one live card however often the
-// prompt is re-issued; a card that cannot be rewritten (deleted, say) is
-// replaced by a new one. A failure costs only the DM: the ephemeral still goes
-// out, and the thread notice does not point at a DM that is not there.
-func (a *Adapter) sendSignInDM(ctx context.Context, client *slackAPIClient, slackChannel, threadID, slackUser, url string, trigger signInTrigger) bool {
-	origin := a.signInOrigin(ctx, client, slackChannel, threadID)
-	if prev, ok := a.signInDMFor(slackChannel, slackUser, threadID); ok {
-		err := client.updateSignInPromptDM(ctx, slackUser, prev.channel, prev.ts, url, origin, trigger)
-		if err == nil {
-			a.recordSignInDM(slackChannel, slackUser, threadID, prev)
-			return true
-		}
-		a.Logger.Warn("slack: refresh sign-in DM failed, posting a new one", "user", slackUser, "thread", threadID, "error", err)
-	}
-	channel, ts, err := client.postSignInPromptDM(ctx, slackUser, url, origin, trigger)
-	if err != nil {
-		a.Logger.Warn("slack: post sign-in DM failed", "user", slackUser, "thread", threadID, "error", err)
-		return false
-	}
-	a.recordSignInDM(slackChannel, slackUser, threadID, signInAnchor{channel: channel, ts: ts, dm: true})
-	return true
-}
-
 // signInOrigin is the DM card's line naming where the sign-in was asked for:
 // the thread, linked when its permalink can be read, or the channel.
 func (a *Adapter) signInOrigin(ctx context.Context, client *slackAPIClient, slackChannel, threadID string) string {
@@ -1094,58 +921,6 @@ func (a *Adapter) signInOrigin(ctx context.Context, client *slackAPIClient, slac
 	return fmt.Sprintf(signInOriginThreadLinkFormat, link, slackChannel)
 }
 
-// signInDMFor returns the live DM card sent for (slackUser, threadID).
-func (a *Adapter) signInDMFor(slackChannel, slackUser, threadID string) (signInAnchor, bool) {
-	a.signInPromptedMu.Lock()
-	defer a.signInPromptedMu.Unlock()
-	entry, ok := a.signInDMs[userThreadKey(slackChannel, threadID, slackUser)]
-	if !ok || !time.Now().Before(entry.expires) {
-		return signInAnchor{}, false
-	}
-	return entry.value, true
-}
-
-// recordSignInDM stores the DM card sent for (slackUser, threadID) for the
-// anchor's heldTTL, so the completed link can rewrite it.
-func (a *Adapter) recordSignInDM(slackChannel, slackUser, threadID string, anchor signInAnchor) {
-	now := time.Now()
-	anchor.threadID = ""
-	a.signInPromptedMu.Lock()
-	defer a.signInPromptedMu.Unlock()
-	if a.signInDMs == nil {
-		a.signInDMs = make(map[userThread]ttlEntry[signInAnchor])
-	}
-	sweepExpired(a.signInDMs, now)
-	a.signInDMs[userThreadKey(slackChannel, threadID, slackUser)] = ttlEntry[signInAnchor]{value: anchor, expires: now.Add(heldTTL)}
-}
-
-// signInNotice is a thread's sign-in notice: the message, and the people it
-// names. mu serialises the notice's post and rewrites, so two users in one
-// thread cannot post two notices or land an older text over a newer one; the
-// adapter-wide signInNoticesMu is never held across a Slack call.
-type signInNotice struct {
-	mu       sync.Mutex
-	channel  string
-	ts       string
-	waiting  []string // users with a sign-in prompt in the thread, in order
-	noDM     []string // waiting users whose sign-in card did not reach their DM
-	signedIn []string // users who signed in while the notice named them
-}
-
-// text is the notice for its current people: who the thread is waiting for,
-// and where their links are when every one of them has the DM card; or, once
-// nobody is waiting, who signed in.
-func (n *signInNotice) text() string {
-	if len(n.waiting) > 0 {
-		text := fmt.Sprintf(signInWaitingFormat, joinMentions(n.waiting))
-		if len(n.noDM) == 0 {
-			text += signInWaitingDMHint
-		}
-		return text
-	}
-	return fmt.Sprintf(signInSignedInFormat, joinMentions(n.signedIn))
-}
-
 // joinMentions renders user IDs as a list of mentions: "<@A>", "<@A> and
 // <@B>", "<@A>, <@B> and <@C>".
 func joinMentions(users []string) string {
@@ -1157,286 +932,6 @@ func joinMentions(users []string) string {
 		return strings.Join(mentions, "")
 	}
 	return strings.Join(mentions[:len(mentions)-1], ", ") + " and " + mentions[len(mentions)-1]
-}
-
-// signInNoticeFor returns the thread's notice, created empty when there is
-// none, and extends its lifetime.
-func (a *Adapter) signInNoticeFor(slackChannel, threadID string) *signInNotice {
-	key := slackThreadKey(slackChannel, threadID)
-	now := time.Now()
-	a.signInNoticesMu.Lock()
-	defer a.signInNoticesMu.Unlock()
-	if a.signInNotices == nil {
-		a.signInNotices = make(map[store.Key]ttlEntry[*signInNotice])
-	}
-	sweepExpired(a.signInNotices, now)
-	n := a.signInNotices[key].value
-	if n == nil {
-		n = &signInNotice{channel: slackChannel}
-	}
-	a.signInNotices[key] = ttlEntry[*signInNotice]{value: n, expires: now.Add(heldTTL)}
-	return n
-}
-
-// ensureSignInNotice makes the thread's notice name slackUser among the people
-// it waits for, and whether their card reached their DM (dmed): it posts the
-// notice when the thread has none, and rewrites it when either changed. It is
-// kept per thread rather than per prompt: the notice outlives any one prompt,
-// and a second unlinked user joins the one notice instead of repeating it. A
-// failed first post is returned, so the prompt is not posted into a thread
-// that would not show it; a failed rewrite only costs the name.
-func (a *Adapter) ensureSignInNotice(ctx context.Context, client *slackAPIClient, slackChannel, threadID, slackUser string, dmed bool) error {
-	n := a.signInNoticeFor(slackChannel, threadID)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	isUser := func(u string) bool { return u == slackUser }
-	if n.ts != "" && slices.Contains(n.waiting, slackUser) && slices.Contains(n.noDM, slackUser) != dmed {
-		return nil
-	}
-	waiting, noDM := slices.Clone(n.waiting), slices.Clone(n.noDM)
-	n.waiting = append(slices.DeleteFunc(n.waiting, isUser), slackUser)
-	n.noDM = slices.DeleteFunc(n.noDM, isUser)
-	if !dmed {
-		n.noDM = append(n.noDM, slackUser)
-	}
-	n.signedIn = slices.DeleteFunc(n.signedIn, isUser)
-	text := n.text()
-	if n.ts == "" {
-		ts, err := client.postContextMessage(ctx, slackChannel, threadID, text)
-		if err != nil {
-			n.waiting, n.noDM = waiting, noDM
-			return err
-		}
-		n.ts = ts
-		return nil
-	}
-	if err := client.chatUpdate(ctx, slackChannel, n.ts, text, []any{contextBlock(text)}); err != nil {
-		a.Logger.Warn("slack: rewrite sign-in notice failed", "thread", threadID, "user", slackUser, "error", err)
-	}
-	return nil
-}
-
-// noteSignedIn moves slackUser from waiting to signed in on the thread notices
-// their prompts were posted under, and rewrites those notices. Only a channel
-// prompt in a thread has a notice, and a notice names a user only once their
-// prompt posted, so the user's anchors are the notices to look at: a linked
-// user's turn, which drains no anchors, touches none.
-func (a *Adapter) noteSignedIn(ctx context.Context, slackUser string, anchors []signInAnchor) {
-	var notices []*signInNotice
-	a.signInNoticesMu.Lock()
-	for _, anchor := range anchors {
-		if !anchor.ephemeral || anchor.threadID == "" {
-			continue
-		}
-		if n := a.signInNotices[slackThreadKey(anchor.channel, anchor.threadID)].value; n != nil {
-			notices = append(notices, n)
-		}
-	}
-	a.signInNoticesMu.Unlock()
-	client := a.apiClient()
-	for _, n := range notices {
-		n.mu.Lock()
-		if n.ts != "" && slices.Contains(n.waiting, slackUser) {
-			n.waiting = slices.DeleteFunc(n.waiting, func(u string) bool { return u == slackUser })
-			n.noDM = slices.DeleteFunc(n.noDM, func(u string) bool { return u == slackUser })
-			n.signedIn = append(n.signedIn, slackUser)
-			text := n.text()
-			if err := client.chatUpdate(ctx, n.channel, n.ts, text, []any{contextBlock(text)}); err != nil {
-				a.Logger.Warn("slack: rewrite sign-in notice after link failed", "user", slackUser, "channel", n.channel, "error", err)
-			}
-		}
-		n.mu.Unlock()
-	}
-}
-
-// clearSignInReservation removes the (user, thread) throttle entry when no
-// prompt message exists for it, so a failed post retries on the next parked
-// message instead of suppressing the nudge for the full window. An entry with
-// a posted anchor is left alone.
-func (a *Adapter) clearSignInReservation(slackChannel, slackUser, threadID string) {
-	key := userThreadKey(slackChannel, threadID, slackUser)
-	a.signInPromptedMu.Lock()
-	defer a.signInPromptedMu.Unlock()
-	if entry, ok := a.signInPrompted[key]; ok && !entry.value.addressable() {
-		delete(a.signInPrompted, key)
-	}
-}
-
-// recordSignInAnchor stores the posted prompt's coordinates under the (user,
-// thread) key. It also arms the nudge throttle (nudgedAt), so an explicit
-// login prompt suppresses a redundant parked-message nudge in the same
-// thread while its link is alive.
-func (a *Adapter) recordSignInAnchor(slackChannel, slackUser, threadID string, anchor signInAnchor) {
-	now := time.Now()
-	key := userThreadKey(slackChannel, threadID, slackUser)
-	anchor.nudgedAt = now
-	a.signInPromptedMu.Lock()
-	defer a.signInPromptedMu.Unlock()
-	if a.signInPrompted == nil {
-		a.signInPrompted = make(map[userThread]ttlEntry[signInAnchor])
-	}
-	sweepExpired(a.signInPrompted, now)
-	a.signInPrompted[key] = ttlEntry[signInAnchor]{value: anchor, expires: now.Add(heldTTL)}
-}
-
-// recordSignInClick files a Sign in click's response_url under the (user,
-// thread) anchor of the ephemeral prompt it came from, so the completed link
-// can replace that prompt. The anchor keeps its lifetime and throttle. A click
-// that finds no live ephemeral anchor for its prompt (a DM prompt, a drained or
-// expired anchor, an older card the thread's anchor has moved on from, another
-// process's prompt) is a no-op, and the completed link then posts its
-// confirmation as a separate ephemeral.
-func (a *Adapter) recordSignInClick(slackChannel, slackUser, value, responseURL string) {
-	threadID, promptID, ok := decodeSignInValue(value)
-	if !ok || slackUser == "" || responseURL == "" {
-		return
-	}
-	key := userThreadKey(slackChannel, threadID, slackUser)
-	a.signInPromptedMu.Lock()
-	defer a.signInPromptedMu.Unlock()
-	entry, ok := a.signInPrompted[key]
-	if !ok || !entry.value.ephemeral || entry.value.promptID != promptID || !time.Now().Before(entry.expires) {
-		return
-	}
-	entry.value.responseURL = responseURL
-	a.signInPrompted[key] = entry
-}
-
-// takeSignInAnchors returns and clears the user's sign-in prompt entries and
-// DM cards, keeping only anchors that are still addressable (posted
-// successfully and unexpired). Draining doubles as the throttle reset, so
-// becoming unlinked again (e.g. logout) prompts anew.
-func (a *Adapter) takeSignInAnchors(slackUser string) []signInAnchor {
-	now := time.Now()
-	a.signInPromptedMu.Lock()
-	defer a.signInPromptedMu.Unlock()
-	var anchors []signInAnchor
-	for _, entries := range []map[userThread]ttlEntry[signInAnchor]{a.signInPrompted, a.signInDMs} {
-		for key, entry := range entries {
-			if key.User != slackUser {
-				continue
-			}
-			delete(entries, key)
-			if entry.value.addressable() && now.Before(entry.expires) {
-				anchor := entry.value
-				anchor.threadID = key.Thread.ThreadID
-				anchor.originChannel = key.Thread.ChannelID
-				anchors = append(anchors, anchor)
-			}
-		}
-	}
-	return anchors
-}
-
-// updateSignInAnchors confirms the completed account link on every surface that
-// prompted the user. A DM prompt is rewritten in place, which folds the
-// confirmation into the message the user is already looking at and drops the
-// URL button. A channel prompt is ephemeral and has no ts: it is replaced
-// through the response_url of its Sign in click when that click reached this
-// process, else the confirmation is a fresh ephemeral to the same user. Either
-// way the public thread notice stops naming them as waiting (noteSignedIn); it
-// keeps waiting for anyone else. The identity the user signed in as is
-// confirmed on the private browser success page, not here, so neither form carries an
-// email. The text is the same fixed phrase for every anchor, so all paths (the
-// link callback and the convergence re-checks) are interchangeable; what
-// happens to a parked message is signalled by the replay itself, not by this
-// confirmation.
-func (a *Adapter) updateSignInAnchors(ctx context.Context, slackUser string) {
-	anchors := a.takeSignInAnchors(slackUser)
-	if len(anchors) == 0 {
-		return
-	}
-	a.noteSignedIn(ctx, slackUser, anchors)
-	client := a.apiClient()
-	for _, anchor := range anchors {
-		if anchor.ts == "" {
-			// The click's response_url replaces the prompt, so its button goes
-			// and no second ephemeral is posted.
-			if anchor.responseURL != "" {
-				err := respondURL(ctx, anchor.responseURL, anchor.threadID, signedInNotice)
-				if err == nil {
-					continue
-				}
-				a.Logger.Warn("slack: replace sign-in prompt after link failed", "user", slackUser, "channel", anchor.channel, "error", err)
-			}
-			// A failed confirmation is not re-recorded: the anchor exists to
-			// address a message, and an ephemeral has none. The user is
-			// already linked, so the worst a retry would buy back is the
-			// wording; the next turn simply runs.
-			if err := client.postEphemeralText(ctx, anchor.channel, slackUser, anchor.threadID, signedInNotice); err != nil {
-				a.Logger.Warn("slack: confirm sign-in to user failed", "user", slackUser, "channel", anchor.channel, "error", err)
-			}
-			continue
-		}
-		if err := client.chatUpdateMarkdown(ctx, anchor.channel, anchor.ts, signedInNotice); err != nil {
-			a.Logger.Warn("slack: update sign-in prompt after link failed", "user", slackUser, "channel", anchor.channel, "ts", anchor.ts, "error", err)
-			// The anchor was drained before the update; without it the thread
-			// would keep a live sign-in button for a linked user forever.
-			// Re-recording lets the next convergence pass retry the rewrite.
-			if anchor.dm {
-				a.recordSignInDM(anchor.originChannel, slackUser, anchor.threadID, signInAnchor{channel: anchor.channel, ts: anchor.ts, dm: true})
-				continue
-			}
-			a.recordSignInAnchor(anchor.originChannel, slackUser, anchor.threadID, signInAnchor{channel: anchor.channel, ts: anchor.ts})
-		}
-	}
-}
-
-// shouldPostSignInNudge reports whether a fresh sign-in prompt may post now
-// for a (user, thread) whose throttle entry is entry (exists=false when none
-// is recorded). The throttle re-arms on signInNudgeTTL, the link URL's state
-// lifetime, not on the entry's own heldTTL expiry: the entry outlives the
-// link by design (it doubles as the rewrite anchor), and suppressing the nudge
-// for that long would leave the user parked behind a dead button. A channel
-// prompt is ephemeral, gone from a client that was closed when it went out, so
-// a later message re-issues it after signInReissueAfter; a DM prompt is a
-// message that stays.
-func shouldPostSignInNudge(entry ttlEntry[signInAnchor], exists bool, now time.Time) bool {
-	if !exists || now.After(entry.expires) {
-		return true
-	}
-	since := now.Sub(entry.value.nudgedAt)
-	return since >= signInNudgeTTL || entry.value.ephemeral && since >= signInReissueAfter
-}
-
-// maybePostSignIn posts the sign-in prompt unless one with a live link was
-// already posted for this (user, thread) (see shouldPostSignInNudge), so a
-// burst of parked messages nudges once instead of once per message; a later
-// message in a channel thread re-issues the ephemeral all the same. The
-// explicit login command bypasses it (postSignIn directly); a completed link
-// drains the window (takeSignInAnchors) so a logout re-prompts. The entry is
-// reserved (with no anchor yet) before posting so concurrent parks nudge once;
-// postSignIn overwrites it with the posted message's coordinates. When a
-// re-nudge replaces a prompt whose link expired, the old prompt is rewritten
-// (best-effort) so its dead button cannot be mistaken for the live one.
-func (a *Adapter) maybePostSignIn(ctx context.Context, slackChannel, threadID, slackUser string, trigger signInTrigger) {
-	now := time.Now()
-	key := userThreadKey(slackChannel, threadID, slackUser)
-	a.signInPromptedMu.Lock()
-	entry, prompted := a.signInPrompted[key]
-	if !shouldPostSignInNudge(entry, prompted, now) {
-		a.signInPromptedMu.Unlock()
-		return
-	}
-	var expired signInAnchor
-	if prompted && now.Before(entry.expires) && now.Sub(entry.value.nudgedAt) >= signInNudgeTTL {
-		expired = entry.value
-	}
-	if a.signInPrompted == nil {
-		a.signInPrompted = make(map[userThread]ttlEntry[signInAnchor])
-	}
-	sweepExpired(a.signInPrompted, now)
-	a.signInPrompted[key] = ttlEntry[signInAnchor]{value: signInAnchor{nudgedAt: now}, expires: now.Add(heldTTL)}
-	a.signInPromptedMu.Unlock()
-	// A DM prompt is rewritten so its dead button cannot be mistaken for the
-	// live one. An ephemeral cannot be rewritten, so the fresh prompt carries
-	// that warning itself.
-	if expired.ts != "" {
-		if err := a.apiClient().chatUpdateMarkdown(ctx, expired.channel, expired.ts, signInLinkExpiredNote); err != nil {
-			a.Logger.Warn("slack: rewrite expired sign-in prompt failed", "user", slackUser, "thread", threadID, "error", err)
-		}
-	}
-	a.postSignIn(ctx, slackChannel, threadID, slackUser, expired.ephemeral, trigger)
 }
 
 // postAccessPrompt asks the thread initiator (ephemerally) to approve a newcomer
@@ -1545,11 +1040,11 @@ func (a *Adapter) threadGate(ctx context.Context, channelID, threadID string) (a
 // not cancel work dispatched from it, whereas the lifecycle context (via
 // background) is cancelled and joined by Stop.
 func (a *Adapter) OnUserLinked(_ context.Context, slackUser, _ string) {
-	// updateSignInAnchors does blocking chat.update round-trips; running them
+	// reconcileLinkedAccountPrompts does blocking chat.update round-trips; running them
 	// inline would delay the sign-in success page. Ordering against replay is
 	// immaterial: the prompt and the agent's thread reply are independent
 	// messages.
-	a.background(func(ctx context.Context) { a.updateSignInAnchors(ctx, slackUser) })
+	a.background(func(ctx context.Context) { a.reconcileLinkedAccountPrompts(ctx, slackUser) })
 	a.background(func(ctx context.Context) { a.offerAuthorizeAfterSignIn(ctx, slackUser) })
 	if a.gw != nil {
 		a.background(func(ctx context.Context) { a.queueLinkedMessages(ctx, slackUser) })
@@ -1954,27 +1449,15 @@ func (a *Adapter) replayDispatch(ctx context.Context, msg channels.InboundMessag
 	}
 }
 
-// threadEngaged reports whether this process holds any trace of the bot
-// having interacted in threadID: a sign-in prompt, or recorded usage. The
-// active-thread gate already rules out an initiator or pending task, so these
-// traces are what distinguishes "the bot was here but the thread never
-// activated / expired" from a served channel's unrelated threads.
-// Process-local: after a restart there is no trace and no hint.
-func (a *Adapter) threadEngaged(slackChannel, threadID string) bool {
+func (a *Adapter) threadEngaged(ctx context.Context, slackChannel, threadID string) bool {
 	a.usageMu.Lock()
 	_, hasUsage := a.threadUsage[slackThreadKey(slackChannel, threadID)]
 	a.usageMu.Unlock()
 	if hasUsage {
 		return true
 	}
-	a.signInPromptedMu.Lock()
-	defer a.signInPromptedMu.Unlock()
-	for key := range a.signInPrompted {
-		if key.Thread == slackThreadKey(slackChannel, threadID) {
-			return true
-		}
-	}
-	return false
+	held, err := a.readHeld(ctx, slackChannel, threadID)
+	return err == nil && len(held.AccountLinkPrompts) > 0
 }
 
 // dispatch admits an inbound Slack message, binds it to the thread's agent,
@@ -2572,10 +2055,8 @@ func (a *Adapter) humanToken(ctx context.Context, slackChannel, threadID, slackU
 	mint()
 	switch {
 	case err == nil:
-		// A leftover anchor for a user whose token works is a sign-in prompt
-		// whose post-link rewrite failed; converge it now so the thread does
-		// not keep a live "Sign in" button for a linked user.
-		a.background(func(ctx context.Context) { a.updateSignInAnchors(ctx, slackUser) })
+		// Successful token use also retries unfinished account-link presentation.
+		a.background(func(ctx context.Context) { a.reconcileLinkedAccountPrompts(ctx, slackUser) })
 		return token, true, false
 	case errors.Is(err, musterlink.ErrNotLinked):
 		a.Logger.Info("slack: link unavailable (unlinked or refresh token dead), prompting sign-in", "user", slackUser)
