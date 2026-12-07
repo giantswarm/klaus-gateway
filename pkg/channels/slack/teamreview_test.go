@@ -58,7 +58,7 @@ type toolCall struct {
 	args         map[string]any
 	// accepted is the sign-in an Accept retried the call of, declined the
 	// one a Decline answered.
-	accepted, declined *muster.SignIn
+	accepted, declined *muster.URLElicitation
 }
 
 // recordingTools records tool calls and answers with the queued results, the
@@ -74,14 +74,14 @@ func (r *recordingTools) CallTool(_ context.Context, bearer, tool string, args m
 	return r.answer(toolCall{bearer: bearer, tool: tool, args: args})
 }
 
-// Accept records the retry of signIn's call and answers it like a call.
-func (r *recordingTools) Accept(_ context.Context, bearer string, signIn *muster.SignIn) (muster.Result, error) {
-	return r.answer(toolCall{bearer: bearer, accepted: signIn})
+// Accept records the retry of elicitation's call and answers it like a call.
+func (r *recordingTools) Accept(_ context.Context, bearer string, elicitation *muster.URLElicitation) (muster.Result, error) {
+	return r.answer(toolCall{bearer: bearer, accepted: elicitation})
 }
 
-// Decline records the decline of signIn's call.
-func (r *recordingTools) Decline(_ context.Context, bearer string, signIn *muster.SignIn) error {
-	_, err := r.answer(toolCall{bearer: bearer, declined: signIn})
+// Decline records the decline of elicitation's call.
+func (r *recordingTools) Decline(_ context.Context, bearer string, elicitation *muster.URLElicitation) error {
+	_, err := r.answer(toolCall{bearer: bearer, declined: elicitation})
 	return err
 }
 
@@ -127,7 +127,7 @@ func teamReviewAdapter(t *testing.T, apiURL string, tools *recordingTools, opts 
 	options := append([]func(*slackadapter.Adapter){channelMode, func(a *slackadapter.Adapter) {
 		a.OBO = obo
 		a.Tools = tools
-		a.SignIns = tools
+		a.URLElicitations = tools
 	}}, opts...)
 	return newEventsAdapter(t, &stubGateway{}, apiURL, options...)
 }
@@ -195,7 +195,7 @@ const reviewSignInLink = "https://muster.example/oauth/proxy/start?state=abc123"
 // reviewSignIn is what muster answers for a tool whose server holds no grant
 // for the person yet: a URL elicitation of the sign-in link.
 func reviewSignIn() muster.Result {
-	return muster.Result{SignIn: &muster.SignIn{Message: "Sign in to example-repo-manager to continue.", URL: reviewSignInLink}}
+	return muster.Result{URLElicitation: &muster.URLElicitation{Message: "Sign in to example-repo-manager to continue.", URL: reviewSignInLink}}
 }
 
 // statusLine returns the context line under the review's buttons in its
@@ -812,7 +812,7 @@ func TestTeamReview_NotNowDeclines(t *testing.T) {
 
 // approvalAsk is muster's URL elicitation of a tool approval (tool approval): its message, its approval page.
 func approvalAsk() muster.Result {
-	return muster.Result{SignIn: &muster.SignIn{Message: "Confirm Approve change in repo-manager.", URL: "https://muster.example/approvals/0f3a9c", ElicitationID: "el-1"}}
+	return muster.Result{URLElicitation: &muster.URLElicitation{Message: "Confirm Approve change in repo-manager.", URL: "https://muster.example/approvals/0f3a9c", ElicitationID: "el-1"}}
 }
 
 // lastConnectButton returns the link and value of the latest ephemeral

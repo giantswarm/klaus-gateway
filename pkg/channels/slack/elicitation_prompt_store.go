@@ -24,20 +24,20 @@ func (a *Adapter) elicitationPrompts() store.ElicitationPromptStore {
 // storedElicitationContinuation is application state, separate from the MCP
 // wire messages. User identity and return-key verification belong to ElicitationPromptRecord.
 type storedElicitationContinuation struct {
-	HITLRequestID string                `json:"hitl_request_id,omitempty"`
-	Channel       string                `json:"channel"`
-	ThreadTS      string                `json:"thread_ts,omitempty"`
-	Elicitation   *muster.SignIn        `json:"elicitation,omitempty"`
-	Review        string                `json:"review,omitempty"`
-	Deny          bool                  `json:"deny,omitempty"`
-	Reason        string                `json:"reason,omitempty"`
-	Answer        *storedDecisionAnswer `json:"answer,omitempty"`
-	Held          *heldMessage          `json:"held,omitempty"`
-	TaskID        string                `json:"task_id,omitempty"`
-	Conversation  string                `json:"conversation,omitempty"`
-	ReplyChannel  string                `json:"reply_channel,omitempty"`
-	ReplyTS       string                `json:"reply_ts,omitempty"`
-	ElicitationID string                `json:"elicitation_id,omitempty"`
+	HITLRequestID string                 `json:"hitl_request_id,omitempty"`
+	Channel       string                 `json:"channel"`
+	ThreadTS      string                 `json:"thread_ts,omitempty"`
+	Elicitation   *muster.URLElicitation `json:"elicitation,omitempty"`
+	Review        string                 `json:"review,omitempty"`
+	Deny          bool                   `json:"deny,omitempty"`
+	Reason        string                 `json:"reason,omitempty"`
+	Answer        *storedDecisionAnswer  `json:"answer,omitempty"`
+	Held          *heldMessage           `json:"held,omitempty"`
+	TaskID        string                 `json:"task_id,omitempty"`
+	Conversation  string                 `json:"conversation,omitempty"`
+	ReplyChannel  string                 `json:"reply_channel,omitempty"`
+	ReplyTS       string                 `json:"reply_ts,omitempty"`
+	ElicitationID string                 `json:"elicitation_id,omitempty"`
 }
 
 type storedDecisionAnswer struct {
@@ -50,7 +50,7 @@ func storedContinuationOf(entry elicitationContinuation) storedElicitationContin
 		HITLRequestID: entry.requestID,
 		Channel:       entry.channel,
 		ThreadTS:      entry.threadTS,
-		Elicitation:   entry.signIn,
+		Elicitation:   entry.elicitation,
 		Review:        entry.review,
 		Deny:          entry.decision.deny,
 		Reason:        entry.decision.reason,
@@ -77,7 +77,7 @@ func decodeContinuation(p store.ElicitationPromptRecord) (elicitationContinuatio
 		slackUser:     p.UserID,
 		channel:       c.Channel,
 		threadTS:      c.ThreadTS,
-		signIn:        c.Elicitation,
+		elicitation:   c.Elicitation,
 		review:        c.Review,
 		decision:      teamReviewDecision{deny: c.Deny, reason: c.Reason},
 		held:          c.Held,
@@ -106,8 +106,8 @@ const returnValueSeparator = "."
 // buttons carry, and the link the prompt shows (promptLink).
 func (a *Adapter) mintPrompt(ctx context.Context, entry elicitationContinuation, link string) (promptID, shown string, err error) {
 	promptID = randomToken()
-	if entry.elicitationID == "" && entry.signIn != nil {
-		entry.elicitationID = entry.signIn.ElicitationID
+	if entry.elicitationID == "" && entry.elicitation != nil {
+		entry.elicitationID = entry.elicitation.ElicitationID
 	}
 	shown, returnKey := a.promptLink(link, promptID)
 	continuation, err := json.Marshal(storedContinuationOf(entry))

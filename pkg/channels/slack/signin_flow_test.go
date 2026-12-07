@@ -18,7 +18,7 @@ func signInTurn() [][]channels.OutboundDelta {
 	return [][]channels.OutboundDelta{
 		{{
 			Kind: channels.DeltaPrompt, TaskID: "task-1", Content: "Sign in to github",
-			Prompt: &channels.HitlPrompt{SignIn: &channels.HitlSignIn{
+			Prompt: &channels.HitlPrompt{URLElicitation: &channels.HitlURLElicitation{
 				ID: "sign-in-1", Server: "muster", Message: "Sign in to github to continue.",
 				URL: "https://gateway.example/oauth/proxy/start?s=1",
 			}, RequestID: "sign-in-1"},
@@ -146,7 +146,7 @@ func TestMCPSignIn_NotNowDeclines(t *testing.T) {
 func TestMCPSignIn_UnusableLinkIsNotOffered(t *testing.T) {
 	sent := &dispatches{}
 	turn := signInTurn()
-	turn[0][0].Prompt.SignIn.URL = "http://gateway.example/oauth/proxy/start?s=1"
+	turn[0][0].Prompt.URLElicitation.URL = "http://gateway.example/oauth/proxy/start?s=1"
 	gw := &stubGateway{sendQueue: turn}
 	gw.onDispatch = sent.record
 	fake, srv := connectorAdapter(t, gw)

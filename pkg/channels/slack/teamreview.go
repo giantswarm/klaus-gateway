@@ -560,17 +560,10 @@ func (a *Adapter) handleTeamReviewDenial(ctx context.Context, payload interactio
 // open (a second click is told who decided), and the decision's tool is
 // called as the clicker.
 //
-// What the tool answers decides the rest. A sign-in muster asks for (it does
-// not hold the person's grant for the tool's backend yet) turns into a
-// Connect prompt for the clicker; their click on its link accepts the
-// sign-in (accepted set), which submits the decision once they signed in, so
-// the person connects once and never clicks the review twice. A refusal — the manager finding the person outside
-// the team, the author of their own change, or anything else it will not do
-// — reopens the review and is written under the buttons once, naming the
-// clicker and the reason, where the clicker and the team both read it; so is
-// a manager the gateway could not reach. A success is written into the
-// message with the decider.
-func (a *Adapter) decideTeamReview(ctx context.Context, rv store.Review, clicker string, decision teamReviewDecision, accepted *muster.SignIn) {
+// A URL elicitation becomes a Connect prompt; its accept retries the call
+// (accepted set). A refusal or failure reopens the review and records the
+// reason under its buttons. A success records the decision in the message.
+func (a *Adapter) decideTeamReview(ctx context.Context, rv store.Review, clicker string, decision teamReviewDecision, accepted *muster.URLElicitation) {
 	// The person's own token is the identity the tool runs under; without a
 	// link there is nobody to act as, so the click is turned into a sign-in.
 	token, ok, signIn := a.humanToken(ctx, rv.Channel, "", clicker)
@@ -613,11 +606,11 @@ func (a *Adapter) decideTeamReview(ctx context.Context, rv store.Review, clicker
 		a.showTeamReviewStatus(ctx, rv, fmt.Sprintf(teamReviewStatusFailed, clicker, decision.noun()))
 		return
 	}
-	if res.SignIn != nil {
+	if res.URLElicitation != nil {
 		// Asked again after Done, the person gets the prompt again: a new
 		// call happens only on their next Done, never on their behalf.
 		a.releaseTeamReview(ctx, rv.ID)
-		a.promptTeamReviewConnect(ctx, rv, clicker, decision, res.SignIn, accepted != nil)
+		a.promptTeamReviewConnect(ctx, rv, clicker, decision, res.URLElicitation, accepted != nil)
 		return
 	}
 	if res.IsError {
@@ -825,7 +818,7 @@ func decidedNotice(rv store.Review) string {
 // remembers the review and the decision, so its Done submits the decision as
 // the person. stillAsked is set when muster asked again on the retry of an
 // earlier prompt's Done: the prompt is posted again, saying so.
-func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, clicker string, decision teamReviewDecision, signIn *muster.SignIn, stillAsked bool) {
+func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, clicker string, decision teamReviewDecision, elicitation *muster.URLElicitation, stillAsked bool) {
 	a.Logger.Info("slack: team review waits for the person at muster's link", "record", "team_review_connect",
 		"review", rv.ID, "team", rv.Team, "tool", rv.Tool, "slack_user", clicker, "denial", decision.deny, "still_asked", stillAsked)
 	status := fmt.Sprintf(teamReviewStatusConnecting, clicker, decision.verb())
@@ -834,13 +827,13 @@ func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, 
 	}
 	a.showTeamReviewStatus(ctx, rv, status)
 
-	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: clicker, channel: rv.Channel, signIn: signIn, review: rv.ID, decision: decision}, signIn.URL)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: clicker, channel: rv.Channel, elicitation: elicitation, review: rv.ID, decision: decision}, elicitation.URL)
 	if err != nil {
 		a.Logger.Warn("slack: team review connect prompt failed", "review", rv.ID, "user", clicker, "error", err)
 		a.tellPromptUnavailable(ctx, rv.Channel, clicker, "")
 		return
 	}
-	text := elicitationPromptText(signIn.Message, fmt.Sprintf(teamReviewConnectNotice, elicitationLead(stillAsked), decision.noun()), link, fmt.Sprintf(teamReviewConnectTail, decision.noun()))
+	text := elicitationPromptText(elicitation.Message, fmt.Sprintf(teamReviewConnectNotice, elicitationLead(stillAsked), decision.noun()), link, fmt.Sprintf(teamReviewConnectTail, decision.noun()))
 	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", clicker, text, link, promptID); err != nil {
 		a.Logger.Warn("slack: team review connect prompt failed", "review", rv.ID, "user", clicker, "error", err)
 	}
@@ -848,7 +841,7 @@ func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, 
 
 // resumeTeamReviewDecision is the continuation of a Connect prompt posted for
 // a review: the person agreed to open the link, so the decision they clicked
-// for is submitted again as them, accepting the sign-in. A review gone
+// for is submitted again as them, accepting the URL elicitation. A review gone
 // meanwhile (its TTL passed) is told to the person alone; so is a store that
 // does not answer.
 func (a *Adapter) resumeTeamReviewDecision(ctx context.Context, entry elicitationContinuation) {
@@ -866,20 +859,19 @@ func (a *Adapter) resumeTeamReviewDecision(ctx context.Context, entry elicitatio
 		a.Logger.Error("slack: team review resume without a tool caller", "review", entry.review)
 		return
 	}
-	a.decideTeamReview(ctx, rv, entry.slackUser, entry.decision, entry.signIn)
+	a.decideTeamReview(ctx, rv, entry.slackUser, entry.decision, entry.elicitation)
 }
 
 // callOrAccept calls tool as the person whose token it is, or, with accepted
-// set, accepts that sign-in instead: muster waits for it, then runs the call
-// it was asked for.
-func (a *Adapter) callOrAccept(ctx context.Context, token, tool string, args map[string]any, accepted *muster.SignIn) (muster.Result, error) {
+// set, retries the elicitation's saved call with their accept.
+func (a *Adapter) callOrAccept(ctx context.Context, token, tool string, args map[string]any, accepted *muster.URLElicitation) (muster.Result, error) {
 	if accepted == nil {
 		return a.Tools.CallTool(ctx, token, tool, args)
 	}
-	if a.SignIns == nil {
-		return muster.Result{}, errors.New("slack: no sign-in accepter")
+	if a.URLElicitations == nil {
+		return muster.Result{}, errors.New("slack: no URL elicitation answerer")
 	}
-	return a.SignIns.Accept(ctx, token, accepted)
+	return a.URLElicitations.Accept(ctx, token, accepted)
 }
 
 // teamReviewOutcome is the text the review message is rewritten to once it is

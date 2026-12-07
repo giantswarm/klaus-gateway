@@ -132,13 +132,13 @@ func TestCallTool_NoBearerNoCall(t *testing.T) {
 // The client declares URL elicitation, so a call that needs a sign-in is
 // answered with the link to open, not run; Accept retries it with the
 // person's accept, echoing muster's request state.
-func TestCallTool_SignInThenAccept(t *testing.T) {
+func TestCallTool_URLElicitationThenAccept(t *testing.T) {
 	fake := mustertest.New(nil)
 	defer fake.Close()
 	fake.CallTools = map[string]func(mustertest.Call) mustertest.Answer{
 		"x_agent-manager_start_session": func(call mustertest.Call) mustertest.Answer {
 			if !call.Accepted {
-				return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in to github to continue.", URL: "https://muster.example/oauth/proxy/start?s=1"}}
+				return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in to github to continue.", URL: "https://muster.example/oauth/proxy/start?s=1"}}
 			}
 			return mustertest.Answer{Text: `{"session":{"id":"s1"}}`}
 		},
@@ -147,14 +147,14 @@ func TestCallTool_SignInThenAccept(t *testing.T) {
 
 	res, err := client.CallTool(t.Context(), personToken, "x_agent-manager_start_session", map[string]any{"requestId": "r1"})
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
-	require.Equal(t, "Sign in to github to continue.", res.SignIn.Message)
-	require.Equal(t, "https://muster.example/oauth/proxy/start?s=1", res.SignIn.URL)
+	require.NotNil(t, res.URLElicitation)
+	require.Equal(t, "Sign in to github to continue.", res.URLElicitation.Message)
+	require.Equal(t, "https://muster.example/oauth/proxy/start?s=1", res.URLElicitation.URL)
 	require.False(t, res.Dispatched)
 
-	res, err = client.Accept(t.Context(), personToken, res.SignIn)
+	res, err = client.Accept(t.Context(), personToken, res.URLElicitation)
 	require.NoError(t, err)
-	require.Nil(t, res.SignIn)
+	require.Nil(t, res.URLElicitation)
 	require.Equal(t, muster.Result{Text: `{"session":{"id":"s1"}}`, Dispatched: true}, res)
 
 	calls := fake.Calls()
@@ -166,7 +166,7 @@ func TestCallTool_SignInThenAccept(t *testing.T) {
 	require.Equal(t, map[string]any{"requestId": "r1"}, calls[1].Args)
 }
 
-func TestCallTool_UnusableSignInLinkIsAnError(t *testing.T) {
+func TestCallTool_UnusableURLElicitationLinkIsAnError(t *testing.T) {
 	for name, link := range map[string]string{
 		"plain http": "http://muster.example/start",
 		"userinfo":   "https://alice@muster.example/start",
@@ -176,18 +176,18 @@ func TestCallTool_UnusableSignInLinkIsAnError(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fake := mustertest.New(map[string]func(map[string]any) mustertest.Answer{
 				"x_tool": func(map[string]any) mustertest.Answer {
-					return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in.", URL: link}}
+					return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in.", URL: link}}
 				},
 			})
 			defer fake.Close()
 
 			_, err := muster.NewClient(fake.URL).CallTool(t.Context(), personToken, "x_tool", nil)
-			require.ErrorIs(t, err, muster.ErrUnusableSignIn)
+			require.ErrorIs(t, err, muster.ErrUnusableURLElicitation)
 		})
 	}
 }
 
-func TestValidateSignInURL(t *testing.T) {
+func TestValidateElicitationURL(t *testing.T) {
 	for link, ok := range map[string]bool{
 		"https://muster.example/start?s=1":    true,
 		"http://127.0.0.1:8080/start":         true,
@@ -205,37 +205,37 @@ func TestValidateSignInURL(t *testing.T) {
 		"https://muster.example/<x>":          false,
 		"https://muster.example/\xff":         false,
 		"https://müster.example/start":        true,
-		"https://muster.example/" + strings.Repeat("a", muster.SignInURLMaxBytes-len("https://muster.example/")):   true,
-		"https://muster.example/" + strings.Repeat("a", muster.SignInURLMaxBytes-len("https://muster.example/")+1): false,
+		"https://muster.example/" + strings.Repeat("a", muster.ElicitationURLMaxBytes-len("https://muster.example/")):   true,
+		"https://muster.example/" + strings.Repeat("a", muster.ElicitationURLMaxBytes-len("https://muster.example/")+1): false,
 	} {
-		err := muster.ValidateSignInURL(link)
+		err := muster.ValidateElicitationURL(link)
 		if ok {
 			require.NoError(t, err, link)
 		} else {
-			require.ErrorIs(t, err, muster.ErrUnusableSignIn, link)
+			require.ErrorIs(t, err, muster.ErrUnusableURLElicitation, link)
 		}
 	}
 }
 
-func TestAccept_NoSignIn(t *testing.T) {
+func TestAccept_NoURLElicitation(t *testing.T) {
 	_, err := muster.NewClient("http://unused").Accept(t.Context(), personToken, nil)
 	require.Error(t, err)
 }
 
-func TestDecline_AnswersTheSignInAndRunsNothing(t *testing.T) {
+func TestDecline_AnswersTheURLElicitationAndRunsNothing(t *testing.T) {
 	fake := mustertest.New(nil)
 	defer fake.Close()
 	fake.CallTools = map[string]func(mustertest.Call) mustertest.Answer{
 		"x_tool": func(mustertest.Call) mustertest.Answer {
-			return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in.", URL: "https://muster.example/s"}}
+			return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in.", URL: "https://muster.example/s"}}
 		},
 	}
 	client := muster.NewClient(fake.URL)
 	res, err := client.CallTool(t.Context(), personToken, "x_tool", map[string]any{"a": "b"})
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
+	require.NotNil(t, res.URLElicitation)
 
-	require.NoError(t, client.Decline(t.Context(), personToken, res.SignIn))
+	require.NoError(t, client.Decline(t.Context(), personToken, res.URLElicitation))
 	calls := fake.Calls()
 	require.Len(t, calls, 2)
 	require.True(t, calls[1].Declined, "the retry carries the person's decline")
@@ -247,10 +247,10 @@ func TestDecline_AnswersTheSignInAndRunsNothing(t *testing.T) {
 // A muster slower to answer server/discover than mcp-go's legacy-detection
 // probe is still spoken to on 2026-07-28, so its sign-in arrives as a URL
 // elicitation rather than as an error of the older protocol.
-func TestCallTool_SlowDiscoverStillGetsTheSignIn(t *testing.T) {
+func TestCallTool_SlowDiscoverStillGetsTheURLElicitation(t *testing.T) {
 	fake := mustertest.New(map[string]func(map[string]any) mustertest.Answer{
 		"x_agent-manager_start_session": func(map[string]any) mustertest.Answer {
-			return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in.", URL: "https://muster.example/oauth/proxy/start?s=1"}}
+			return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in.", URL: "https://muster.example/oauth/proxy/start?s=1"}}
 		},
 	})
 	defer fake.Close()
@@ -270,7 +270,7 @@ func TestCallTool_SlowDiscoverStillGetsTheSignIn(t *testing.T) {
 
 	res, err := muster.NewClient(slow.URL).CallTool(t.Context(), personToken, "x_agent-manager_start_session", nil)
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
+	require.NotNil(t, res.URLElicitation)
 }
 
 // approvalElicitation is the URL elicitation muster answers a call that asks
@@ -287,17 +287,17 @@ const (
 func TestCallTool_ApprovalElicitationCarriesItsID(t *testing.T) {
 	fake := mustertest.New(map[string]func(map[string]any) mustertest.Answer{
 		"x_pagerduty_acknowledge_incident": func(map[string]any) mustertest.Answer {
-			return mustertest.Answer{SignIn: &mustertest.SignIn{Message: approvalMessage, URL: approvalURL, ElicitationID: approvalElicitationID}}
+			return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: approvalMessage, URL: approvalURL, ElicitationID: approvalElicitationID}}
 		},
 	})
 	defer fake.Close()
 
 	res, err := muster.NewClient(fake.URL).CallTool(t.Context(), personToken, "x_pagerduty_acknowledge_incident", map[string]any{"incident": "P123"})
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
-	require.Equal(t, approvalMessage, res.SignIn.Message)
-	require.Equal(t, approvalURL, res.SignIn.URL)
-	require.Equal(t, approvalElicitationID, res.SignIn.ElicitationID)
+	require.NotNil(t, res.URLElicitation)
+	require.Equal(t, approvalMessage, res.URLElicitation.Message)
+	require.Equal(t, approvalURL, res.URLElicitation.URL)
+	require.Equal(t, approvalElicitationID, res.URLElicitation.ElicitationID)
 }
 
 // urlElicitationRequired is muster's answer to a 2025-11-25 client as the
@@ -359,13 +359,13 @@ func TestCallTool_URLElicitationRequiredErrorThenAccept(t *testing.T) {
 
 	res, err := client.CallTool(t.Context(), personToken, "x_pagerduty_acknowledge_incident", map[string]any{"incident": "P123"})
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
-	require.Equal(t, approvalMessage, res.SignIn.Message)
-	require.Equal(t, approvalURL, res.SignIn.URL)
-	require.Equal(t, approvalElicitationID, res.SignIn.ElicitationID)
+	require.NotNil(t, res.URLElicitation)
+	require.Equal(t, approvalMessage, res.URLElicitation.Message)
+	require.Equal(t, approvalURL, res.URLElicitation.URL)
+	require.Equal(t, approvalElicitationID, res.URLElicitation.ElicitationID)
 	require.Empty(t, fake.Calls(), "the call did not run")
 
-	res, err = client.Accept(t.Context(), personToken, res.SignIn)
+	res, err = client.Accept(t.Context(), personToken, res.URLElicitation)
 	require.NoError(t, err)
 	require.Equal(t, muster.Result{Text: "acknowledged", Dispatched: true}, res)
 	calls := fake.Calls()
@@ -375,7 +375,7 @@ func TestCallTool_URLElicitationRequiredErrorThenAccept(t *testing.T) {
 }
 
 // A -32042 answer the gateway cannot show as one prompt is refused as an
-// unusable sign-in, and the call did not run: no elicitation, several, or one
+// unusable URL elicitation, and the call did not run: no elicitation, several, or one
 // that is not URL mode.
 func TestCallTool_URLElicitationRequiredErrorUnusable(t *testing.T) {
 	formElicitation := `{"mode":"form","elicitationId":"f1","message":"Pick one","requestedSchema":{"type":"object","properties":{}}}`
@@ -389,8 +389,8 @@ func TestCallTool_URLElicitationRequiredErrorUnusable(t *testing.T) {
 			fake := mustertest.New(nil)
 			defer fake.Close()
 			res, err := muster.NewClient(legacyAskingWith(t, fake, elicitations).URL).CallTool(t.Context(), personToken, "x_tool", nil)
-			require.ErrorIs(t, err, muster.ErrUnusableSignIn)
-			require.Nil(t, res.SignIn)
+			require.ErrorIs(t, err, muster.ErrUnusableURLElicitation)
+			require.Nil(t, res.URLElicitation)
 			require.Empty(t, fake.Calls(), "the call did not run")
 		})
 	}
@@ -404,9 +404,9 @@ func TestDecline_URLElicitationRequiredErrorSendsNothing(t *testing.T) {
 	client := muster.NewClient(legacyAsking(t, fake).URL)
 	res, err := client.CallTool(t.Context(), personToken, "x_tool", nil)
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
+	require.NotNil(t, res.URLElicitation)
 
-	require.NoError(t, client.Decline(t.Context(), personToken, res.SignIn))
+	require.NoError(t, client.Decline(t.Context(), personToken, res.URLElicitation))
 	require.Empty(t, fake.Calls())
 }
 
@@ -459,17 +459,17 @@ func TestAccept_RetryCarriesTheAskingCallsClientIdentity(t *testing.T) {
 		if approved && c.Bearer == "Bearer "+personToken {
 			return mustertest.Answer{Text: "ran"}
 		}
-		return mustertest.Answer{SignIn: &mustertest.SignIn{Message: approvalMessage, URL: approvalURL, ElicitationID: approvalElicitationID}}
+		return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: approvalMessage, URL: approvalURL, ElicitationID: approvalElicitationID}}
 	}}
 	client := muster.NewClient(fake.URL)
 
 	res, err := client.CallTool(t.Context(), personToken, "x_tool", map[string]any{"a": 1})
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
+	require.NotNil(t, res.URLElicitation)
 	mu.Lock()
 	approved = true
 	mu.Unlock()
-	res, err = client.Accept(t.Context(), personToken, res.SignIn)
+	res, err = client.Accept(t.Context(), personToken, res.URLElicitation)
 	require.NoError(t, err)
 	require.Equal(t, "ran", res.Text)
 
@@ -499,15 +499,13 @@ func TestCallTool_FallsBackToTheInitializeHandshake(t *testing.T) {
 	}
 }
 
-// A sign-in encoded by one process and decoded by another is accepted and
-// declined as the original would be: the same call, the same answer.
-func TestSignIn_JSONRoundTripRetriesTheSameCall(t *testing.T) {
+func TestURLElicitation_JSONRoundTripRetriesTheSameCall(t *testing.T) {
 	fake := mustertest.New(nil)
 	defer fake.Close()
 	fake.CallTools = map[string]func(mustertest.Call) mustertest.Answer{
 		"x_tool": func(call mustertest.Call) mustertest.Answer {
 			if !call.Accepted {
-				return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in.", URL: "https://muster.example/s"}}
+				return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in.", URL: "https://muster.example/s"}}
 			}
 			return mustertest.Answer{Text: "done"}
 		},
@@ -541,13 +539,14 @@ func TestSignIn_JSONRoundTripRetriesTheSameCall(t *testing.T) {
 	client := muster.NewClient(recording.URL)
 	res, err := client.CallTool(t.Context(), personToken, "x_tool", map[string]any{"a": "b"})
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
+	require.NotNil(t, res.URLElicitation)
 
-	encoded, err := json.Marshal(res.SignIn)
+	encoded, err := json.Marshal(res.URLElicitation)
 	require.NoError(t, err)
-	var decoded muster.SignIn
+	require.JSONEq(t, `{"message":"Sign in.","url":"https://muster.example/s","elicitation_id":"mustertest-x_tool","tool":"x_tool","arguments":{"a":"b"},"input_request_id":"sign_in","request_state":"mustertest-sign-in"}`, string(encoded))
+	var decoded muster.URLElicitation
 	require.NoError(t, json.Unmarshal(encoded, &decoded))
-	require.Equal(t, *res.SignIn, decoded)
+	require.Equal(t, *res.URLElicitation, decoded)
 
 	accepted, err := muster.NewClient(recording.URL).Accept(t.Context(), personToken, &decoded)
 	require.NoError(t, err)
@@ -569,9 +568,7 @@ func TestSignIn_JSONRoundTripRetriesTheSameCall(t *testing.T) {
 	require.NotEqual(t, requestIDs[1], requestIDs[2])
 }
 
-// A -32042 sign-in keeps what makes its retry the bare call again across an
-// encoding.
-func TestSignIn_JSONRoundTripKeepsURLElicitationRequired(t *testing.T) {
+func TestURLElicitation_JSONRoundTripKeepsURLElicitationRequired(t *testing.T) {
 	fake := mustertest.New(map[string]func(map[string]any) mustertest.Answer{
 		"x_pagerduty_acknowledge_incident": func(map[string]any) mustertest.Answer { return mustertest.Answer{Text: "acknowledged"} },
 	})
@@ -579,23 +576,23 @@ func TestSignIn_JSONRoundTripKeepsURLElicitationRequired(t *testing.T) {
 	client := muster.NewClient(legacyAsking(t, fake).URL)
 	res, err := client.CallTool(t.Context(), personToken, "x_pagerduty_acknowledge_incident", map[string]any{"incident": "P123"})
 	require.NoError(t, err)
-	require.NotNil(t, res.SignIn)
+	require.NotNil(t, res.URLElicitation)
 
-	encoded, err := json.Marshal(res.SignIn)
+	encoded, err := json.Marshal(res.URLElicitation)
 	require.NoError(t, err)
-	var decoded muster.SignIn
+	var decoded muster.URLElicitation
 	require.NoError(t, json.Unmarshal(encoded, &decoded))
-	require.Equal(t, *res.SignIn, decoded)
+	require.Equal(t, *res.URLElicitation, decoded)
 	require.NoError(t, client.Decline(t.Context(), personToken, &decoded))
-	require.Empty(t, fake.Calls(), "a decline of a -32042 sign-in sends nothing")
+	require.Empty(t, fake.Calls(), "a decline of a -32042 URL elicitation sends nothing")
 }
 
-func TestSignIn_JSONRoundTripPreservesArgumentNumbers(t *testing.T) {
+func TestURLElicitation_JSONRoundTripPreservesArgumentNumbers(t *testing.T) {
 	fake := mustertest.New(nil)
 	defer fake.Close()
 	fake.CallTools = map[string]func(mustertest.Call) mustertest.Answer{
 		"x_tool": func(mustertest.Call) mustertest.Answer {
-			return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Open the link.", URL: "https://muster.example/s"}}
+			return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Open the link.", URL: "https://muster.example/s"}}
 		},
 	}
 	arguments := map[string]any{
@@ -604,10 +601,10 @@ func TestSignIn_JSONRoundTripPreservesArgumentNumbers(t *testing.T) {
 	}
 	result, err := muster.NewClient(fake.URL).CallTool(t.Context(), personToken, "x_tool", arguments)
 	require.NoError(t, err)
-	require.NotNil(t, result.SignIn)
-	encoded, err := json.Marshal(result.SignIn)
+	require.NotNil(t, result.URLElicitation)
+	encoded, err := json.Marshal(result.URLElicitation)
 	require.NoError(t, err)
-	var restored muster.SignIn
+	var restored muster.URLElicitation
 	require.NoError(t, json.Unmarshal(encoded, &restored))
 	reencoded, err := json.Marshal(restored)
 	require.NoError(t, err)

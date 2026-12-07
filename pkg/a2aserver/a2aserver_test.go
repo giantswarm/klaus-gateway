@@ -757,7 +757,7 @@ func TestSessionStartUnansweredOrganizationLookupIsInternal(t *testing.T) {
 
 func TestSessionStartSignInReachesTheCaller(t *testing.T) {
 	const approval = "https://muster.example/approvals/1"
-	agents := &fakeAgents{startErrs: []error{&pkga2a.ConnectRequiredError{SignIn: &muster.SignIn{Message: "Confirm Start session in agent-manager.", URL: approval}}}}
+	agents := &fakeAgents{startErrs: []error{&pkga2a.ConnectRequiredError{URLElicitation: &muster.URLElicitation{Message: "Confirm Start session in agent-manager.", URL: approval}}}}
 	_, card := serve(t, agents)
 	caller := client(t, card, clientToken)
 	message := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))

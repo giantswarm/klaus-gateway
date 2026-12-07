@@ -224,7 +224,7 @@ func run(args []string) error {
 		// ServiceAccount identity.
 		if slackAdapter != nil {
 			slackAdapter.OBO = linker
-			slackAdapter.SignIns = musterClient
+			slackAdapter.URLElicitations = musterClient
 			slackAdapter.MusterURL = cfg.OBO.MusterURL
 			slackAdapter.ElicitationReturnURL = elicitationReturnURL
 			publicMux.Get(slackchannel.ElicitationReturnPath, slackAdapter.HandleElicitationReturn)
