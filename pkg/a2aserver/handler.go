@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -25,23 +26,25 @@ type Agents interface {
 	StreamWithConfig(ctx context.Context, sessionID string, message *a2a.Message, configuration *a2a.SendMessageConfig) iter.Seq2[a2a.Event, error]
 	Subscribe(ctx context.Context, taskID a2a.TaskID) iter.Seq2[a2a.Event, error]
 	GetTaskWithHistory(ctx context.Context, taskID a2a.TaskID, historyLength *int) (*a2a.Task, error)
+	ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error)
 	CancelTask(ctx context.Context, taskID a2a.TaskID) (*a2a.Task, error)
 	// AgentCard is the Agent Card of the agent ctx names (pkga2a.WithAgentRef).
 	AgentCard(ctx context.Context) (*a2a.AgentCard, error)
 }
 
 // Handler serves the A2A protocol methods of the channel. Push notification
-// configs and task listing are not offered.
+// configs are not offered.
 type Handler struct {
 	Agents Agents
 	// Card supplies the public endpoint and security schemes for per-agent cards.
 	Card *a2a.AgentCard
-	// Organizations names the organization of an agent's namespace. An
-	// A2A client addresses an agent as <organization>/<agent>; agents
-	// outside an organization, of an organization whose name is not
-	// unique, or of an organization's public namespace are not offered.
+	// Organizations names the organization of an agent's namespace and
+	// tells an organization's public namespace apart (tenant).
 	Organizations pkga2a.OrganizationNames
-	Logger        *slog.Logger
+	// PlatformNamespace is the installation's platform namespace, whose
+	// agents are addressed by their name alone. Empty offers none of them.
+	PlatformNamespace string
+	Logger            *slog.Logger
 
 	cards cardCache
 }
@@ -51,30 +54,63 @@ var _ a2asrv.RequestHandler = (*Handler)(nil)
 // errAgentNotOffered refuses a tenant that names no agent the caller may use.
 var errAgentNotOffered = fmt.Errorf("%w: the agent is not available to this caller", a2a.ErrUnauthorized)
 
-// tenant is the tenant an A2A client addresses agent by,
-// <organization>/<agent>; ok is false for an agent not offered to
-// A2A clients. An agent of an organization's public namespace is not offered:
-// it would have the address of the organization's own agent of its name. The
-// directory is asked here too, after it named the organization: a roster
-// listed before its first list completed carries no Public mark, and a
-// directory that has named an organization has completed its first list.
+// publicSegment separates an organization from the name of an agent of its
+// public namespace in an address.
+const publicSegment = "public"
+
+// tenant is the address an A2A client reaches agent by, in agent-manager's
+// terms: <agent> for an agent of the platform namespace (no organization),
+// <organization>/<agent> for an organization's own agent and
+// <organization>/public/<agent> for an agent of its public namespace
+// (organization and public). ok is false for an agent not offered: one that
+// cannot run, or whose organization the directory does not know or names
+// more than one organization by. Whether the caller may use the agent is the
+// roster's answer, listed as the caller.
 func (h *Handler) tenant(agent pkga2a.AgentInfo) (string, bool) {
-	if h.Organizations == nil || agent.Unavailable != "" || agent.Public {
+	if agent.Unavailable != "" {
+		return "", false
+	}
+	if h.PlatformNamespace != "" && agent.Namespace == h.PlatformNamespace {
+		return agent.Name, true
+	}
+	if h.Organizations == nil {
 		return "", false
 	}
 	org, _, ok := h.Organizations.Organization(agent.Namespace)
-	if !ok || h.Organizations.Public(agent.Namespace) || h.Organizations.Shared(org) {
+	if !ok || h.Organizations.Shared(org) {
+		return "", false
+	}
+	if h.Organizations.Public(agent.Namespace) {
+		return org + "/" + publicSegment + "/" + agent.Name, true
+	}
+	if agent.Public {
+		// The roster and the directory disagree on the namespace.
 		return "", false
 	}
 	return org + "/" + agent.Name, true
 }
 
+// validTenant reports whether tenant has the shape of an address (tenant):
+// one, two or three non-empty segments, the middle of three being public.
+func validTenant(tenant string) bool {
+	segments := strings.Split(tenant, "/")
+	if slices.Contains(segments, "") {
+		return false
+	}
+	switch len(segments) {
+	case 1, 2:
+		return true
+	case 3:
+		return segments[1] == publicSegment
+	}
+	return false
+}
+
 // agentContext returns ctx naming the agent tenant addresses, and the agent's
 // reference, resolved among the agents the caller may use.
 func (h *Handler) agentContext(ctx context.Context, tenant string) (context.Context, string, error) {
-	org, name, ok := strings.Cut(tenant, "/")
-	if !ok || org == "" || name == "" || strings.Contains(name, "/") {
-		return nil, "", fmt.Errorf("%w: tenant must name the agent as organization/agent", a2a.ErrInvalidParams)
+	if !validTenant(tenant) {
+		return nil, "", fmt.Errorf("%w: tenant must name the agent as <agent>, <organization>/<agent> or <organization>/public/<agent>", a2a.ErrInvalidParams)
 	}
 	agents, err := h.Agents.ListAgents(ctx)
 	if err != nil {
@@ -245,9 +281,22 @@ func (h *Handler) GetExtendedAgentCard(ctx context.Context, request *a2a.GetExte
 	return h.agentCard(ctx, request.Tenant)
 }
 
-// ListTasks is not offered.
-func (h *Handler) ListTasks(context.Context, *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
-	return nil, a2a.ErrUnsupportedOperation
+// ListTasks lists the tasks of the agent the caller may read: the agent
+// runtime answers for the caller's identity, so another caller's tasks are
+// never listed.
+func (h *Handler) ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
+	if req.HistoryLength != nil && *req.HistoryLength < 0 {
+		return nil, fmt.Errorf("%w: historyLength must be nonnegative", a2a.ErrInvalidParams)
+	}
+	ctx, _, err := h.agentContext(ctx, req.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	listed, err := h.Agents.ListTasks(ctx, req)
+	if err != nil {
+		return nil, h.refusal(ctx, "list tasks", err)
+	}
+	return listed, nil
 }
 
 // GetTaskPushConfig is not offered.

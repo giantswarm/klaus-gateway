@@ -51,7 +51,7 @@ func TestSocketMode_AcksAnEventAfterItsMessageIsQueued(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "100.000", "worker"))
 	// A turn holds the thread, so the message waits in the inbox.
-	require.True(t, a.acquireThread("D1", "100.000"))
+	require.True(t, a.acquireThread(t.Context(), "D1", "100.000"))
 	t.Cleanup(func() { a.releaseThread("D1", "100.000") })
 
 	queuedAtAck := make(chan bool, 1)

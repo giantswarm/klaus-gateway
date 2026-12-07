@@ -462,7 +462,7 @@ func (a *Adapter) handleDecisionAnswerSubmission(ctx context.Context, payload in
 // message of the bot's own is looked up, so every other message costs no
 // store read here; the app_mention twin of a reply that mentions the bot is
 // consumed with it.
-func (a *Adapter) answerDecisionReply(ctx context.Context, inner slackInnerEvent, admission *inboundAdmission) (func(context.Context), bool, error) {
+func (a *Adapter) answerDecisionReply(ctx context.Context, inner slackInnerEvent, dedup *inboundDedup) (func(context.Context), bool, error) {
 	if (inner.Type != evtMessage && inner.Type != evtAppMention) || inner.ThreadTS == "" || inner.ThreadTS == inner.TS ||
 		inner.BotID != "" || inner.User == "" || !routableSubtype(inner.SubType) ||
 		inner.ParentUserID == "" || inner.ParentUserID != a.botID(ctx) {
@@ -477,7 +477,7 @@ func (a *Adapter) answerDecisionReply(ctx context.Context, inner slackInnerEvent
 	if !found || (rv.Decision == nil && rv.Conversation == nil) {
 		return nil, false, nil
 	}
-	if duplicate, err := admission.reserve(ctx, messageDedupKey(inner.Channel, inner.TS)); duplicate || err != nil {
+	if duplicate, err := dedup.reserve(ctx, messageDedupKey(inner.Channel, inner.TS)); duplicate || err != nil {
 		return nil, true, err
 	}
 	if rv.Conversation != nil {
@@ -593,9 +593,14 @@ func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, us
 	}
 	a.showDecisionStatus(ctx, rv, fmt.Sprintf(status, user))
 
-	stateID, link := a.mintPrompt(connectorCompletion{slackUser: user, channel: rv.Channel, signIn: signIn, review: rv.ID, answer: &ans}, signIn.URL)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: user, channel: rv.Channel, signIn: signIn, review: rv.ID, answer: &ans}, signIn.URL)
+	if err != nil {
+		a.Logger.Warn("slack: decision connect prompt failed", "decision", rv.ID, "user", user, "error", err)
+		a.tellPromptUnavailable(ctx, rv.Channel, user, "")
+		return
+	}
 	text := elicitationPromptText(signIn.Message, fmt.Sprintf(decisionConnectNotice, elicitationLead(stillAsked)), link, decisionConnectTail)
-	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", user, text, link, stateID); err != nil {
+	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", user, text, link, promptID); err != nil {
 		a.Logger.Warn("slack: decision connect prompt failed", "decision", rv.ID, "user", user, "error", err)
 	}
 }
@@ -603,7 +608,7 @@ func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, us
 // resumeDecisionAnswer is the continuation of a Connect prompt posted for an
 // answer: the person agreed to open the link, so their answer is submitted
 // again, accepting the sign-in.
-func (a *Adapter) resumeDecisionAnswer(ctx context.Context, entry connectorCompletion) {
+func (a *Adapter) resumeDecisionAnswer(ctx context.Context, entry elicitationContinuation) {
 	rv, ok := a.decisionFor(ctx, entry.review, entry.slackUser)
 	if !ok {
 		return

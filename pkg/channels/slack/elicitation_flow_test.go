@@ -107,19 +107,22 @@ func TestURLElicitation_GenericPromptResumesOnDone(t *testing.T) {
 	_, fake, sent, srv := pauseOnApproval(t, "150.000")
 	responseSrv, capturedBody := newResponseURLCapture(t)
 
-	buttonURL, stateID, ok := connectButton(fake)
+	buttonURL, promptID, ok := connectButton(fake)
 	require.True(t, ok)
 	back, err := url.Parse(mustersReturn(t, buttonURL, nil))
 	require.NoError(t, err)
 	key := back.Query().Get("prompt")
-	require.Len(t, key, 22, "the return carries the prompt's own 128-bit key")
+	id, secret, found := strings.Cut(key, ".")
+	require.True(t, found)
+	require.Equal(t, promptID, id, "the return names the prompt")
+	require.Len(t, secret, 22, "the return carries the prompt's own 128-bit key")
 	wantLink := approvalURL + "?redirect=" + url.QueryEscape(gatewayReturnURL+"?prompt="+key)
 	require.Equal(t, wantLink, buttonURL, "muster's link with the return, nothing else")
 	require.Equal(t, "Open ↗ muster.example", ephemeralButtonLabel(fake, "connector_connect"))
 	require.Equal(t, "Done", ephemeralButtonLabel(fake, "elicitation_done"))
 	require.Equal(t, "Not now", ephemeralButtonLabel(fake, "sign_in_decline"))
 	doneValue, _ := buttonValue(fake, "elicitation_done")
-	require.Equal(t, stateID, doneValue)
+	require.Equal(t, promptID, doneValue)
 
 	blob := ephemeralJSON(fake)
 	require.Contains(t, blob, `"user":"U1"`)
@@ -128,18 +131,18 @@ func TestURLElicitation_GenericPromptResumesOnDone(t *testing.T) {
 	require.NotContains(t, blob, "sign in", "no sign-in wording")
 	require.Contains(t, fake.threadText(), "Waiting for <@U1> (asked by *muster*).")
 
-	sendClick(t, srv, "connector_connect", stateID, responseSrv.URL, true)
+	sendClick(t, srv, "connector_connect", promptID, responseSrv.URL, true)
 	time.Sleep(200 * time.Millisecond)
 	require.Empty(t, sent.resumes(), "opening the link resumes nothing")
 
 	for range 2 {
-		sendClick(t, srv, "elicitation_done", stateID, responseSrv.URL, true)
+		sendClick(t, srv, "elicitation_done", promptID, responseSrv.URL, true)
 	}
 	require.Eventually(t, func() bool { return len(sent.resumes()) == 1 }, flowWait, 20*time.Millisecond, "Done resumes the paused task")
 	resume := sent.resumes()[0]
 	require.Equal(t, channels.DecisionApprove, resume.Decision.Type, "Done accepts the elicitation; muster decides the outcome")
 	require.Equal(t, "elicit-1", resume.Decision.RequestID)
-	require.Equal(t, "U1", resume.Subject)
+	require.Equal(t, "U1", resume.SenderID)
 	require.Eventually(t, func() bool { return strings.Contains(capturedBody(), "Done. The agent continues.") },
 		flowWait, 20*time.Millisecond, "the prompt is replaced")
 	time.Sleep(200 * time.Millisecond)
@@ -277,7 +280,7 @@ func TestURLElicitation_ReturnNeedsThePromptsOwnValue(t *testing.T) {
 
 	getReturn(t, adapter, back)
 	require.Eventually(t, func() bool { return len(sent.resumes()) == 1 }, flowWait, 20*time.Millisecond, "muster's return resumes the prompt")
-	require.Equal(t, "U1", sent.resumes()[0].Subject, "as the person the prompt was posted for")
+	require.Equal(t, "U1", sent.resumes()[0].SenderID, "as the person the prompt was posted for")
 }
 
 // A link off muster's origin gets no return, so no return resumes its
@@ -322,18 +325,18 @@ func TestURLElicitation_ServerNameShowsAsWritten(t *testing.T) {
 
 // A Done or Not now that can continue nothing says so instead of doing
 // nothing (code review M1-KG-C-04, security review M1-KG-S-05): after muster's
-// return or an earlier Done the prompt was already answered; an unknown
-// state (expired, the app restarted, another replica posted it) can no
-// longer continue, and the person is told to ask again.
+// return or an earlier Done the prompt was already answered; a state the
+// prompt store does not hold (expired, or lost in a restart on the memory
+// store) can no longer continue, and the person is told to ask again.
 func TestURLElicitation_DeadDoneSaysWhy(t *testing.T) {
 	adapter, fake, sent, srv := pauseOnApproval(t, "158.000")
-	link, stateID, ok := connectButton(fake)
+	link, promptID, ok := connectButton(fake)
 	require.True(t, ok)
 	getReturn(t, adapter, mustersReturn(t, link, url.Values{"elicitationId": {approvalElicitationID}}))
 	require.Eventually(t, func() bool { return len(sent.resumes()) == 1 }, flowWait, 20*time.Millisecond)
 
 	answered, answeredBody := newResponseURLCapture(t)
-	sendClick(t, srv, "elicitation_done", stateID, answered.URL, true)
+	sendClick(t, srv, "elicitation_done", promptID, answered.URL, true)
 	require.Eventually(t, func() bool { return strings.Contains(answeredBody(), "This prompt was already answered.") },
 		flowWait, 20*time.Millisecond, "a Done after the return says the prompt was answered")
 
@@ -341,7 +344,7 @@ func TestURLElicitation_DeadDoneSaysWhy(t *testing.T) {
 	sendClick(t, srv, "elicitation_done", "state-of-another-process", gone.URL, true)
 	require.Eventually(t, func() bool { return strings.Contains(goneBody(), "This prompt can no longer continue") },
 		flowWait, 20*time.Millisecond, "a Done no process here knows says it can no longer continue")
-	require.Contains(t, goneBody(), "more than one")
+	require.Contains(t, goneBody(), "restarted and lost it")
 
 	declined, declinedBody := newResponseURLCapture(t)
 	sendClick(t, srv, "connector_decline", "state-of-another-process", declined.URL, true)

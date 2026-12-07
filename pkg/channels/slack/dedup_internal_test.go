@@ -7,10 +7,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
+	valkeystore "github.com/giantswarm/klaus-gateway/pkg/routing/store/valkey"
 )
 
 // A mention inside a channel thread is delivered as both app_mention and
@@ -56,6 +61,62 @@ func TestHandleInbound_CrossEventTypeTwinDeduped(t *testing.T) {
 	next.TS = "201.000"
 	handleNow(t.Context(), a, next, "Ev-next")
 	require.Equal(t, 2, gw.sendCount())
+}
+
+func TestHandleInbound_RetryAcrossReplicasDeduped(t *testing.T) {
+	for name, stores := range map[string]func(t *testing.T) (store.DedupStore, store.DedupStore){
+		"memory": func(t *testing.T) (store.DedupStore, store.DedupStore) {
+			s := memory.New()
+			t.Cleanup(func() { _ = s.Close() })
+			return s, s
+		},
+		"valkey": func(t *testing.T) (store.DedupStore, store.DedupStore) {
+			server := miniredis.RunT(t)
+			return newValkeyStore(t, server.Addr()), newValkeyStore(t, server.Addr())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, srv := newTestAdapter(t)
+			b := &Adapter{APIBase: a.APIBase, Secrets: a.Secrets, Logger: a.Logger}
+			b.gw = a.gw
+			a.Dedup, b.Dedup = stores(t)
+			require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "C1", "T9", func(entry *store.Entry, _ bool) bool {
+				entry.AgentRef, entry.Initiator = "worker", "U1"
+				return true
+			}))
+			for _, replica := range []*Adapter{a, b} {
+				replica.OBO = identOBO{}
+				replica.botUserID = "UBOT"
+				replica.started.Store(true)
+			}
+			mention := slackInnerEvent{
+				Type: evtAppMention, Channel: "C1", TS: "9.100", ThreadTS: "T9",
+				User: "U1", Text: "<@UBOT> login",
+			}
+			handleNow(t.Context(), a, mention, "Ev1")
+			require.Equal(t, int32(1), srv.ephemerals.Load(), "the first delivery is answered")
+			handleNow(t.Context(), b, mention, "Ev1")
+			require.Equal(t, int32(1), srv.ephemerals.Load(), "the retry on the other replica is not answered again")
+			twin := mention
+			twin.Type, twin.ChannelType = evtMessage, "channel"
+			handleNow(t.Context(), b, twin, "Ev2")
+			require.Equal(t, int32(1), srv.ephemerals.Load(), "the message twin with a different event ID is not answered again")
+			twin.TS = "9.200"
+			handleNow(t.Context(), b, twin, "Ev3")
+			require.Equal(t, int32(2), srv.ephemerals.Load(), "a new message still runs")
+			mention.TS = twin.TS
+			handleNow(t.Context(), a, mention, "Ev4")
+			require.Equal(t, int32(2), srv.ephemerals.Load(), "the app_mention twin is suppressed when message arrives first")
+		})
+	}
+}
+
+func newValkeyStore(t *testing.T, addr string) *valkeystore.Store {
+	t.Helper()
+	s, err := valkeystore.New(valkeystore.Options{URL: addr, Timeout: time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
 }
 
 // handleNow runs one event through handleInbound and then, on this goroutine,

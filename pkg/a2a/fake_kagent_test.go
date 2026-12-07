@@ -61,6 +61,7 @@ type fakeKagent struct {
 	requestExtensions []string
 	sendRequest       *a2apb.SendMessageRequest
 	taskRequest       *a2apb.GetTaskRequest
+	listRequest       *a2apb.ListTasksRequest
 	busy              bool // refuse a new task: one is active
 	// shareRefusal, when set, is the controller's refusal to share any
 	// session, answered to its creator as FailedPrecondition.
@@ -80,6 +81,11 @@ type fakeKagent struct {
 	// organization name -> namespace. Unset, list_organizations is not behind
 	// muster, so only an Agent of kagent starts.
 	organizations map[string]string
+	// bindRefusal, when set, is the fake agent-manager's answer to every
+	// start whose Session the controller created: muster refused the bind of
+	// its sandbox to the person, so agent-manager deletes the Session again
+	// and refuses the start. %s is the Session's id.
+	bindRefusal string
 
 	serverOpts []grpc.ServerOption // the controller's gRPC options (size limits)
 	clientOpts []grpc.DialOption   // the client connection's extra options
@@ -374,6 +380,31 @@ func (f *fakeKagent) GetTask(ctx context.Context, req *a2apb.GetTaskRequest) (*a
 	return pbconv.ToProtoTask(task)
 }
 
+// ListTasks mirrors the controller: the tasks of the tenant's Agent in the
+// sessions the caller reaches, those of req's context only when it names one.
+func (f *fakeKagent) ListTasks(ctx context.Context, req *a2apb.ListTasksRequest) (*a2apb.ListTasksResponse, error) {
+	f.record(ctx, "ListTasks")
+	if req.GetContextId() != "" {
+		if _, err := f.routedSession(ctx, req.GetTenant(), req.GetContextId(), ""); err != nil {
+			return nil, err
+		}
+	}
+	f.mu.Lock()
+	f.listRequest = req
+	var tasks []*a2apkg.Task
+	for _, task := range f.tasks {
+		session, ok := f.sessions[string(task.ContextID)]
+		if !ok || !f.reaches(ctx, session) || session.GetAgent().GetNamespace()+"/"+session.GetAgent().GetName() != req.GetTenant() {
+			continue
+		}
+		if req.GetContextId() == "" || string(task.ContextID) == req.GetContextId() {
+			tasks = append(tasks, task)
+		}
+	}
+	f.mu.Unlock()
+	return pbconv.ToProtoListTasksResponse(&a2apkg.ListTasksResponse{Tasks: tasks, TotalSize: len(tasks), PageSize: len(tasks)})
+}
+
 // SubscribeToTask serves a stored quiescent task whole, as the controller does,
 // and plays the configured events for one still running.
 func (f *fakeKagent) SubscribeToTask(req *a2apb.SubscribeToTaskRequest, stream grpc.ServerStreamingServer[a2apb.StreamResponse]) error {
@@ -534,7 +565,11 @@ func (f *fakeKagent) CreateSession(ctx context.Context, req *apiv1alpha1.CreateS
 	}
 	key := who + "|" + req.GetRequestId()
 	if id, ok := f.byRequest[key]; ok {
-		existing := f.sessions[id]
+		existing, live := f.sessions[id]
+		if !live {
+			// kagent keeps the request id of a Session deleted on request.
+			return nil, status.Error(codes.FailedPrecondition, "request_id belongs to a deleted Session")
+		}
 		if existing.GetAgent().GetName() != req.GetAgent().GetName() {
 			return nil, status.Error(codes.AlreadyExists, "request_id was already used for a different Session")
 		}

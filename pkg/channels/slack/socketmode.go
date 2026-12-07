@@ -205,7 +205,7 @@ func (c *socketModeClient) readLoop(ctx context.Context, ws *websocket.Conn) {
 		ev.receivedAt = time.Now()
 		next, err := c.adapter.handleInbound(ctx, ev, payload.EventID)
 		if err != nil {
-			c.logger.Warn("slack socket mode: event admission failed", "event_id", payload.EventID, "error", err)
+			c.logger.Warn("slack socket mode: event preparation failed", "event_id", payload.EventID, "error", err)
 			continue
 		}
 		ack()

@@ -47,6 +47,7 @@ func TestUsage_CarriesAcrossApprovalPause(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "deleted")
 	}, flowWait, 50*time.Millisecond, "approved turn completes")
+	waitThreadIdle(t, a, "800.000")
 
 	sendEvent(t, srv, dmThreadEvent("U1", "usage", "802.000", "800.000"))
 	require.Eventually(t, func() bool {
@@ -61,7 +62,7 @@ func TestUsage_CarriesAcrossApprovalPause(t *testing.T) {
 
 // A resume that fails before its stream starts re-stores the pending task, so
 // the paused A2A task is not stranded and a retry still resumes it.
-func TestTypedResume_FailureKeepsPendingTask(t *testing.T) {
+func TestTypedResume_FailureKeepsInterruptedTask(t *testing.T) {
 	fake := newFakeSlackAPI()
 	var mu sync.Mutex
 	var dispatched []channels.InboundMessage
@@ -131,7 +132,7 @@ func TestTypedResume_FailureKeepsPendingTask(t *testing.T) {
 // task: the buffered prose may be gone, but a later typed reply still resumes
 // the task instead of starting a fresh one (which would leave the paused task
 // dangling with an open tool call).
-func TestPromptFlushFailure_KeepsPendingTask(t *testing.T) {
+func TestPromptFlushFailure_KeepsInterruptedTask(t *testing.T) {
 	fake := newFakeSlackAPI()
 	fake.setFail("reactions.add", "missing_scope") // no reaction to clear at the handoff
 	fake.setFail(pathStartStream, "fatal_error")
@@ -250,7 +251,7 @@ func TestStop_CancelClearsWorkingReactionSilently(t *testing.T) {
 // become a decision (empty text would silently reject a generic prompt or
 // blank-approve an ask_user one): the task stays pending, the user is asked
 // for a text reply, and a later typed approval still resumes the original task.
-func TestAttachmentOnlyReply_LeavesPendingTaskAndAsksForText(t *testing.T) {
+func TestAttachmentOnlyReply_LeavesInterruptedTaskAndAsksForText(t *testing.T) {
 	fake := newFakeSlackAPI()
 	var mu sync.Mutex
 	var dispatched []channels.InboundMessage
@@ -410,9 +411,9 @@ func queueBehindPrompt(t *testing.T, n int) (*fakeSlackAPI, *stubGateway, func()
 // turn then pauses on: its sender never saw the card. It waits until the card
 // is answered, here by a click, and runs after the turn the click resumes.
 func TestQueue_MessageWaitsBehindAPromptItPredates(t *testing.T) {
-	_, gw, dispatched, srv := queueBehindPrompt(t, 1)
+	fake, gw, dispatched, srv := queueBehindPrompt(t, 1)
 
-	sendInteraction(t, srv, "hitl_approve", "900.000")
+	clickPosted(t, srv, fake, "hitl_approve", "900.000")
 	require.Eventually(t, func() bool { return gw.dispatchCount() == 3 }, flowWait, 20*time.Millisecond,
 		"the queued message runs after the resumed turn")
 	got := dispatched()

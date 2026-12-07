@@ -15,7 +15,7 @@ helm upgrade --install klaus-gateway helm/klaus-gateway \
   --namespace klaus-gateway --create-namespace
 ```
 
-The gateway needs muster 5.36.0 or later behind the agents: it attributes a `call_tool` result
+The gateway needs muster 5.68.1 or later behind the agents: it attributes a `call_tool` result
 to the tool muster reports it dispatched (see [channels-slack.md](channels-slack.md)).
 
 Traffic lands on the `klaus-gateway` `Service` (port 80, container port `server.port`). On an
@@ -170,10 +170,11 @@ expires server-side. Team reviews sit next to them under `klaus-gateway:review:`
 (the seven days as the key's expiry; the prefix follows `keyPrefix`, `route:` swapped for
 `review:`), and their updates are a compare-and-set, so replicas sharing the server cannot both
 approve one review. A thread's row is updated the same way, so two processes writing one row
-keep each other's fields. The gateway needs no volume and no API-server access. A thread's
-turn and its prompts are still held inside the one process that runs the Slack adapter, so with
-`slack.enabled` the chart keeps `replicaCount` at 1 and rolls the pod with the `Recreate`
-strategy. The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`,
+keep each other's fields. A URL elicitation prompt (a sign-in or an approval at muster's link)
+keeps what its *Done*, *Not now* or muster's return continues under `klaus-gateway:prompt:` +
+the prompt's id for 30 minutes, so any process continues it, once. The gateway needs no volume
+and no API-server access. Until the chart lifts its replica limit, with `slack.enabled` it keeps
+`replicaCount` at 1 and rolls the pod with the `Recreate` strategy. The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`,
 password under `valkey-password` in the platform Secret), which the gateway can share:
 
 ```yaml
@@ -257,7 +258,8 @@ ServiceMonitor). Beside the public mux's `klaus_gateway_requests_total` /
 
 - `klaus_gateway_turn_total{channel, outcome, failure_class}` -- turns that ended, by outcome:
   `completed`, `input_required` (paused on a prompt), `canceled` (the `stop` word, the stop button, a
-  closed stream), `shutdown` (the gateway's restart cut it short), `timeout` (the 30-minute turn
+  closed stream), `shutdown` (the gateway's restart cut it short), `lock_lost` (the process lost
+  the thread's turn lock; the process that takes it delivers the turn), `timeout` (the 30-minute turn
   deadline), `failed` (the task failed or the stream broke), `render_failed` (the task completed
   but the channel refused part of the answer), `send_failed` (the turn died before it was
   sent: the controller refused it), `connect_required` (the Session could not start: a
@@ -272,7 +274,10 @@ ServiceMonitor). Beside the public mux's `klaus_gateway_requests_total` /
   `failure_class`: `tools` (the agent's MCP tool set), `platform` (the connection to the
   controller or the runtime), `model` (the model or its provider), `policy` (a gateway policy
   refused it), `connection_required` (the person has not connected the provider account the
-  agent's model runs on, such as their ChatGPT subscription) or `unknown`; every other turn has none. One person's model error is noise; a
+  agent's model runs on, such as their ChatGPT subscription), `session_start` (agent-manager
+  refused to start the Session for a cause it names, such as muster refusing to bind its
+  sandbox to the person), `session_deleted` (the start's request id belongs to a deleted
+  Session, also after the start went again under the next one) or `unknown`; every other turn has none. One person's model error is noise; a
   burst of one class across people is an outage of that part of the platform, which
   `sum by (failure_class) (increase(klaus_gateway_turn_total{outcome=~"failed|send_failed"}[10m]))`
   shows (see [channels-slack.md](channels-slack.md#restarts-and-stop) for what each class tells

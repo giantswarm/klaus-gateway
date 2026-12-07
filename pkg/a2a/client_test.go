@@ -939,6 +939,31 @@ func TestClient_StartSession_FallsBackWhenTheNameIsRefused(t *testing.T) {
 	}
 }
 
+// agent-manager refuses a start as invalid when muster refuses the bind of the
+// Session's sandbox to the person as invalid, after it deleted the Session the
+// start created. The start's unnamed retry then meets that Session's request
+// id, so the start ends with the bind's refusal, which names the cause, and
+// with its request id spent: never as the request id of a deleted Session,
+// which would have the conversation start again into the same refusal.
+func TestClient_StartSession_ABindRefusedAsInvalidEndsWithItsCause(t *testing.T) {
+	const cause = "'s sandbox to you in muster failed, so the session was not started: muster: invalid request: the actor token is malformed"
+	f := readyFake(t)
+	f.bindRefusal = "invalid_request: binding session %s" + cause
+	client := f.serve(t, pkga2a.Config{})
+
+	_, err := client.StartSession(asUser(t.Context(), userToken), "sre-agent", "req-1", "what failed on prod?", workspaces.Grant{})
+	require.Len(t, f.deleted, 1, "agent-manager deleted the Session the start created")
+	var refused *pkga2a.StartRefusedError
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, "binding session "+f.deleted[0]+cause, refused.Reason)
+	require.NotErrorIs(t, err, pkga2a.ErrRequestOfDeletedSession)
+	require.ErrorIs(t, err, pkga2a.ErrRequestSpent, "the request id belongs to the deleted Session")
+	calls := f.muster.Calls()
+	require.Len(t, calls, 2, "the start and its unnamed retry")
+	_, named := calls[1].Args["sessionName"]
+	require.False(t, named)
+}
+
 func TestClient_StartSession_RefusesAnUnavailableAgent(t *testing.T) {
 	f := readyFake(t)
 	f.agents = append(f.agents,
@@ -1225,4 +1250,29 @@ func TestClientStreamPassesRequestMetadataAndRequestedExtensions(t *testing.T) {
 	}
 	require.Empty(t, fake.requestMetadata)
 	require.Equal(t, []string{pkga2a.HITLExtensionURI}, fake.requestExtensions, "a call without a caller requests HITL alone")
+	for _, err := range client.StreamWithConfig(pkga2a.WithClientExtensions(ctx), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{requested}, fake.requestExtensions, "an A2A client's call requests its own extensions only")
+}
+
+// ListTasks asks the controller as the caller, for the Agent the context
+// names, with the caller's filters and page.
+func TestClient_ListTasksAsksForTheAgentsTasksAsTheCaller(t *testing.T) {
+	f := readyFake(t)
+	f.tasks["task-1"] = &a2apkg.Task{ID: "task-1", ContextID: sessionID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted}}
+	client := f.serve(t, pkga2a.Config{})
+
+	listed, err := client.ListTasks(asUser(t.Context(), userToken), &a2apkg.ListTasksRequest{Tenant: "acme/sre-agent", ContextID: sessionID, PageSize: 10, PageToken: "next"})
+	require.NoError(t, err)
+	require.Len(t, listed.Tasks, 1)
+	require.Equal(t, a2apkg.TaskID("task-1"), listed.Tasks[0].ID)
+	require.Equal(t, sreTenant, f.listRequest.GetTenant(), "the Agent is the tenant, not the caller's address")
+	require.Equal(t, sessionID, f.listRequest.GetContextId())
+	require.EqualValues(t, 10, f.listRequest.GetPageSize())
+	require.Equal(t, "next", f.listRequest.GetPageToken())
+	require.Equal(t, []string{"Bearer " + userToken}, f.lastMD("ListTasks").Get("authorization"))
+
+	_, err = client.ListTasks(asUser(t.Context(), "stranger-jwt"), &a2apkg.ListTasksRequest{ContextID: sessionID})
+	require.Error(t, err, "another caller's context is refused by the controller")
 }

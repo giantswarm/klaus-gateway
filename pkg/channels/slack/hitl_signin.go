@@ -39,14 +39,14 @@ func (a *Adapter) postMCPSignInPrompt(ctx context.Context, client *slackAPIClien
 	if ts, err := client.postMessage(ctx, slackChannel, fmt.Sprintf(signInWaitingNote, slackUser, shownServerName(server)), threadID); err != nil {
 		a.Logger.Warn("slack: post sign-in waiting note failed", "thread", threadID, "error", err)
 	} else {
-		a.notePromptTS(slackChannel, threadID, pd.TaskID, ts)
+		a.notePromptTS(ctx, slackChannel, threadID, pd.TaskID, pd.Prompt.RequestID, ts)
 	}
 
 	decline := map[string]any{
 		bkType:     bkButton,
 		bkText:     map[string]any{bkType: bkPlainText, bkText: "Not now"},
 		bkActionID: signInDecline,
-		bkValue:    encodeHitlValue(threadID, pd.TaskID),
+		bkValue:    encodeHitlValue(threadID, pd.TaskID, pd.Prompt.RequestID),
 	}
 	lead := elicitationHeading(server, signIn.Message)
 	if err := muster.ValidateSignInURL(signIn.URL); err != nil {
@@ -59,13 +59,16 @@ func (a *Adapter) postMCPSignInPrompt(ctx context.Context, client *slackAPIClien
 		return client.postConnectEphemeral(ctx, slackChannel, threadID, slackUser, text, blocks)
 	}
 
-	stateID, link := a.mintPrompt(connectorCompletion{slackUser: slackUser, channel: slackChannel, threadTS: threadID, signInTask: pd.TaskID, elicitationID: signIn.ElicitationID}, signIn.URL)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: slackUser, channel: slackChannel, threadTS: threadID, taskID: pd.TaskID, elicitationID: signIn.ElicitationID, requestID: pd.Prompt.RequestID}, signIn.URL)
+	if err != nil {
+		return err
+	}
 	text := lead + "\n" + fmt.Sprintf(signInAskedBy, shownServerName(server)) + "\n" + signInLinkText(link) + "\n" + signInPromptTail
-	blocks := connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, stateID, false, client.authorizeAll)
+	blocks := connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, promptID, false, client.authorizeAll)
 	actions, _ := blocks[len(blocks)-1].(map[string]any)
 	elements := actions[bkElements].([]any)
 	// Open, Done, Not now, then Authorize all when offered.
-	actions[bkElements] = append([]any{elements[0], elicitationDoneButton(stateID), decline}, elements[1:]...)
+	actions[bkElements] = append([]any{elements[0], elicitationDoneButton(promptID), decline}, elements[1:]...)
 	return client.postConnectEphemeral(ctx, slackChannel, threadID, slackUser, text, blocks)
 }
 
@@ -122,26 +125,40 @@ func signInDecision(text string) *channels.HitlDecision {
 	return &channels.HitlDecision{Type: channels.DecisionApprove}
 }
 
-// pendingSignIn returns the thread's paused task when it is still the sign-in
-// taskID named, nil otherwise: the task resumed meanwhile, or the thread
-// paused again on another prompt.
-func (a *Adapter) pendingSignIn(slackChannel string, threadID, taskID string) *pendingTask {
-	task := a.peekPendingTask(slackChannel, threadID)
-	if task == nil || task.TaskID != taskID || !task.Prompt.IsSignIn() {
-		return nil
+// interruptedOnURLElicitation returns the thread's interrupted task when it is
+// still the URL elicitation taskID named, nil when another prompt or no task
+// is waiting. A read failure leaves the prompt's status unknown.
+func (a *Adapter) interruptedOnURLElicitation(ctx context.Context, slackChannel string, threadID, taskID string) (*interruptedTask, error) {
+	task, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
+	if err != nil {
+		return nil, err
 	}
-	return task
+	if task == nil || task.TaskID != taskID || !task.Prompt.IsSignIn() {
+		return nil, nil
+	}
+	return task, nil
 }
 
 // handleSignInDecline resumes a task paused on a sign-in with decline, for
 // the "Not now" click of its prompt.
 func (a *Adapter) handleSignInDecline(ctx context.Context, slackChannel, slackUser, value, responseURL string) {
 	v := decodeHitlValue(value)
-	task := a.pendingSignIn(slackChannel, v.Thread, v.Task)
+	task, err := a.interruptedOnURLElicitation(ctx, slackChannel, v.Thread, v.Task)
+	if err != nil {
+		a.Logger.Warn("slack: URL elicitation state unavailable, decline not sent", "thread", v.Thread, "error", err)
+		if noticeErr := a.apiClient().postEphemeralText(ctx, slackChannel, slackUser, v.Thread, answerStoreUnavailableNotice); noticeErr != nil {
+			a.Logger.Warn("slack: post store-unavailable notice failed", "thread", v.Thread, "error", noticeErr)
+		}
+		return
+	}
 	if task == nil {
 		if err := respondURL(ctx, responseURL, v.Thread, promptAnsweredNotice); err != nil {
 			a.Logger.Warn("slack: update sign-in prompt (answered) failed", "thread", v.Thread, "error", err)
 		}
+		return
+	}
+	if v.RequestID == "" || v.RequestID != task.Prompt.RequestID {
+		_ = respondURL(ctx, responseURL, v.Thread, promptSupersededNotice)
 		return
 	}
 	if err := respondURL(ctx, responseURL, v.Thread, signInDismissedNotice); err != nil {
@@ -152,7 +169,9 @@ func (a *Adapter) handleSignInDecline(ctx context.Context, slackChannel, slackUs
 		ChannelID: task.ChannelID,
 		ThreadID:  v.Thread,
 		Text:      signInDeclineText,
-		Subject:   slackUser,
+		SenderID:  slackUser,
+		TaskID:    task.TaskID,
+		Decision:  &channels.HitlDecision{Type: channels.DecisionReject, RequestID: v.RequestID},
 	}
 	a.background(func(ctx context.Context) {
 		if err := a.replayDispatch(ctx, msg, task.Channel); err != nil && !errors.Is(err, context.Canceled) {

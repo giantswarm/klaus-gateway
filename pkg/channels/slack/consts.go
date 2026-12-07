@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
@@ -116,21 +117,21 @@ const signInButtonLabel = "Sign in"
 // name.
 const musterCallToolMetaTool = "call_tool"
 
-// connectorCompletionTTL bounds a URL elicitation prompt's completion state:
+// elicitationPromptTTL bounds a URL elicitation prompt's completion state:
 // the window between the prompt posting and the person's Done or muster's
 // return. Matched to the longest a muster approval can be decided
 // (approval.ttl, at most 30m); past it Done says the prompt can no longer
 // continue.
-const connectorCompletionTTL = 30 * time.Minute
+const elicitationPromptTTL = 30 * time.Minute
 
 // What a Done or Not now that continues nothing tells the person: the prompt
 // was answered already (an earlier click, muster's return, or its flow
-// settled otherwise), or no completion state of it is here (past
-// connectorCompletionTTL, a restart, or another replica posted it; the state
-// lives in the process that posted the prompt).
+// settled otherwise), or the prompt store has no record of it (past
+// elicitationPromptTTL, or a restart on the memory store).
 const (
-	promptAlreadyContinuedNotice = "This prompt was already answered."
-	promptGoneNotice             = "This prompt can no longer continue: it is older than 30 minutes, or the app restarted or runs as more than one instance and another one posted it. Ask again (send your message again or click again where you started) to get a new prompt."
+	elicitationAnsweredNotice = "This prompt was already answered."
+	promptUnavailableNotice   = "This prompt could not be read or saved right now. Try again in a moment."
+	promptGoneNotice          = "This prompt can no longer continue: it is older than 30 minutes, or the app restarted and lost it. Ask again (send your message again or click again where you started) to get a new prompt."
 )
 
 // Texts of a task paused on an MCP server's URL elicitation
@@ -444,6 +445,13 @@ const busyNotice = "Still answering the previous message. Send this one again on
 // could not record the thread, so the turn was not run. Ephemeral, in-thread.
 const storeUnavailableNotice = "The thread state could not be read, so your message was not sent to the agent. Try again in a moment."
 
+// answerStoreUnavailableNotice tells a person who clicked a prompt that the
+// thread's row could not be read or written, so their answer did not reach
+// the agent; the prompt stays as it is.
+const answerStoreUnavailableNotice = "The thread state could not be accessed, so your answer was not sent to the agent. Try again in a moment."
+
+const promptNotReadyNotice = "This prompt is not ready to accept an answer. Try again in a moment."
+
 const tokenErrorNotice = "Your Giant Swarm sign-in could not be refreshed. Try again in a moment. If it keeps failing, mention the bot with `login` to sign in again."
 
 // loginRefreshFailedNotice is shown (ephemerally) before the sign-in prompt
@@ -538,7 +546,7 @@ const (
 // that starts a conversation of their own (%s), collaboratorWorkspaceUnavailableNote says why the check could
 // not decide (%s), collaboratorWorkspaceCheckFailedNote is the answer when
 // nobody could be asked, and collaboratorWorkspaceConnectTail follows the
-// connect prompt, whose message is held for pendingTTL;
+// connect prompt, whose message is held for heldTTL;
 // collaboratorWorkspaceHeldDroppedTail follows any other answer that drops
 // the messages held meanwhile. collaboratorWorkspaceAllowedTail follows the
 // initiator's
@@ -569,7 +577,7 @@ const accessDeniedNewcomerNotice = "The thread owner declined, so the agent does
 
 // parkedDropNotice is shown (ephemerally) to a user whose parked messages
 // overflowed the per-thread cap, so the drop is visible and the user knows to
-// resend. %d is maxParkedPerThread.
+// resend. %d is maxParkedMessages.
 const parkedDropNotice = "Only your last %d messages are held here; earlier ones were dropped. Send them again when the agent can act on your messages."
 
 // parkedDropNoticeTTL bounds how often the parked-drop notice repeats per
@@ -580,6 +588,8 @@ const parkedDropNoticeTTL = time.Hour
 // stopNothingRunningNotice replies to a stop in a thread with no in-flight
 // turn and no pending prompt, instead of falsely confirming a stop.
 const stopNothingRunningNotice = "Nothing is running in this thread."
+
+const stopUnconfirmedNotice = "The running turn could not be stopped. Try again."
 
 // stopStoppedNotice confirms a turn interrupted by the stop command. The
 // command's own message is in the thread above it, so the thread can already
@@ -596,16 +606,10 @@ const stopStoppedByNotice = "Stopped by <@%s>"
 // stop button, which enforce the same per-thread rule.
 const notPermittedNotice = "You can read this thread, but only the people the thread owner allowed can instruct the agent, and that includes commands. Post a message, and the owner can let you in."
 
-// signInLinkExpiredNote replaces a sign-in prompt whose link outlived its
-// state TTL once a fresh prompt is posted, so the dead button cannot be
-// mistaken for the live one. Only a DM prompt is rewritten this way; a channel
-// prompt is ephemeral and has no addressable ts.
-const signInLinkExpiredNote = "This sign-in link expired. Use the newer one below."
-
 // signInLinkSupersededNote leads a channel sign-in prompt that replaces one
 // whose link expired. Slack cannot rewrite or delete an ephemeral, so the dead
 // button stays on the user's screen until their client reloads; the fresh
-// prompt carries the warning that a DM's predecessor is rewritten to carry.
+// prompt identifies the replacement link.
 const signInLinkSupersededNote = "The earlier sign-in link expired. Use this one."
 
 // The sign-in card: its title, its body (%d is the link's lifetime in
@@ -630,9 +634,10 @@ const (
 // person whose Slack client was closed when the ephemeral went out. %s is the
 // people, as mentions.
 const (
-	signInWaitingFormat  = "Waiting for %s to sign in to Giant Swarm"
-	signInWaitingDMHint  = " (the sign-in link is in a direct message from the app)"
-	signInSignedInFormat = "%s signed in to Giant Swarm"
+	signInWaitingFormat        = "Waiting for %s to sign in to Giant Swarm"
+	signInWaitingDMHint        = " (the sign-in link is in a direct message from the app)"
+	signInSignedInFormat       = "%s signed in to Giant Swarm"
+	signInPromptsExpiredNotice = "The sign-in prompts in this thread expired. Send your message again to get a new link."
 )
 
 // The context line that leads a channel prompt's DM card: where the sign-in was
@@ -824,16 +829,59 @@ func startRefusedNote(err error) (string, bool) {
 	return fmt.Sprintf(startRefusedNoteFormat, escapeMrkdwn(reason)), true
 }
 
-// failureNote is the note of a turn that failed with err before the agent
-// answered: the class's own note, or failedNote when no class names it.
-func failureNote(err error) string {
+// sessionStartRefusedNoteFormat is the note of a Session start agent-manager
+// refused for a cause it names (channels.FailureSessionStart), such as muster
+// refusing to bind the Session to the person. The cause is agent-manager's
+// own sentence; sending the message again meets it again.
+const sessionStartRefusedNoteFormat = "The agent platform refused to start the conversation: %s. Nothing was sent to the agent, and sending the message again does not help until this is fixed."
+
+// sessionStartRefusedNote is the note of a Session start agent-manager
+// refused for a cause it names, when err is one.
+func sessionStartRefusedNote(err error) (string, bool) {
+	var refused *pkga2a.StartRefusedError
+	if !errors.As(err, &refused) {
+		return "", false
+	}
+	reason := strings.TrimSuffix(strings.Join(strings.Fields(refused.Reason), " "), ".")
+	if reason == "" {
+		return "", false
+	}
+	return fmt.Sprintf(sessionStartRefusedNoteFormat, escapeMrkdwn(reason)), true
+}
+
+// sessionDeletedNote is the note of a Session start refused because its
+// request id belongs to a Session deleted since, under the next request id
+// too (channels.FailureSessionDeleted). The thread's next start takes a new
+// one, so sending the message again starts a new Session.
+const sessionDeletedNote = "This thread's earlier session with the agent was deleted, so the conversation did not start again. Nothing was sent to the agent. Send your message again to start a new session."
+
+// causeNote is the note of a turn that failed with err before the agent saw
+// it, when err names its own cause: an agent the person may not use, a
+// Session that cannot be shared with them, a Session start refused with a
+// reason or for a cause agent-manager names, or the request id of a deleted
+// Session. A held message whose replay failed gets it too, in place of
+// "send it again".
+func causeNote(err error) (string, bool) {
 	if note, ok := notPermittedNote(err); ok {
-		return note
+		return note, true
 	}
 	if note, ok := shareNote(err); ok {
-		return note
+		return note, true
 	}
 	if note, ok := startRefusedNote(err); ok {
+		return note, true
+	}
+	if channels.ClassifyFailure(err) == channels.FailureSessionDeleted {
+		return sessionDeletedNote, true
+	}
+	return sessionStartRefusedNote(err)
+}
+
+// failureNote is the note of a turn that failed with err before the agent
+// answered: the note of its cause or its class, or failedNote when neither
+// names it.
+func failureNote(err error) string {
+	if note, ok := causeNote(err); ok {
 		return note
 	}
 	switch channels.ClassifyFailure(err) {

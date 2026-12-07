@@ -214,10 +214,10 @@ func TestConversation_SignInThenDelivers(t *testing.T) {
 
 	replyInConversation(t, srv, receipt, "U1", "1800000000.000002", "Are you there?")
 
-	var buttonURL, stateID string
+	var buttonURL, promptID string
 	waitFor(t, "a Connect prompt is posted to the person", func() bool {
 		var ok bool
-		buttonURL, stateID, ok = connectButton(fake)
+		buttonURL, promptID, ok = connectButton(fake)
 		return ok
 	})
 	prompt := fake.pathCalls("chat.postEphemeral")[0]
@@ -226,7 +226,7 @@ func TestConversation_SignInThenDelivers(t *testing.T) {
 	require.Equal(t, []string{"connector_connect", "elicitation_done", "connector_decline"}, actionIDs(blocksOf(prompt)))
 	require.Equal(t, reviewSignInLink, buttonURL, "muster's link, unchanged")
 
-	sendClick(t, srv, "elicitation_done", stateID, "", true)
+	sendClick(t, srv, "elicitation_done", promptID, "", true)
 
 	waitFor(t, "the sign-in is accepted as the person", func() bool { return len(tools.recorded()) == 2 })
 	accepted := tools.recorded()[1]
@@ -254,13 +254,13 @@ func TestConversation_StillAskedAfterDoneKeepsTheReply(t *testing.T) {
 	require.NoError(t, err)
 
 	replyInConversation(t, srv, receipt, "U1", "1800000000.000002", "Are you there?")
-	var stateID string
+	var promptID string
 	waitFor(t, "a prompt is posted", func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	})
-	sendClick(t, srv, "elicitation_done", stateID, "", true)
+	sendClick(t, srv, "elicitation_done", promptID, "", true)
 
 	waitFor(t, "the prompt is posted again", func() bool { return len(fake.pathCalls("chat.postEphemeral")) == 2 })
 	again := fake.pathCalls("chat.postEphemeral")[1]

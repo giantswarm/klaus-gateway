@@ -94,7 +94,7 @@ func parseBareCommand(text string) *command {
 // bareCommandFor returns the command msg runs as a plain word, or nil when the
 // message is something else. Three messages keep the word for what they
 // carry, since a consumed message is one the agent never sees.
-func (a *Adapter) bareCommandFor(msg channels.InboundMessage) *command {
+func (a *Adapter) bareCommandFor(ctx context.Context, msg channels.InboundMessage) *command {
 	cmd := parseBareCommand(msg.Text)
 	if cmd == nil {
 		return nil
@@ -132,11 +132,31 @@ func (a *Adapter) bareCommandFor(msg channels.InboundMessage) *command {
 	// An approval card is not a question: any text beside it is read as a
 	// rejection carrying that text, so the word stays the command and the
 	// card stays open. mute stays the command beside a question too, only to
-	// refuse: muting would leave the question unanswered (muteThread).
-	if task := a.peekPendingTask(msg.ChannelID, msg.ThreadID); cmd.Name != cmdMute && task != nil && (task.Prompt == nil || task.Prompt.IsAskUser()) {
+	// refuse: muting would leave the question unanswered (muteThread), so
+	// mute reads no row here. A row that cannot be read keeps the word for
+	// the command.
+	if cmd.Name == cmdMute {
+		return cmd
+	}
+	if task := a.peekQuestion(ctx, msg.ChannelID, msg.ThreadID); task != nil {
 		return nil
 	}
 	return cmd
+}
+
+// peekQuestion is threadID's interrupted task when it asks a question: an
+// ask_user card, or an interruption with no structured prompt. nil for an
+// approval, for no task, and when the row cannot be read.
+func (a *Adapter) peekQuestion(ctx context.Context, slackChannel, threadID string) *interruptedTask {
+	task, err := a.peekInterruptedTask(ctx, slackChannel, threadID)
+	if err != nil {
+		a.Logger.Warn("slack: read of the thread's interrupted task failed", "thread", threadID, "error", err)
+		return nil
+	}
+	if task == nil || (task.Prompt != nil && !task.Prompt.IsAskUser()) {
+		return nil
+	}
+	return task
 }
 
 // isBareStop reports whether text is the word "stop" on its own — the natural
@@ -337,15 +357,19 @@ func (a *Adapter) handleCommand(ctx context.Context, cmd *command, slackUser, sl
 		if !permittedOnly() {
 			return true
 		}
-		if a.stopThread(slackChannel, threadID) {
+		if a.stopThread(ctx, slackChannel, threadID) {
 			note(stopStoppedNotice)
+			return true
+		}
+		if a.lockedElsewhere(ctx, slackChannel, threadID) {
+			note(stopUnconfirmedNotice)
 			return true
 		}
 		// A thread paused on input-required has no in-flight turn to cancel; the
 		// paused task must be resolved with a rejection or the tool call dangles.
 		// Falling through to dispatch routes "stop" like a typed "stop" reply,
 		// which decisionFromText maps to a structured reject.
-		if a.hasPendingTask(slackChannel, threadID) {
+		if a.hasInterruptedTask(ctx, slackChannel, threadID) {
 			return false
 		}
 		note(stopNothingRunningNotice)

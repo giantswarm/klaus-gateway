@@ -32,6 +32,16 @@ const (
 	// of the person's own (a ChatGPT subscription) that they have not
 	// connected, so the egress refused to lend its credential.
 	FailureConnectionRequired FailureClass = "connection_required"
+	// FailureSessionStart: agent-manager refused to start the turn's Session
+	// for a cause it names (pkga2a.StartRefusedError), such as muster
+	// refusing to bind the Session's sandbox to the person. A retry does not
+	// get past it while the cause lasts.
+	FailureSessionStart FailureClass = "session_start"
+	// FailureSessionDeleted: the turn's Session start was refused because its
+	// request id belongs to a Session deleted since
+	// (pkga2a.ErrRequestOfDeletedSession), and so was the start under the
+	// next one. The thread's next start takes a new request id.
+	FailureSessionDeleted FailureClass = "session_deleted"
 	// FailureUnknown: nothing above matched.
 	FailureUnknown FailureClass = "unknown"
 )
@@ -98,7 +108,8 @@ var (
 )
 
 // ClassifyFailure returns the class of a turn's failure, FailureNone for a
-// nil error. The runtime's own reason, when it names a class, decides;
+// nil error. A refusal of the Session start decides by its type, whatever
+// the cause it quotes; then the runtime's own reason, when it names a class;
 // otherwise the order of the markers matters: a credential refusal quotes
 // the model call it refused, the tool set's failure quotes its transport
 // error and may quote a refusal, a model call's failure may quote its
@@ -110,6 +121,13 @@ func ClassifyFailure(err error) FailureClass {
 	}
 	if errors.Is(err, pkga2a.ErrAgentNotPermitted) {
 		return FailurePolicy
+	}
+	if errors.Is(err, pkga2a.ErrRequestOfDeletedSession) {
+		return FailureSessionDeleted
+	}
+	var refused *pkga2a.StartRefusedError
+	if errors.As(err, &refused) {
+		return FailureSessionStart
 	}
 	var reasoner FailureReasoner
 	if errors.As(err, &reasoner) {

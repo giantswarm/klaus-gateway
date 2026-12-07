@@ -360,7 +360,7 @@ func TestWorkspace_NewThreadAsksOnceAndStartsOneSessionWithTheGrant(t *testing.T
 	require.Equal(t, 1, created, "the next turns reuse the Session")
 	require.Len(t, workspacePrompts(fake), 1, "and ask nothing")
 	require.Equal(t, 1, wm.calls("list_workspaces"))
-	require.Equal(t, 1, wm.calls("authorize_workspace"))
+	require.Equal(t, 2, wm.calls("authorize_workspace"), "selection is checked before queueing and the grant is obtained again on dispatch")
 }
 
 // A sender with no workspaces is never asked: the Session starts at once,
@@ -465,7 +465,7 @@ func TestWorkspace_OnlyTheInitiatorChoosesAndARefusalKeepsThePrompt(t *testing.T
 	sendWorkspaceClick(t, srv, "U001", "100.000", "platform")
 	require.Eventually(t, func() bool { return len(captured()) == 1 }, flowWait, 20*time.Millisecond)
 	require.Equal(t, &store.WorkspaceChoice{Name: "platform"}, captured()[0].Workspace)
-	require.Equal(t, []string{"Bearer tok1", "Bearer tok1"}, authorizeBearers(wm), "authorized as the initiator only")
+	require.Equal(t, []string{"Bearer tok1", "Bearer tok1", "Bearer tok1"}, authorizeBearers(wm), "authorized as the initiator only, including the queued dispatch")
 }
 
 func authorizeBearers(wm *fakeWorkspaceManager) []string {
@@ -501,7 +501,6 @@ func TestWorkspace_RestartBetweenPromptAndClickCompletesTheStart(t *testing.T) {
 	gw2, captured := captureDispatch(shared)
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL, withWorkspaces(wm))
 	a2.Open()
-	a2.WaitHeldRestored()
 
 	sendWorkspaceClick(t, srv2, "U001", "100.000", "platform")
 	require.Eventually(t, func() bool { return len(captured()) == 1 }, flowWait, 20*time.Millisecond, "the held message starts the Session after the restart")
@@ -514,6 +513,63 @@ func TestWorkspace_RestartBetweenPromptAndClickCompletesTheStart(t *testing.T) {
 }
 
 // A click on a prompt that is no longer open says so and starts nothing.
+func TestWorkspace_PostFailureQueuesInputWithoutWorkspace(t *testing.T) {
+	fake := newFakeSlackAPI()
+	fake.setFail("chat.postMessage", "fatal_error")
+	api := fake.server(t)
+	wm := newFakeWorkspaceManager(t)
+	shared := slackadapter.NewMemoryRecorder()
+	gateway, captured := captureDispatch(shared)
+	adapter, server := newEventsAdapter(t, gateway, api.URL, withWorkspaces(wm))
+	openConversationIn(t, shared, "C1", "100.000", "U001", "test-agent")
+	sendEvent(t, server, mention("U001", "<@UBOT> first message", "100.000", ""))
+	require.Eventually(t, func() bool { return len(captured()) == 1 }, flowWait, 20*time.Millisecond)
+	require.Equal(t, "first message", captured()[0].Text)
+	require.Equal(t, &store.WorkspaceChoice{None: true}, captured()[0].Workspace)
+	waitThreadIdle(t, adapter, "100.000")
+	require.Eventually(t, func() bool { return !heldIn(t, shared, "C1", "100.000") }, flowWait, 20*time.Millisecond)
+}
+
+func TestWorkspace_UnpostedPromptIsRecoveredOnNextMessage(t *testing.T) {
+	fake := newFakeSlackAPI()
+	api := fake.server(t)
+	wm := newFakeWorkspaceManager(t)
+	routes := memory.New()
+	t.Cleanup(func() { _ = routes.Close() })
+	kagent := newWorkspaceKagent()
+	shared := &channels.Facade{Agent: kagent, Routes: routes, ThreadTTL: channels.DefaultThreadTTL}
+	a1, srv1 := newEventsAdapter(t, shared, api.URL, withWorkspaces(wm))
+	openConversationIn(t, shared, "C1", "100.000", "U001", "test-agent")
+	sendEvent(t, srv1, mention("U001", "<@UBOT> first message", "100.000", ""))
+	require.Eventually(t, func() bool { return len(workspacePrompts(fake)) == 1 }, flowWait, 20*time.Millisecond)
+	waitThreadIdle(t, a1, "100.000")
+	require.NoError(t, a1.Stop(t.Context()))
+	row, _, err := shared.ThreadRecord(t.Context(), "slack", "C1", "100.000")
+	require.NoError(t, err)
+	var held map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(row.Held, &held))
+	var prompt map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(held["workspace"], &prompt))
+	delete(prompt, "prompt_ts")
+	held["workspace"], err = json.Marshal(prompt)
+	require.NoError(t, err)
+	raw, err := json.Marshal(held)
+	require.NoError(t, err)
+	require.NoError(t, shared.UpdateThreadRecord(t.Context(), "slack", "C1", "100.000", func(entry *store.Entry, _ bool) bool {
+		entry.Held = raw
+		return true
+	}))
+	a2, srv2 := newEventsAdapter(t, shared, api.URL, withWorkspaces(wm))
+	a2.Open()
+	sendEvent(t, srv2, mention("U001", "<@UBOT> second message", "101.000", "100.000"))
+	require.Eventually(t, func() bool { return len(workspacePrompts(fake)) == 2 }, flowWait, 20*time.Millisecond)
+	sendWorkspaceClick(t, srv2, "U001", "100.000", "platform")
+	require.Eventually(t, func() bool { _, _, turns := kagent.state(); return len(turns) == 2 }, flowWait, 20*time.Millisecond)
+	_, _, turns := kagent.state()
+	require.Contains(t, turns[0], "first message")
+	require.Contains(t, turns[1], "second message")
+}
+
 func TestWorkspace_ClickOnAClosedPromptStartsNothing(t *testing.T) {
 	fake := newFakeSlackAPI()
 	api := fake.server(t)
@@ -548,9 +604,9 @@ func TestWorkspace_SignInChallengeOnTheListingGetsTheConnectPrompt(t *testing.T)
 
 	openConversationIn(t, facade, "C1", "100.000", "U001", "test-agent")
 	sendEvent(t, srv, mention("U001", "<@UBOT> what failed on prod?", "100.000", ""))
-	var buttonURL, stateID string
+	var buttonURL, promptID string
 	var ok bool
-	require.Eventually(t, func() bool { buttonURL, stateID, ok = connectButton(fake); return ok }, flowWait, 20*time.Millisecond,
+	require.Eventually(t, func() bool { buttonURL, promptID, ok = connectButton(fake); return ok }, flowWait, 20*time.Millisecond,
 		"the Connect prompt for the workspace-manager")
 	require.Equal(t, workspaceManagerSignInLink, buttonURL, "muster's own sign-in link, unchanged")
 	require.Contains(t, allText(fake.pathCalls("chat.postEphemeral")), "Sign in to workspace-manager to continue.")
@@ -571,7 +627,7 @@ func TestWorkspace_SignInChallengeOnTheListingGetsTheConnectPrompt(t *testing.T)
 	require.Contains(t, log.String(), "record=session_connect_required")
 
 	wm.challenge("tok1", false)
-	sendSignInConsent(t, srv, "U001", stateID)
+	sendSignInConsent(t, srv, "U001", promptID)
 	require.Eventually(t, func() bool {
 		for _, call := range wm.Calls() {
 			if call.Accepted && call.Tool == workspaceToolsPrefix+"list_workspaces" {
@@ -587,11 +643,11 @@ func TestWorkspace_SignInChallengeOnTheListingGetsTheConnectPrompt(t *testing.T)
 }
 
 // sendSignInConsent posts user's click on a Connect prompt's Done button
-// carrying stateID, on an ephemeral prompt.
-func sendSignInConsent(t *testing.T, srv *httptest.Server, user, stateID string) {
+// carrying promptID, on an ephemeral prompt.
+func sendSignInConsent(t *testing.T, srv *httptest.Server, user, promptID string) {
 	t.Helper()
 	postInteraction(t, srv, map[string]any{
 		"type": "block_actions", "user": map[string]any{"id": user}, "container": map[string]any{"type": "message", "is_ephemeral": true},
-		"actions": []any{map[string]any{"action_id": "elicitation_done", "value": stateID}},
+		"actions": []any{map[string]any{"action_id": "elicitation_done", "value": promptID}},
 	})
 }

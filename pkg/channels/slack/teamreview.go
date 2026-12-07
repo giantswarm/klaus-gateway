@@ -17,7 +17,6 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
-	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
 // The team review is the prompt kind a manager posts into a team's channel
@@ -835,9 +834,14 @@ func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, 
 	}
 	a.showTeamReviewStatus(ctx, rv, status)
 
-	stateID, link := a.mintPrompt(connectorCompletion{slackUser: clicker, channel: rv.Channel, signIn: signIn, review: rv.ID, decision: decision}, signIn.URL)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: clicker, channel: rv.Channel, signIn: signIn, review: rv.ID, decision: decision}, signIn.URL)
+	if err != nil {
+		a.Logger.Warn("slack: team review connect prompt failed", "review", rv.ID, "user", clicker, "error", err)
+		a.tellPromptUnavailable(ctx, rv.Channel, clicker, "")
+		return
+	}
 	text := elicitationPromptText(signIn.Message, fmt.Sprintf(teamReviewConnectNotice, elicitationLead(stillAsked), decision.noun()), link, fmt.Sprintf(teamReviewConnectTail, decision.noun()))
-	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", clicker, text, link, stateID); err != nil {
+	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", clicker, text, link, promptID); err != nil {
 		a.Logger.Warn("slack: team review connect prompt failed", "review", rv.ID, "user", clicker, "error", err)
 	}
 }
@@ -847,7 +851,7 @@ func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, 
 // for is submitted again as them, accepting the sign-in. A review gone
 // meanwhile (its TTL passed) is told to the person alone; so is a store that
 // does not answer.
-func (a *Adapter) resumeTeamReviewDecision(ctx context.Context, entry connectorCompletion) {
+func (a *Adapter) resumeTeamReviewDecision(ctx context.Context, entry elicitationContinuation) {
 	rv, found, err := a.reviews().GetReview(ctx, entry.review)
 	if err != nil {
 		a.Logger.Warn("slack: team review lookup failed", "record", "team_review_store_failed", "review", entry.review, "slack_user", entry.slackUser, "error", err)
@@ -971,19 +975,12 @@ func (a *Adapter) linkedSubject(slackUser string) string {
 // --- review records: one atomic update of the store's record per transition ---
 
 // reviews returns the store the review records live in: Adapter.Reviews, the
-// gateway's store, or — for an adapter given none (tests, a gateway without a
-// store) — an in-process memory store, so the records live for the life of
-// the process as on --store=memory.
+// gateway's store, or localStore for an adapter given none.
 func (a *Adapter) reviews() store.ReviewStore {
 	if a.Reviews != nil {
 		return a.Reviews
 	}
-	a.reviewsMu.Lock()
-	defer a.reviewsMu.Unlock()
-	if a.memReviews == nil {
-		a.memReviews = memory.New()
-	}
-	return a.memReviews
+	return a.localStore()
 }
 
 // claimTeamReview marks the review as being decided by user, as one atomic

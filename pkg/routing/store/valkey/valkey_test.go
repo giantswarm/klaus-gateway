@@ -54,7 +54,7 @@ func TestKeyLayout(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	e := store.Entry{
 		AgentRef: "kagent/sre-agent", AgentInstanceID: "0192f1c2-7d1e-7a3b-9c4d-5e6f7a8b9c0d", TaskID: "task-1",
-		Resume:    map[string]string{"slack_user": "U1", "message_ts": "1700000000.000200"},
+		Recovery:  map[string]string{"slack_user": "U1", "message_ts": "1700000000.000200"},
 		Initiator: "U1", Granted: []string{"U2"},
 		CreatedAt: now, LastSeen: now,
 	}
@@ -78,7 +78,7 @@ func TestKeyLayout(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, e.TaskID, back.TaskID)
-	require.Equal(t, e.Resume, back.Resume)
+	require.Equal(t, e.Recovery, back.Recovery)
 	require.Equal(t, e.Granted, back.Granted)
 	require.True(t, e.LastSeen.Equal(back.LastSeen))
 }

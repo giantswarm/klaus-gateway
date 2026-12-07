@@ -1,10 +1,7 @@
-// Package valkey provides a Valkey-backed implementation of store.Store: one
-// key per routing entry, the JSON-encoded entry as its value, the entry's TTL
-// as the key's expiry; team reviews the same way under their own prefix, their
-// updates a compare-and-set so replicas cannot both claim one review. It is
-// the store installations run: the platform already operates a Valkey for
-// muster's token store, so the routing table shares it and survives a gateway
-// restart without a volume or API-server access.
+// Package valkey persists routing entries, reviews, delivery deduplication
+// records and prompt records as JSON under separate key prefixes with
+// server-side expiry.
+// Compare-and-set coordinates concurrent updates across replicas.
 //
 // Dialing and each command are bounded by Options.Timeout. A compare-and-set
 // update shares one deadline across all its attempts.
@@ -45,9 +42,12 @@ const (
 	minExpiry = time.Millisecond
 
 	// routeSuffix is the last segment of the default routing prefix; the
-	// review prefix is derived by swapping it (see Store.reviewPrefix).
+	// review and deduplication prefixes are derived by swapping it (see
+	// Store.reviewPrefix).
 	routeSuffix       = "route:"
 	reviewSuffix      = "review:"
+	dedupSuffix       = "dedup:"
+	promptSuffix      = "prompt:"
 	maxUpdateAttempts = 32
 )
 
@@ -94,10 +94,18 @@ type Store struct {
 	// with them. It sits next to the routing keys, not under them, so the
 	// routing SCAN never reads a review.
 	reviewPrefix string
+	// dedupPrefix namespaces the delivery deduplication keys, derived from KeyPrefix
+	// as reviewPrefix is, with "dedup:".
+	dedupPrefix string
+	// promptPrefix namespaces the prompt keys, derived from KeyPrefix as
+	// reviewPrefix is, with "prompt:".
+	promptPrefix string
+	// locker takes the locks of processes sharing the server (Locker).
+	locker *Locker
 
-	mu     sync.Mutex
-	client valkeygo.Client
-	closed bool
+	connectionGate chan struct{}
+	client         valkeygo.Client
+	closed         bool
 
 	// keyLocks serialise Update on one key inside this process, so writers
 	// of one row in the same process do not spend each other's
@@ -118,15 +126,20 @@ func New(opts Options) (*Store, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = DefaultTimeout
 	}
+	base := strings.TrimSuffix(opts.KeyPrefix, routeSuffix)
 	return &Store{
-		opts:         opts,
-		reviewPrefix: strings.TrimSuffix(opts.KeyPrefix, routeSuffix) + reviewSuffix,
+		connectionGate: make(chan struct{}, 1),
+		opts:           opts,
+		reviewPrefix:   base + reviewSuffix,
+		dedupPrefix:    base + dedupSuffix,
+		promptPrefix:   base + promptSuffix,
+		locker:         newLocker(opts, base+lockSuffix),
 	}, nil
 }
 
 // Get returns the entry for k, or (_, false, nil) when absent or expired.
 func (s *Store) Get(ctx context.Context, k store.Key) (store.Entry, bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return store.Entry{}, false, err
 	}
@@ -183,7 +196,7 @@ func (s *Store) Update(ctx context.Context, k store.Key, mutate func(e *store.En
 	mu := s.keyLock(k)
 	mu.Lock()
 	defer mu.Unlock()
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
@@ -250,7 +263,7 @@ func (s *Store) keyLock(k store.Key) *sync.Mutex {
 // routing key is skipped: a key of an older layout outlives the upgrade until
 // an operator removes it, and must not break the listing.
 func (s *Store) List(ctx context.Context) ([]store.KeyEntry, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +311,7 @@ func (s *Store) List(ctx context.Context) ([]store.KeyEntry, error) {
 // its TTL (counted from PostedAt) as the key's expiry; one that has already
 // expired removes the key instead.
 func (s *Store) PutReview(ctx context.Context, r store.Review) error {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
@@ -321,7 +334,7 @@ func (s *Store) PutReview(ctx context.Context, r store.Review) error {
 
 // GetReview returns the record for id, or (_, false, nil) when absent or expired.
 func (s *Store) GetReview(ctx context.Context, id string) (store.Review, bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return store.Review{}, false, err
 	}
@@ -338,7 +351,7 @@ func (s *Store) GetReview(ctx context.Context, id string) (store.Review, bool, e
 // re-read, and mutate runs again on it. Replicas sharing the server therefore
 // never lose each other's writes — two clicks cannot both claim one review.
 func (s *Store) UpdateReview(ctx context.Context, id string, mutate func(r *store.Review) bool) (bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -375,9 +388,51 @@ func decodeReview(raw []byte, now time.Time) (store.Review, bool, error) {
 	return r, true, nil
 }
 
+// UpdateDedup atomically updates a delivery record with server-side expiry.
+func (s *Store) UpdateDedup(ctx context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, s.dedupKey(key), "dedup record", func(a store.DedupRecord) time.Time { return a.ExpiresAt }, mutate)
+}
+
+// UpdatePrompt atomically updates a prompt record with server-side expiry.
+func (s *Store) UpdatePrompt(ctx context.Context, id string, mutate func(p *store.PromptRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, s.promptKey(id), "prompt record", func(p store.PromptRecord) time.Time { return p.ExpiresAt }, mutate)
+}
+
+// updateExpiring is UpdateDedup and UpdatePrompt on key, a record named what
+// that ends at expiresAt. A record is found while its key lives: the server's
+// expiry decides, so a reader's clock cannot end another pod's record early.
+func updateExpiring[R any](ctx context.Context, s *Store, key, what string, expiresAt func(R) time.Time, mutate func(r *R, found bool) bool) error {
+	c, err := s.conn(ctx)
+	if err != nil {
+		return err
+	}
+	return s.compareAndSet(ctx, c, key, func(raw []byte) ([]byte, time.Duration, bool, error) {
+		now := time.Now()
+		var r R
+		found := raw != nil
+		if found {
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return nil, 0, false, fmt.Errorf("valkey: decode %s: %w", what, err)
+			}
+		}
+		if !mutate(&r, found) {
+			return nil, 0, false, nil
+		}
+		ttl := expiresAt(r).Sub(now)
+		if ttl <= 0 {
+			return nil, 0, true, nil
+		}
+		buf, err := json.Marshal(r)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("valkey: encode %s: %w", what, err)
+		}
+		return buf, max(ttl, minExpiry), true, nil
+	})
+}
+
 // Ping checks the connection; the readiness probe uses it instead of List.
 func (s *Store) Ping(ctx context.Context) error {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
@@ -389,9 +444,10 @@ func (s *Store) Ping(ctx context.Context) error {
 
 // Close releases the connection. Further calls fail.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.connectionGate <- struct{}{}
+	defer func() { <-s.connectionGate }()
 	s.closed = true
+	s.locker.Close()
 	if s.client != nil {
 		s.client.Close()
 		s.client = nil
@@ -403,28 +459,67 @@ func (s *Store) key(k store.Key) string { return s.opts.KeyPrefix + k.String() }
 
 func (s *Store) reviewKey(id string) string { return s.reviewPrefix + id }
 
+func (s *Store) dedupKey(key string) string { return s.dedupPrefix + key }
+
+func (s *Store) promptKey(id string) string { return s.promptPrefix + id }
+
 // conn returns the client, dialing on first use. A failed dial is not
 // remembered: the next call tries again.
-func (s *Store) conn() (valkeygo.Client, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) conn(ctx context.Context) (valkeygo.Client, error) {
+	select {
+	case s.connectionGate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.connectionGate
+		return nil, err
+	}
 	if s.closed {
+		<-s.connectionGate
 		return nil, errors.New("valkey: store is closed")
 	}
 	if s.client != nil {
-		return s.client, nil
+		client := s.client
+		<-s.connectionGate
+		return client, nil
 	}
-	c, err := valkeygo.NewClient(valkeygo.ClientOption{
-		InitAddress:      []string{s.opts.URL},
-		Username:         s.opts.Username,
-		Password:         s.opts.Password,
-		SelectDB:         s.opts.DB,
-		TLSConfig:        s.opts.TLS,
+	// Initialization belongs to the store; callers may stop waiting without
+	// changing the client's timeout for later reconnects. Close joins it.
+	connected := make(chan struct{})
+	var client valkeygo.Client
+	var err error
+	go func() {
+		defer func() { <-s.connectionGate }()
+		client, err = s.newClient()
+		if err == nil {
+			s.client = client
+		}
+		close(connected)
+	}()
+	select {
+	case <-connected:
+		return client, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// clientOption is how every client of opts' server connects: the store's and
+// the Locker's.
+func (opts Options) clientOption() valkeygo.ClientOption {
+	return valkeygo.ClientOption{
+		InitAddress:      []string{opts.URL},
+		Username:         opts.Username,
+		Password:         opts.Password,
+		SelectDB:         opts.DB,
+		TLSConfig:        opts.TLS,
 		ClientName:       "klaus-gateway",
-		Dialer:           net.Dialer{Timeout: s.opts.Timeout},
-		ConnWriteTimeout: s.opts.Timeout,
-		// The store issues plain commands; no client-side cache, no cluster
-		// probe, and no retry that would stretch an outage past the timeout.
+		Dialer:           net.Dialer{Timeout: opts.Timeout},
+		ConnWriteTimeout: opts.Timeout,
+		// Plain commands only: no client-side cache (CLIENT TRACKING, which
+		// the server's ACL may not grant), no cluster probe, and no retry
+		// that would stretch an outage past the timeout.
 		DisableCache: true,
 		DisableRetry: true,
 		// One connection: PING and every keyed command share it, so the
@@ -434,11 +529,17 @@ func (s *Store) conn() (valkeygo.Client, error) {
 		// commands per turn and needs no multiplexing.
 		PipelineMultiplex: -1,
 		ForceSingleClient: true,
-	})
+	}
+}
+
+func (s *Store) newClient() (valkeygo.Client, error) {
+	c, err := valkeygo.NewClient(s.opts.clientOption())
 	if err != nil {
+		if c != nil {
+			c.Close()
+		}
 		return nil, fmt.Errorf("valkey: connect %s: %w", s.opts.URL, err)
 	}
-	s.client = c
 	return c, nil
 }
 
@@ -510,13 +611,7 @@ func remaining(ttl time.Duration, since, now time.Time) time.Duration {
 	if ttl <= 0 {
 		return 0
 	}
-	left := ttl - now.Sub(since)
-	if left > ttl {
-		left = ttl
-	}
-	if left < minExpiry {
-		left = minExpiry
-	}
+	left := max(min(ttl-now.Sub(since), ttl), minExpiry)
 	return left
 }
 

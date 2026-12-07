@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
@@ -104,8 +105,8 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		now := time.Now().UTC().Truncate(time.Second)
 		in := store.Entry{
 			AgentRef: "kagent/sre-agent", AgentInstanceID: "i-1", TaskID: "task-7",
-			Resume: map[string]string{"slack_user": "U1"},
-			Delivered: store.Delivered{
+			Recovery: map[string]string{"slack_user": "U1"},
+			DeliveryProgress: store.DeliveryProgress{
 				TextLen: 42, StreamTS: "1700000000.000200", StreamLen: 30,
 			},
 			Initiator: "U1", Granted: []string{"U2", "U3"},
@@ -118,8 +119,8 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.Equal(t, in.AgentRef, got.AgentRef)
 		require.Equal(t, in.AgentInstanceID, got.AgentInstanceID)
 		require.Equal(t, in.TaskID, got.TaskID)
-		require.Equal(t, in.Resume, got.Resume)
-		require.Equal(t, in.Delivered, got.Delivered)
+		require.Equal(t, in.Recovery, got.Recovery)
+		require.Equal(t, in.DeliveryProgress, got.DeliveryProgress)
 		require.Equal(t, in.Initiator, got.Initiator)
 		require.Equal(t, in.Granted, got.Granted)
 
@@ -231,15 +232,13 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		var wg sync.WaitGroup
 		errs := make([]error, writers)
 		for i := range writers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs[i] = s.Update(ctx, k, func(e *store.Entry, _ bool) bool {
 					e.Granted = append(e.Granted, fmt.Sprintf("U%02d", i))
 					e.LastSeen, e.TTL = time.Now(), time.Hour
 					return true
 				})
-			}()
+			})
 		}
 		wg.Wait()
 		for _, err := range errs {
@@ -337,9 +336,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		wins := make([]bool, clickers)
 		errs := make([]error, clickers)
 		for i := range clickers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				user := fmt.Sprintf("U%02d", i)
 				_, errs[i] = s.UpdateReview(ctx, "r1", func(r *store.Review) bool {
 					wins[i] = false
@@ -349,7 +346,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 					r.DecidedBy, wins[i] = user, true
 					return true
 				})
-			}()
+			})
 		}
 		wg.Wait()
 		var winners []int
@@ -364,6 +361,68 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, fmt.Sprintf("U%02d", winners[0]), got.DecidedBy)
+	})
+
+	t.Run("dedup-round-trip-and-expiry", func(t *testing.T) {
+		s := factory(t)
+		ctx := t.Context()
+		held := store.DedupRecord{Holder: "h1", ExpiresAt: time.Now().Add(time.Hour)}
+		require.NoError(t, s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, found bool) bool {
+			require.False(t, found)
+			require.Zero(t, *a)
+			*a = held
+			return true
+		}))
+		got, found := readDedup(t, s, "Ev1")
+		require.True(t, found)
+		require.Equal(t, held.Holder, got.Holder)
+		require.False(t, got.Accepted)
+		require.WithinDuration(t, held.ExpiresAt, got.ExpiresAt, time.Millisecond)
+
+		require.NoError(t, s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, _ bool) bool {
+			*a = store.DedupRecord{}
+			return true
+		}))
+		_, found = readDedup(t, s, "Ev1")
+		require.False(t, found, "an expired record is removed")
+
+		require.NoError(t, s.UpdateDedup(ctx, "Ev2", func(a *store.DedupRecord, _ bool) bool {
+			*a = store.DedupRecord{Accepted: true, ExpiresAt: time.Now().Add(-time.Second)}
+			return true
+		}))
+		_, found = readDedup(t, s, "Ev2")
+		require.False(t, found, "an expired record is absent")
+	})
+
+	t.Run("prompt-round-trip-and-expiry", func(t *testing.T) {
+		s := factory(t)
+		ctx := t.Context()
+		posted := store.PromptRecord{
+			UserID:          "U1",
+			ReturnKeySHA256: []byte{1, 2, 3},
+			Continuation:    json.RawMessage(`{"thread":"T1"}`),
+			ExpiresAt:       time.Now().Add(time.Hour),
+		}
+		require.NoError(t, s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, found bool) bool {
+			require.False(t, found)
+			require.Zero(t, *p)
+			*p = posted
+			return true
+		}))
+		got, found := readPrompt(t, s, "P1")
+		require.True(t, found)
+		require.Equal(t, posted.UserID, got.UserID)
+		require.False(t, got.Answered)
+		require.Equal(t, posted.ReturnKeySHA256, got.ReturnKeySHA256)
+		require.JSONEq(t, string(posted.Continuation), string(got.Continuation))
+		require.WithinDuration(t, posted.ExpiresAt, got.ExpiresAt, time.Millisecond)
+
+		require.NoError(t, s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, _ bool) bool {
+			p.ExpiresAt = time.Now().Add(-time.Second)
+			return true
+		}))
+		_, found = readPrompt(t, s, "P1")
+		require.False(t, found, "an expired record is removed")
 	})
 
 	t.Run("ttl-expired-filtered", func(t *testing.T) {
@@ -466,6 +525,85 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		require.Equal(t, "U0", got.Initiator)
 	})
 
+	t.Run("dedup-reserved-once-under-contention", func(t *testing.T) {
+		// Every holder on either store tries to take one key at once; the
+		// stored holder is the arbiter and exactly one take lands.
+		first, second := factory(t)
+		ctx := t.Context()
+		const perStore = 16
+		stores := []store.Store{first, second}
+		var wg sync.WaitGroup
+		wins := make([]bool, perStore*len(stores))
+		errs := make([]error, len(wins))
+		for i := range wins {
+			s := stores[i%len(stores)]
+			holder := fmt.Sprintf("h%02d", i)
+			wg.Go(func() {
+				errs[i] = s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, found bool) bool {
+					wins[i] = !found
+					if found {
+						return false
+					}
+					*a = store.DedupRecord{Holder: holder, ExpiresAt: time.Now().Add(time.Hour)}
+					return true
+				})
+			})
+		}
+		wg.Wait()
+		var winners []int
+		for i := range wins {
+			require.NoError(t, errs[i])
+			if wins[i] {
+				winners = append(winners, i)
+			}
+		}
+		require.Len(t, winners, 1, "one holder takes the key, every other one finds it held")
+		got, found := readDedup(t, second, "Ev1")
+		require.True(t, found)
+		require.Equal(t, fmt.Sprintf("h%02d", winners[0]), got.Holder)
+	})
+
+	t.Run("prompt-answered-once-under-contention", func(t *testing.T) {
+		// Every answer on either store tries to mark one prompt answered at
+		// once; exactly one finds it unanswered.
+		first, second := factory(t)
+		ctx := t.Context()
+		require.NoError(t, first.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, _ bool) bool {
+			*p = store.PromptRecord{UserID: "U1", ExpiresAt: time.Now().Add(time.Hour)}
+			return true
+		}))
+		const perStore = 16
+		stores := []store.Store{first, second}
+		var wg sync.WaitGroup
+		wins := make([]bool, perStore*len(stores))
+		errs := make([]error, len(wins))
+		for i := range wins {
+			s := stores[i%len(stores)]
+			wg.Go(func() {
+				errs[i] = s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, found bool) bool {
+					wins[i] = found && !p.Answered
+					if !wins[i] {
+						return false
+					}
+					p.Answered = true
+					return true
+				})
+			})
+		}
+		wg.Wait()
+		answered := 0
+		for i := range wins {
+			require.NoError(t, errs[i])
+			if wins[i] {
+				answered++
+			}
+		}
+		require.Equal(t, 1, answered, "one answer counts, every other one finds the prompt answered")
+		got, found := readPrompt(t, second, "P1")
+		require.True(t, found)
+		require.True(t, got.Answered)
+	})
+
 	t.Run("update-of-an-expired-row-under-contention", func(t *testing.T) {
 		first, second := factory(t)
 		ctx := t.Context()
@@ -477,6 +615,28 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		require.True(t, ok)
 		require.ElementsMatch(t, granted, got.Granted, "the writers that started the row over kept each other's grants")
 	})
+}
+
+func readDedup(t *testing.T, s store.Store, key string) (store.DedupRecord, bool) {
+	t.Helper()
+	var got store.DedupRecord
+	var found bool
+	require.NoError(t, s.UpdateDedup(t.Context(), key, func(a *store.DedupRecord, ok bool) bool {
+		got, found = *a, ok
+		return false
+	}))
+	return got, found
+}
+
+func readPrompt(t *testing.T, s store.Store, id string) (store.PromptRecord, bool) {
+	t.Helper()
+	var got store.PromptRecord
+	var found bool
+	require.NoError(t, s.UpdatePrompt(t.Context(), id, func(p *store.PromptRecord, ok bool) bool {
+		got, found = *p, ok
+		return false
+	}))
+	return got, found
 }
 
 // appendGrantsConcurrently has 16 writers on each store append their own
@@ -492,15 +652,13 @@ func appendGrantsConcurrently(t *testing.T, k store.Key, stores ...store.Store) 
 		for i := range perStore {
 			user := fmt.Sprintf("S%dU%02d", si, i)
 			granted = append(granted, user)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs <- s.Update(ctx, k, func(e *store.Entry, _ bool) bool {
 					e.Granted = append(e.Granted, user)
 					e.LastSeen, e.TTL = time.Now(), time.Hour
 					return true
 				})
-			}()
+			})
 		}
 	}
 	wg.Wait()

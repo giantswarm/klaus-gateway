@@ -131,6 +131,7 @@ const (
 // (flushing the queue first) and returns nil. The caller is responsible for
 // posting the approval prompt and registering the pending task.
 type batchedWriter struct {
+	taskID   string
 	client   *slackAPIClient
 	channel  string
 	threadTS string // thread root — the reply and the turn's prompts hang off it
@@ -232,13 +233,13 @@ type batchedWriter struct {
 	// previous process delivered of the turn this writer continues; skipText
 	// is how much answer text is still to be dropped, trimLead whether the
 	// whitespace the cut left in front is still to go, and leadTrimmed (under
-	// mu) how much of it went. onDelivered, when set, receives the delivery
+	// mu) how much of it went. onDeliveryProgress, when set, receives the delivery
 	// record after every flush.
-	carried     store.Delivered
-	skipText    int
-	trimLead    bool
-	leadTrimmed int
-	onDelivered func(ctx context.Context, d store.Delivered)
+	carried            store.DeliveryProgress
+	skipText           int
+	trimLead           bool
+	leadTrimmed        int
+	onDeliveryProgress func(ctx context.Context, d store.DeliveryProgress)
 	// ran is set by run(): a second cycle over the same writer opens a stream
 	// of its own instead of reopening the one the previous cycle closed.
 	ran bool
@@ -315,6 +316,9 @@ func (w *batchedWriter) run(ctx context.Context, ch <-chan channels.OutboundDelt
 					return ctx.Err()
 				}
 				return w.finish(ctx)
+			}
+			if d.TaskID != "" {
+				w.taskID = d.TaskID
 			}
 			if d.Usage != nil {
 				// kagent reports usage on each LLM call's artifact; add them for
@@ -637,7 +641,7 @@ const (
 // A transport failure on the exit call is retried a few times here, because
 // the working indicator does not clear itself.
 func (w *batchedWriter) setSessionStatus(ctx context.Context, status sessionStatus) {
-	if w.adapter == nil || w.adapter.sessionStatusUnsupported.Load() {
+	if w.adapter == nil || w.adapter.sessionStatusUnsupported.Load() || errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
 		return
 	}
 	// The title and the initiator ride on the call that can CREATE the session
@@ -651,6 +655,9 @@ func (w *batchedWriter) setSessionStatus(ctx context.Context, status sessionStat
 	base := context.WithoutCancel(ctx)
 	var err error
 	for attempt := 1; ; attempt++ {
+		if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+			return
+		}
 		cctx, cancel := context.WithTimeout(base, sessionStatusTimeout)
 		err = w.client.setSessionStatus(cctx, w.channel, w.threadTS, status, title, initiator)
 		cancel()
@@ -738,10 +745,10 @@ func unwrapCallTool(tool *channels.ToolActivity) (name string, args map[string]a
 	return name, args, true
 }
 
-// musterDispatchedToolMetaKey is the _meta key under which muster (≥ 5.36.0)
+// musterDispatchedToolMetaKey is the _meta key under which muster
 // names the tool a call_tool call ran: {name, server, serverTool}. The same
 // object is the call_tool envelope's last field, "tool".
-const musterDispatchedToolMetaKey = "muster.giantswarm.io/tool"
+const musterDispatchedToolMetaKey = "io.giantswarm.muster/tool"
 
 // effectiveToolName resolves the muster tool a result belongs to: the stream's
 // tool name directly, or, for a result of the call_tool meta-tool, the tool
@@ -1024,6 +1031,9 @@ func (w *batchedWriter) closeStream(ctx context.Context) error {
 // message would keep animating and everything queued since the last append
 // would be lost. It runs on a context outliving the cancellation.
 func (w *batchedWriter) endStream(ctx context.Context) {
+	if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+		return
+	}
 	if w.streamTS == "" && !w.hasQueuedContent() {
 		return
 	}
@@ -1044,6 +1054,9 @@ func (w *batchedWriter) endStream(ctx context.Context) {
 // what pressing Stop mid-chunk used to do. An enclosing deadline that is nearer
 // still wins, so the closing pass keeps its own budget.
 func streamCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+		return context.WithCancel(ctx)
+	}
 	timeout := streamCallTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		if left := time.Until(deadline); left < timeout {
@@ -2517,9 +2530,8 @@ func streamErr(err error) error {
 
 // postApprovalPrompt posts the approval card of a HITL tool approval: the
 // section card (approvalCard), who may decide, and the Approve and Deny
-// buttons. The button values encode the thread (routing) and the task
-// the prompt renders (staleness check).
-func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, threadID, taskID, card, initiator string) (string, error) {
+// buttons. Controls identify the thread, A2A task and HITL request.
+func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, threadID, taskID, requestID, card, initiator string) (string, error) {
 	blocks := []any{
 		map[string]any{
 			bkType: bkSection,
@@ -2529,7 +2541,7 @@ func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, thread
 	if initiator != "" {
 		blocks = append(blocks, contextBlock(fmt.Sprintf(approvalDeciders, initiator)))
 	}
-	value := encodeHitlValue(threadID, taskID)
+	value := encodeHitlValue(threadID, taskID, requestID)
 	blocks = append(blocks, map[string]any{
 		bkType: bkActions,
 		bkElements: []any{
@@ -2556,10 +2568,8 @@ func questionSection(question string) map[string]any {
 	}
 }
 
-// submitActions renders the Submit button that commits a widget selection. Its
-// value encodes the thread (routing) and the task the prompt renders
-// (staleness check).
-func submitActions(threadID, taskID string) map[string]any {
+// submitActions binds a widget submission to its thread, task and HITL request.
+func submitActions(threadID, taskID, requestID string) map[string]any {
 	return map[string]any{
 		bkType: bkActions,
 		bkElements: []any{
@@ -2568,7 +2578,7 @@ func submitActions(threadID, taskID string) map[string]any {
 				bkText:     map[string]any{bkType: bkPlainText, bkText: "Submit"},
 				bkStyle:    bkPrimary,
 				bkActionID: hitlSubmit,
-				bkValue:    encodeHitlValue(threadID, taskID),
+				bkValue:    encodeHitlValue(threadID, taskID, requestID),
 			},
 		},
 	}
@@ -2615,7 +2625,7 @@ func choiceWidgetBlock(blockID string, choices []string, multiple bool) map[stri
 // radio_buttons (single-select) or checkboxes (multi-select) widget plus a
 // Submit button. Each option's value is its choice index; the interaction
 // handler reads the selection out of state.values on Submit.
-func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, threadID, taskID, question string, choices []string, multiple bool) (string, error) {
+func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, threadID, taskID, requestID, question string, choices []string, multiple bool) (string, error) {
 	body := map[string]any{
 		paramChannel:  channel,
 		paramThreadTS: threadID,
@@ -2623,7 +2633,7 @@ func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, th
 		paramBlocks: []any{
 			questionSection(question),
 			choiceWidgetBlock(hitlGroupBlock, choices, multiple),
-			submitActions(threadID, taskID),
+			submitActions(threadID, taskID, requestID),
 		},
 	}
 	return c.postJSON(ctx, methodChatPostMessage, body)
@@ -2635,7 +2645,7 @@ func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, th
 // block_id encodes its question index (hitlQGroupPrefix + "_<qi>") so the
 // handler maps each answer back to its question. The caller (formRenderable)
 // guarantees every question with choices is widgetable.
-func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, threadID, taskID string, questions []channels.HitlQuestion) (string, error) {
+func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, threadID, taskID, requestID string, questions []channels.HitlQuestion) (string, error) {
 	blocks := make([]any, 0, 2*len(questions)+1)
 	for qi, q := range questions {
 		blockID := fmt.Sprintf("%s_%d", hitlQGroupPrefix, qi)
@@ -2646,7 +2656,7 @@ func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, thre
 		}
 		blocks = append(blocks, choiceWidgetBlock(blockID, q.Choices, q.Multiple))
 	}
-	blocks = append(blocks, submitActions(threadID, taskID), contextBlock(formReplyHint))
+	blocks = append(blocks, submitActions(threadID, taskID, requestID), contextBlock(formReplyHint))
 	body := map[string]any{
 		paramChannel:  channel,
 		paramThreadTS: threadID,
@@ -2687,7 +2697,7 @@ func textInputBlock(blockID, actionID, label string, maxLength int) map[string]a
 // choice per row is unambiguous); multi-select uses an accessory single-option
 // checkbox per row plus a Submit button, and the handler gathers the selected
 // rows out of state.values.
-func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, threadID, taskID, question string, choices []string, multiple bool) (string, error) {
+func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, threadID, taskID, requestID, question string, choices []string, multiple bool) (string, error) {
 	blocks := []any{questionSection(question)}
 	for i, choice := range choices {
 		section := map[string]any{
@@ -2711,13 +2721,13 @@ func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, t
 				bkType:     bkButton,
 				bkText:     map[string]any{bkType: bkPlainText, bkText: "Select"},
 				bkActionID: fmt.Sprintf("%s_%d", hitlChoice, i),
-				bkValue:    encodeChoiceValue(threadID, taskID, i),
+				bkValue:    encodeChoiceValue(threadID, taskID, requestID, i),
 			}
 		}
 		blocks = append(blocks, section)
 	}
 	if multiple {
-		blocks = append(blocks, submitActions(threadID, taskID))
+		blocks = append(blocks, submitActions(threadID, taskID, requestID))
 	}
 	body := map[string]any{
 		paramChannel:  channel,

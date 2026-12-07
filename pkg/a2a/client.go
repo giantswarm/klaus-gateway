@@ -93,6 +93,28 @@ var (
 	// of a start, so StartSession goes again unnamed.
 	ErrInvalidSessionName = errors.New("a2a: session start refused as invalid")
 
+	// ErrRequestSpent is returned by a SessionStarter whose start spent its
+	// request id: the conversation's next start names a new one. The start
+	// was answered with a Session of another Agent than the one it named (an
+	// agent-manager older than v4.2.0-rc.2 drops public and starts the
+	// organization's own Agent of that name, and one older than 4.0.0 drops
+	// organization and starts the Agent of that name in its default
+	// namespace), and the controller keeps the request id for that Session
+	// and refuses it for any other Agent; or the request id belongs to a
+	// Session deleted since (ErrRequestOfDeletedSession). It wraps the
+	// refusal the start ends with (for public, an AgentUnavailableError).
+	ErrRequestSpent = errors.New("a2a: the start's request id is spent")
+
+	// ErrRequestOfDeletedSession is returned by a SessionStarter whose start
+	// was refused because its request id belongs to a Session deleted since:
+	// agent-manager's conflict "requestId … belongs to a session that no
+	// longer exists", kagent's "request_id belongs to a deleted Session"
+	// through an older one. kagent keeps the request id of a Session deleted
+	// on request, whoever deleted it (agent-manager after a start it refused,
+	// a reset, another surface), and nothing releases it. It is
+	// ErrRequestSpent, and wraps the refusal as an AgentUnavailableError.
+	ErrRequestOfDeletedSession = fmt.Errorf("%w: it belongs to a deleted Session", ErrRequestSpent)
+
 	// ErrNoStarter is returned by StartSession on a Client configured without
 	// a SessionStarter: the gateway starts a Session only through
 	// agent-manager.
@@ -177,6 +199,24 @@ func (e *AgentNotFoundError) Error() string {
 }
 
 func (e *AgentNotFoundError) Is(target error) bool { return target == ErrAgentUnknown }
+
+// StartRefusedError is agent-manager's refusal of a Session start for a
+// cause it names that no other error here does: a caller it cannot act as
+// (muster refused to bind the Session's sandbox to the person, and
+// agent-manager deleted the Session it had created), a start it takes as
+// invalid, a start it cannot make (the controller mounts no toolchains). A
+// retry does not get past it while the cause lasts. Reason is
+// agent-manager's own sentence. Err is the error the refusal also is
+// (ErrNoIdentity for a caller it cannot act as, ErrInvalidSessionName for an
+// invalid start), whose text it keeps.
+type StartRefusedError struct {
+	Reason string
+	Err    error
+}
+
+func (e *StartRefusedError) Error() string { return e.Err.Error() }
+
+func (e *StartRefusedError) Unwrap() error { return e.Err }
 
 // OrganizationLookupError refuses the Session start of an Agent outside the
 // installation's platform namespace before anything is started: agent-manager's
@@ -283,8 +323,11 @@ type OrganizationNames interface {
 // same target. Their refusals are the errors a channel renders:
 // AgentUnavailableError, ErrNoIdentity, ErrAgentUnknown,
 // ErrInvalidSessionName, OrganizationLookupError, and ErrAgentNotPermitted
-// for a caller the controller refuses the Agent to. *agentmanager.Starter
-// satisfies it.
+// for a caller the controller refuses the Agent to; a StartRefusedError
+// carries agent-manager's cause. A refusal that is also ErrRequestSpent
+// spent requestID: it started a Session of another Agent under it, or it
+// belongs to a deleted Session (ErrRequestOfDeletedSession).
+// *agentmanager.Starter satisfies it.
 type SessionStarter interface {
 	Target(ctx context.Context, bearer, namespace, name string) (SessionTarget, error)
 	StartSession(ctx context.Context, bearer string, target SessionTarget, requestID, sessionName string, grant workspaces.Grant) (Session, error)
@@ -508,8 +551,25 @@ func (c *Client) serviceCtx(ctx context.Context) (context.Context, error) {
 	return metadata.AppendToOutgoingContext(ctx, kv...), nil
 }
 
+type clientExtensionsKey struct{}
+
+// WithClientExtensions marks ctx as a call made for an A2A client, which
+// requests the extensions it implements itself (A2A-Extensions, forwarded by
+// the metadata propagator): the gateway then requests none of its own.
+func WithClientExtensions(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clientExtensionsKey{}, true)
+}
+
+// ClientExtensionsFromContext reports whether ctx is marked by
+// WithClientExtensions.
+func ClientExtensionsFromContext(ctx context.Context) bool {
+	marked, _ := ctx.Value(clientExtensionsKey{}).(bool)
+	return marked
+}
+
 // a2aCtx attaches the A2A service parameters of a call: the caller's bearer,
-// the share token ctx carries, and the HITL extension request. The gRPC
+// the share token ctx carries, and, unless an A2A client requests its own
+// (WithClientExtensions), the HITL extension the channels implement. The gRPC
 // transport carries them as metadata (keys lower-cased), so the extension
 // request lands as `a2a-extensions`.
 func (c *Client) a2aCtx(ctx context.Context) (context.Context, error) {
@@ -517,9 +577,9 @@ func (c *Client) a2aCtx(ctx context.Context) (context.Context, error) {
 	if err != nil {
 		return nil, err
 	}
-	params := a2aclient.ServiceParams{
-		"authorization":           {"Bearer " + token},
-		a2apkg.SvcParamExtensions: {HITLExtensionURI},
+	params := a2aclient.ServiceParams{"authorization": {"Bearer " + token}}
+	if !ClientExtensionsFromContext(ctx) {
+		params[a2apkg.SvcParamExtensions] = []string{HITLExtensionURI}
 	}
 	if share := ShareTokenFromContext(ctx); share != "" {
 		params[ShareTokenHeader] = []string{share}
@@ -639,10 +699,8 @@ func (c *Client) resumeIfSuspended(ctx context.Context, sessionID string, refusa
 	return true
 }
 
-// Subscribe attaches to a task the Session is already running and yields its
-// events from here on: a task that has since quiesced arrives whole, as its
-// one and only event. This is how a restarted gateway picks up the turns its
-// predecessor left running.
+// Subscribe yields updates for a nonterminal task. A terminal task is read
+// with GetTask; SubscribeToTask may refuse it with ErrUnsupportedOperation.
 func (c *Client) Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Seq2[a2apkg.Event, error] {
 	return func(yield func(a2apkg.Event, error) bool) {
 		callCtx, err := c.a2aCtx(ctx)
@@ -665,6 +723,30 @@ func (c *Client) Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Seq2[
 			}
 		}
 	}
+}
+
+// ListTasks lists the tasks of the agent ctx names (WithAgentRef) that the
+// caller may read, filtered and paged as req asks. req's tenant is replaced by
+// the agent's.
+func (c *Client) ListTasks(ctx context.Context, req *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error) {
+	callCtx, err := c.a2aCtx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tenant, err := c.tenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	request := a2apkg.ListTasksRequest{}
+	if req != nil {
+		request = *req
+	}
+	request.Tenant = tenant
+	listed, err := c.a2a.ListTasks(callCtx, &request)
+	if err != nil {
+		return nil, c.mapA2AError(ctx, err)
+	}
+	return listed, nil
 }
 
 // GetTask returns a task of the agent's, found by its id.
@@ -710,7 +792,7 @@ func (c *Client) AgentCard(ctx context.Context) (*a2apkg.AgentCard, error) {
 	return card, nil
 }
 
-// CancelTask cancels a running task server-side and returns its final state.
+// CancelTask requests server-side cancellation and returns the updated task.
 func (c *Client) CancelTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
 	callCtx, err := c.a2aCtx(ctx)
 	if err != nil {
@@ -774,8 +856,7 @@ func isMessageSizeLimit(err error) bool {
 }
 
 // metadataPropagator forwards the request metadata and the requested
-// extensions (A2A-Extensions) the server propagator recorded, next to the
-// HITL extension every call requests.
+// extensions (A2A-Extensions) the server propagator recorded.
 func metadataPropagator() a2aclient.CallInterceptor {
 	return a2aext.NewClientPropagator(&a2aext.ClientPropagatorConfig{
 		MetadataPredicate: func(context.Context, *a2apkg.AgentCard, string) bool { return true },

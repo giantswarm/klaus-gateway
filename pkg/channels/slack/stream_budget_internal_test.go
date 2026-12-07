@@ -148,7 +148,7 @@ func TestStream_AdoptedStreamOverflowsOntoANewMessage(t *testing.T) {
 	ft.messages = map[string]capturedMessage{"adopted-1": {""}}
 	ft.sizes = map[string]int{"adopted-1": slackMeasuredLimit - 10}
 	w := streamWriter(t, ft, "D1")
-	w.continueFrom(store.Delivered{StreamTS: "adopted-1"})
+	w.continueFrom(store.DeliveryProgress{StreamTS: "adopted-1"})
 
 	w.queueAnswer("the rest of the answer, too long for the message it started on ")
 	require.NoError(t, w.flush(t.Context()))

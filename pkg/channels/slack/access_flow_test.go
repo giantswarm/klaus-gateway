@@ -294,7 +294,7 @@ func TestHITL_ApprovedResumePostsNoPlaceholder(t *testing.T) {
 	fake.waitForPath(t, "chat.postMessage", 1)
 	posted := len(fake.pathCalls("chat.postMessage"))
 
-	sendInteraction(t, srv, "hitl_approve", "400.000")
+	clickPosted(t, srv, fake, "hitl_approve", "400.000")
 	fake.waitForPath(t, pathStopStream, 1)
 	require.Contains(t, fake.streamedText(), "deleted")
 	require.Len(t, fake.pathCalls("chat.postMessage"), posted, "the resume posts no message of its own")

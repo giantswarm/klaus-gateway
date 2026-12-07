@@ -182,10 +182,15 @@ func run(args []string) error {
 			slackAdapter.DefaultAgent = cfg.A2A.DefaultAgent
 			slackAdapter.Namespace = cfg.A2A.Namespace
 		}
-		// The team reviews live in the same store as the routing table, so a
-		// review posted before a restart is decided by a click after it on
-		// every store that outlives the process.
+		// Reviews, delivery deduplication and prompts share the routing store's durability.
 		slackAdapter.Reviews = routeStore
+		slackAdapter.Dedup = routeStore
+		slackAdapter.Prompts = routeStore
+		// Only Valkey is shared by processes: the slot orders a thread's turns
+		// within the one process a memory or bolt store serves.
+		if shared, ok := routeStore.(*valkeystore.Store); ok {
+			slackAdapter.Locker = shared.Locker()
+		}
 		if cfg.Store == config.StoreMemory {
 			logger.Warn("slack: the routing store is memory, so every thread's agent, initiator, grants and session binding, and every open team review, are lost on a restart; installations run routing.store: valkey")
 		}
@@ -340,7 +345,7 @@ func run(args []string) error {
 			"agent_manager_tools_prefix", cfg.A2A.AgentManagerToolsPrefix,
 		)
 		if cfg.A2AServer.Enabled {
-			if err := mountA2AServer(ctx, cfg.A2AServer, kagentClient, organizations, publicMux, logger); err != nil {
+			if err := mountA2AServer(ctx, cfg.A2AServer, kagentClient, organizations, cfg.A2A.Namespace, publicMux, logger); err != nil {
 				return fmt.Errorf("a2a server: %w", err)
 			}
 		}

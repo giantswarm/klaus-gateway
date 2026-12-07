@@ -23,8 +23,8 @@ endpoints. agentgateway's routes, rendered by agent-platform, send them to the g
 | Path | What |
 |---|---|
 | `GET /.well-known/agent-card.json` | Public server card: the `/a2a` interface and one security scheme per trusted issuer, any one of which is enough. Needs no token. |
-| `POST /a2a/<organization>/<agent>` | A2A JSON-RPC for one agent. A request's `tenant`, when set, must be `<organization>/<agent>`; another is refused with `-32602` (invalid params). |
-| `GET /a2a/<organization>/<agent>/.well-known/agent-card.json` | The agent's own Agent Card (see [Agent Card](#agent-card)). |
+| `POST /a2a/<address>` | A2A JSON-RPC for one agent at its [address](#addresses). A request's `tenant`, when set, must be the same address; another is refused with `-32602` (invalid params). |
+| `GET /a2a/<address>/.well-known/agent-card.json` | The agent's own Agent Card (see [Agent Card](#agent-card)). |
 | `POST /a2a` | A2A JSON-RPC for every agent, each addressed by its `tenant`. `GetExtendedAgentCard` with that tenant returns the agent's card. There is no tenantless extended card or agent directory. |
 
 Every path under `/a2a` needs `Authorization: Bearer <platform token>`. The body is read
@@ -35,11 +35,25 @@ with 413 before it is read as JSON.
 Every call must send `A2A-Version: 1.0`: a call without it is an A2A 0.3 call (A2A 1.0
 section 3.6.2) and is refused with `-32009` (version not supported).
 
-An agent is addressed as `<organization>/<agent>`, by its endpoint's path or by the A2A
-`tenant`. Only agents of an organization are offered; an unknown or unoffered agent is
-refused with the same error. An agent of an organization's public namespace
-([kagent-a2a.md](kagent-a2a.md), "An organization's public Agent") is not offered: it would
-have the address of the organization's own agent of its name.
+### Addresses
+
+An agent is addressed by its endpoint's path or by the A2A `tenant`, the way agent-manager's
+`start_session` names it:
+
+| Address | Agent | agent-manager names it by |
+|---|---|---|
+| `<agent>` | an agent of the platform namespace (`a2a.namespace`) | `name` |
+| `<organization>/<agent>` | an organization's own agent | `organization`, `name` |
+| `<organization>/public/<agent>` | an agent of the organization's public namespace ([kagent-a2a.md](kagent-a2a.md), "An organization's public Agent") | `organization`, `public: true`, `name` |
+
+An address names no namespace. A tenant of another shape is refused with `-32602` (invalid
+params). The agents offered are those the roster lists for the caller, listed with the
+caller's token, so which agents a caller reaches and which cards it reads follow its RBAC.
+Not offered: an agent outside the platform namespace and every organization, an agent of an
+organization whose name more than one organization has, and an agent that cannot run. An
+unknown agent, an agent not offered and an agent the caller may not use are refused with the
+same error.
+
 A message without a context id starts a platform Session, and the Session id is the
 context id of every later message. A message with a task id continues that task's
 Session: the gateway reads the task as the caller and uses its context id. A context
@@ -59,6 +73,13 @@ Zero omits history, a positive limit returns at most that many recent messages, 
 an omitted limit leaves history unrestricted. Negative limits are refused. Recognized
 downstream A2A errors retain their protocol codes with safe descriptions.
 
+`ListTasks` lists the addressed agent's tasks that the caller may read, as the agent
+runtime answers for the caller's identity: the tasks of the caller's own Sessions, of one
+context when `contextId` is set. Its `status`, `statusTimestampAfter`, `pageSize` (1 to
+100, 50 when omitted), `pageToken`, `historyLength` and `includeArtifacts` are passed on
+unchanged. Every user of an application acting as itself is the same caller, so the
+application lists the tasks of all its users' Sessions.
+
 ## Request metadata
 
 Request-level `params.metadata` is forwarded unchanged to the agent runtime, which adds its application entries directly to MCP `tools/call` request `_meta`:
@@ -75,9 +96,9 @@ See the [metadata contract](a2a-metadata-contract.md) for top-level key validati
 
 ## Extensions
 
-The extensions an A2A client requests with the `A2A-Extensions` header are requested on the
-agent's call too, next to kagent's HITL extension, which the gateway always requests. The
-agent runtime decides which extensions it activates. Request metadata stays bound for
+The extensions an A2A client requests with the `A2A-Extensions` header, and only those, are
+requested on the agent's call: the gateway adds none of its own. The agent runtime decides
+which extensions it activates. Request metadata stays bound for
 MCP `_meta` and always gets its key validation, including when an extension with the
 same name is requested. An extension's URI-keyed data can travel in message or part
 metadata; the gateway does not forward that metadata to MCP.
@@ -170,7 +191,8 @@ muster's page.
   step, the client sends the same message again, with the same `messageId`: agent-manager
   starts one Session per message id, and muster's decision applies to that retry.
 - **During a turn.** The agent runtime relays muster's URL elicitation as kagent's HITL
-  extension: the task stops at `TASK_STATE_INPUT_REQUIRED`, and its status message carries
+  extension, for a client that requests `https://kagent.dev/extensions/hitl/v1`: the task
+  stops at `TASK_STATE_INPUT_REQUIRED`, and its status message carries
   a `url_elicitation_request` (`id`, `server`, `message`, `url`, `elicitation_id`) under
   `https://kagent.dev/extensions/hitl/v1` in its metadata. The text part also carries the
   URL. The client answers the task with a `url_elicitation_response` (`accept` or
@@ -192,19 +214,19 @@ Who can complete a step:
 
 ## Agent Card
 
-Each agent has its own Agent Card at `/a2a/<organization>/<agent>/.well-known/agent-card.json`.
+Each agent has its own Agent Card at `/a2a/<address>/.well-known/agent-card.json`.
 A2A 1.0.1 has one well-known card per host (section 8.2), so these are pre-configured
 card URLs (section 8): an application is given the URL of the agent it uses. Reading one
 needs the platform token, like the endpoint itself. An agent the caller may not use and
 an agent that does not exist both answer 404.
 
 The gateway reads the agent's card from the kagent controller as the caller and keeps
-its `name`, `description`, `version`, `skills`, default input and output modes and
-extensions. Streaming follows the agent's capabilities; the gateway provides an extended
+its `name`, `description`, `version`, `skills`, default input and output modes,
+extensions, and its `provider`, `iconUrl` and `documentationUrl` when it has them. Streaming follows the agent's capabilities; the gateway provides an extended
 card and no push notification configuration. It replaces the interfaces with the
-agent's JSON-RPC endpoint on the gateway, `<publicUrl>/a2a/<organization>/<agent>`, and
+agent's JSON-RPC endpoint on the gateway, `<publicUrl>/a2a/<address>`, and
 the security schemes with the gateway's (below), and drops the controller's signatures,
-provider and icon: the card names nothing behind the gateway. A card is reused for one
+which no longer match the card. A card is reused for one
 minute; whether the caller may use the agent is checked on every read. An agent without
 A2A skills ([kagent-dev/kagent#3804](https://github.com/kagent-dev/kagent/issues/3804)) gets
 one skill with its name and description, tagged `agent`, since a card needs at least one.

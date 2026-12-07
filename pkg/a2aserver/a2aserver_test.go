@@ -54,10 +54,16 @@ type fakeAgents struct {
 	refs     []string
 	// metadata and extensions are what each turn passes on to the agent
 	// runtime: the propagated request metadata and A2A-Extensions values.
-	metadata      []map[string]any
-	extensions    [][]string
-	streamErr     error
-	configuration *a2a.SendMessageConfig
+	metadata   []map[string]any
+	extensions [][]string
+	// listed are the ListTasks requests that reached the platform.
+	listed  []*a2a.ListTasksRequest
+	listErr error
+	// clientExtensions is whether each turn is marked as an A2A client's,
+	// which requests its own extensions only.
+	clientExtensions []bool
+	streamErr        error
+	configuration    *a2a.SendMessageConfig
 	// startErrs are returned by the next Session starts, one each.
 	startErrs []error
 	// cardReads counts the agent cards read from the controller; cardErr,
@@ -79,16 +85,18 @@ func propagatedExtensions(ctx context.Context) []string {
 func (f *fakeAgents) ListAgents(ctx context.Context) ([]pkga2a.AgentInfo, error) {
 	f.record(ctx)
 	return []pkga2a.AgentInfo{
-		// acme's public agents are not offered; the one of the same name is
-		// listed first, and the address names the organization's own one.
+		// acme's public agent of the same name as its own is listed first.
 		{Namespace: "public-agents-acme", Name: "export-agent", Public: true},
 		{Namespace: "public-agents-acme", Name: "helper", Public: true},
 		// listed before the directory's first list completed: no Public mark.
 		{Namespace: "public-agents-acme", Name: "unmarked"},
 		{Namespace: "agents-acme-x7k2q", Name: "export-agent", DisplayName: "Export agent"},
 		{Namespace: "agents-acme-x7k2q", Name: "broken", Unavailable: "no model"},
+		// marked Public in a namespace the directory does not know as public.
+		{Namespace: "agents-acme-x7k2q", Name: "stale", Public: true},
 		{Namespace: "kagent", Name: "default-agent"},
 		{Namespace: "agents-shared-a1b2c", Name: "twin"},
+		{Namespace: "team-sandbox", Name: "loose"},
 	}, nil
 }
 
@@ -112,6 +120,7 @@ func (f *fakeAgents) StreamWithConfig(ctx context.Context, sessionID string, msg
 	f.streamed = append(f.streamed, sessionID)
 	f.metadata = append(f.metadata, a2aext.GetMetadata(ctx))
 	f.extensions = append(f.extensions, propagatedExtensions(ctx))
+	f.clientExtensions = append(f.clientExtensions, pkga2a.ClientExtensionsFromContext(ctx))
 	err := f.streamErr
 	f.mu.Unlock()
 	return func(yield func(a2a.Event, error) bool) {
@@ -145,6 +154,17 @@ func (f *fakeAgents) GetTaskWithHistory(ctx context.Context, id a2a.TaskID, _ *i
 	return &a2a.Task{ID: id, ContextID: newSessionID, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}, nil
 }
 
+func (f *fakeAgents) ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
+	f.record(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listed = append(f.listed, req)
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: "task-1", ContextID: newSessionID, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}}, TotalSize: 1, PageSize: 1}, nil
+}
+
 func (f *fakeAgents) CancelTask(_ context.Context, id a2a.TaskID) (*a2a.Task, error) {
 	return &a2a.Task{ID: id, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}, nil
 }
@@ -172,8 +192,9 @@ func (f *fakeAgents) AgentCard(ctx context.Context) (*a2a.AgentCard, error) {
 		DefaultInputModes:  []string{"text/plain"},
 		DefaultOutputModes: []string{"text/plain", "application/json"},
 		Skills:             []a2a.AgentSkill{{ID: "export", Name: "Export", Description: "Exports data.", Tags: []string{"export"}}},
-		Provider:           &a2a.AgentProvider{Org: "kagent", URL: "http://kagent-controller.kagent.svc:8083"},
-		IconURL:            "http://kagent-controller.kagent.svc:8083/icons/" + ref,
+		Provider:           &a2a.AgentProvider{Org: "Example", URL: "https://example.com"},
+		IconURL:            "https://example.com/icons/export-agent.png",
+		DocumentationURL:   "https://example.com/docs/export-agent",
 		Signatures:         []a2a.AgentCardSignature{{Protected: "e30", Signature: "c2ln"}},
 	}, nil
 }
@@ -240,7 +261,7 @@ func serve(t *testing.T, agents a2aserver.Agents) (*httptest.Server, *a2a.AgentC
 	}})
 	auth := &a2aserver.Authenticator{Verifier: staticVerifier{accept: clientToken}, MaxBodyBytes: testBodyLimit, Realm: "klaus-gateway"}
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card))
-	server := &a2aserver.Handler{Agents: agents, Card: card, Organizations: organizations{}}
+	server := &a2aserver.Handler{Agents: agents, Card: card, Organizations: organizations{}, PlatformNamespace: "kagent"}
 	mux.Handle("/a2a", auth.Middleware(a2asrv.NewJSONRPCHandler(a2aserver.NewRequestHandler(server))))
 	mux.Handle("/a2a/", auth.Middleware(a2aserver.NewAgentPaths(server, "/a2a/")))
 	return srv, card
@@ -419,6 +440,7 @@ func TestRequestedExtensionsReachTheAgent(t *testing.T) {
 	require.Contains(t, string(events), "TASK_STATE_COMPLETED")
 	require.Equal(t, values, agents.metadata[0])
 	require.Equal(t, []string{"https://example.com/extensions/other/v1"}, agents.extensions[0])
+	require.Equal(t, []bool{true}, agents.clientExtensions, "the agent is asked for the client's extensions only")
 }
 
 func TestRequestedExtensionsCannotBypassMCPMetadataValidation(t *testing.T) {
@@ -514,18 +536,49 @@ func postJSONRPCRequest(t *testing.T, base, extensions, method string, params ma
 func TestTenantMustNameTheAgent(t *testing.T) {
 	_, card := serve(t, &fakeAgents{})
 	c := client(t, card, clientToken)
-	_, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: "export-agent", Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
-	require.ErrorIs(t, err, a2a.ErrInvalidParams)
+	for _, malformed := range []string{"", "/export-agent", "acme/", "acme//export-agent", "acme/team/export-agent", "acme/public/helper/x"} {
+		_, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: malformed, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
+		require.ErrorIs(t, err, a2a.ErrInvalidParams, malformed)
+	}
 }
 
-// An organization's public agent is not offered (acme/helper), also when the
-// roster carries no Public mark for it (acme/unmarked), and the address of the
-// organization's own agent never names the public agent of its name.
-func TestOnlyOrganizationAgentsAreAddressable(t *testing.T) {
+// An agent is addressed as agent-manager names it: by its name in the
+// platform namespace, by its organization's name for the organization's own
+// agent, and by its organization's name and public for an agent of the
+// organization's public namespace.
+func TestAgentsAreAddressedAsAgentManagerNamesThem(t *testing.T) {
+	for address, ref := range map[string]string{
+		"default-agent":            "kagent/default-agent",
+		"acme/export-agent":        "agents-acme-x7k2q/export-agent",
+		"acme/public/export-agent": "public-agents-acme/export-agent",
+		"acme/public/helper":       "public-agents-acme/helper",
+		"acme/public/unmarked":     "public-agents-acme/unmarked",
+	} {
+		t.Run(address, func(t *testing.T) {
+			agents := &fakeAgents{}
+			_, card := serve(t, agents)
+			c := client(t, card, clientToken)
+			_, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: address, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
+			require.NoError(t, err)
+			require.Len(t, agents.started, 1)
+			require.Contains(t, agents.refs, ref)
+		})
+	}
+}
+
+// An agent outside the platform namespace and every organization, of an
+// organization whose name is not unique, that cannot run, or whose roster
+// mark the directory contradicts is not offered, and an address never names
+// an agent of another namespace kind.
+func TestAgentsNotOfferedAreRefusedAlike(t *testing.T) {
 	agents := &fakeAgents{}
 	_, card := serve(t, agents)
 	c := client(t, card, clientToken)
-	for _, refused := range []string{"kagent/default-agent", "shared/twin", "acme/broken", "acme/unknown", "agents-acme-x7k2q/export-agent", "acme/helper", "public-agents-acme/helper", "acme/unmarked"} {
+	for _, refused := range []string{
+		"kagent/default-agent", "loose", "team-sandbox/loose", "shared/twin", "shared/public/twin",
+		"acme/broken", "acme/unknown", "acme/stale", "acme/public/stale", "agents-acme-x7k2q/export-agent",
+		"acme/helper", "public-agents-acme/helper", "acme/unmarked", "acme/public/broken", "export-agent",
+	} {
 		_, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Tenant: refused, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
 		require.ErrorIs(t, err, a2a.ErrUnauthorized, refused)
 	}
@@ -723,4 +776,45 @@ func TestSessionStartSignInReachesTheCaller(t *testing.T) {
 	require.NoError(t, err, "the same message sent again starts the Session")
 	require.Equal(t, []string{message.ID, message.ID}, agents.started, "both starts carry the message id agent-manager deduplicates by")
 	require.Len(t, agents.streamed, 1)
+}
+
+// ListTasks reaches the platform as the caller for the addressed agent, with
+// the caller's filters and page; an agent not offered is refused before.
+func TestListTasksAsksForTheAddressedAgentsTasks(t *testing.T) {
+	agents := &fakeAgents{}
+	_, card := serve(t, agents)
+	c := client(t, card, clientToken)
+	listed, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Tenant: "acme/public/helper", ContextID: newSessionID, PageSize: 20, PageToken: "p2"})
+	require.NoError(t, err)
+	require.Len(t, listed.Tasks, 1)
+	require.Len(t, agents.listed, 1)
+	require.Equal(t, newSessionID, agents.listed[0].ContextID)
+	require.Equal(t, 20, agents.listed[0].PageSize)
+	require.Equal(t, "p2", agents.listed[0].PageToken)
+	require.Contains(t, agents.refs, "public-agents-acme/helper")
+	require.Contains(t, agents.tokens, clientToken, "the platform is asked with the caller's token")
+
+	for _, refused := range []string{"acme/unknown", "shared/twin", "kagent/default-agent"} {
+		_, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Tenant: refused})
+		require.ErrorIs(t, err, a2a.ErrUnauthorized, refused)
+	}
+	require.Len(t, agents.listed, 1, "nothing is listed for an agent not offered")
+}
+
+func TestListTasksRefusesANegativeHistoryLength(t *testing.T) {
+	agents := &fakeAgents{}
+	_, card := serve(t, agents)
+	c := client(t, card, clientToken)
+	_, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Tenant: tenant, HistoryLength: new(-1)})
+	require.ErrorIs(t, err, a2a.ErrInvalidParams)
+	require.Empty(t, agents.listed)
+}
+
+func TestListTasksPlatformErrorsNameNothingBehindTheGateway(t *testing.T) {
+	agents := &fakeAgents{listErr: errors.New("kagent controller kagent-controller.kagent.svc: list failed")}
+	_, card := serve(t, agents)
+	c := client(t, card, clientToken)
+	_, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Tenant: tenant})
+	require.ErrorIs(t, err, a2a.ErrInternalError)
+	require.NotContains(t, err.Error(), "kagent")
 }

@@ -118,7 +118,7 @@ func TestTaskRecordAndInboxTransitionAreAtomic(t *testing.T) {
 				}))
 				ctx, cancel := context.WithCancelCause(t.Context())
 				defer cancel(channels.ErrShutdown)
-				msg := channels.InboundMessage{Channel: key.Channel, ChannelID: key.ChannelID, ThreadID: key.ThreadID, MessageID: "100.001", AgentRef: "worker", Text: "input", Subject: "U1", BearerToken: "fixture-token", Resume: map[string]string{resumeKeyMessage: "100.001"}}
+				msg := channels.InboundMessage{Channel: key.Channel, ChannelID: key.ChannelID, ThreadID: key.ThreadID, MessageID: "100.001", AgentRef: "worker", Text: "input", SenderID: "U1", BearerToken: "fixture-token", Recovery: map[string]string{recoveryKeyMessage: "100.001"}}
 				msg.UpdateTaskRecord = func(entry *store.Entry) error { return removeQueuedInput(entry, msg.MessageID) }
 				deltas, err := facade.SendCompletion(ctx, msg)
 				require.NoError(t, err)
@@ -146,7 +146,7 @@ func TestTaskRecordAndInboxTransitionAreAtomic(t *testing.T) {
 				require.Equal(t, scenario.cancels, agent.canceled.Load())
 				if scenario.recoverStore {
 					require.Equal(t, "task-1", entry.TaskID)
-					require.Equal(t, msg.MessageID, entry.Resume[resumeKeyMessage])
+					require.Equal(t, msg.MessageID, entry.Recovery[recoveryKeyMessage])
 					require.Contains(t, string(entry.Held), "second input")
 					require.NotContains(t, string(entry.Held), "100.001")
 				} else {
@@ -168,7 +168,7 @@ func TestRecoveryCannotRemoveInputWithoutMatchingTask(t *testing.T) {
 			if resumeID != "" {
 				entry.TaskID = "task"
 			}
-			entry.Resume = map[string]string{resumeKeyMessage: resumeID}
+			entry.Recovery = map[string]string{recoveryKeyMessage: resumeID}
 			return true
 		}))
 		adapter.unqueueTurn(t.Context(), "D1", "100.000", "100.001")

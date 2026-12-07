@@ -302,13 +302,13 @@ func TestDecision_StillAskedAfterDoneIsPromptedAgain(t *testing.T) {
 	require.NoError(t, err)
 
 	clickDecision(t, srv, "U1", "decision_choose", "2", receipt)
-	var stateID string
+	var promptID string
 	waitFor(t, "a prompt is posted", func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	})
-	sendClick(t, srv, "elicitation_done", stateID, "", true)
+	sendClick(t, srv, "elicitation_done", promptID, "", true)
 
 	waitFor(t, "the prompt is posted again", func() bool { return len(fake.pathCalls("chat.postEphemeral")) == 2 })
 	require.Contains(t, fake.pathCalls("chat.postEphemeral")[1].params["text"], "Not done yet: *muster* still asks before your answer goes through.")

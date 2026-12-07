@@ -76,6 +76,14 @@ func (f *fakeKagent) startSession(call mustertest.Call) mustertest.Answer {
 		}
 		return mustertest.Answer{IsError: true, Text: fmt.Sprintf("%s: %s: kagent: a session of agent %s/%s: %s", code, code, namespace, name, status.Convert(err).Message())}
 	}
+	if f.bindRefusal != "" {
+		// agent-manager's abandonSession after bindingError
+		// (internal/agents/sessions.go).
+		if _, err := f.DeleteSession(ctx, &apiv1alpha1.DeleteSessionRequest{SessionId: resp.GetSession().GetId()}); err != nil {
+			return mustertest.Answer{IsError: true, Text: "backend_error: " + err.Error()}
+		}
+		return mustertest.Answer{IsError: true, Text: fmt.Sprintf(f.bindRefusal, resp.GetSession().GetId())}
+	}
 	session, err := protojson.Marshal(resp.GetSession())
 	if err != nil {
 		return mustertest.Answer{IsError: true, Text: "backend_error: " + err.Error()}

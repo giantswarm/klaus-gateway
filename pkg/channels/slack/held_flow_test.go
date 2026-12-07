@@ -2,6 +2,7 @@ package slack_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +21,14 @@ func heldIn(t *testing.T, rec *slackadapter.MemoryRecorder, channelID, threadID 
 	t.Helper()
 	row, ok, err := rec.ThreadRecord(t.Context(), "slack", channelID, threadID)
 	require.NoError(t, err)
-	return ok && len(row.Held) > 0
+	if !ok || len(row.Held) == 0 {
+		return false
+	}
+	var sections map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(row.Held, &sections))
+	delete(sections, "account_link_prompts")
+	delete(sections, "account_link_notice")
+	return len(sections) > 0
 }
 
 // parkedIn reports whether the thread's row holds the given kind of held
@@ -76,7 +84,6 @@ func TestRestart_LoginParkedMessageReplaysAfterSignIn(t *testing.T) {
 	obo := &fakeOBO{linkedUser: "U123", token: "tok", notYetLinked: true}
 	a2.OBO = obo
 	a2.Open()
-	a2.WaitHeldRestored()
 
 	obo.completeLink()
 	a2.OnUserLinked(t.Context(), "U123", "u123@example.com")
@@ -143,7 +150,6 @@ func TestRestart_AccessParkedMessagesReplayOnGrant(t *testing.T) {
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL, channelMode)
 	a2.OBO = &multiUserOBO{linked: linked}
 	a2.Open()
-	a2.WaitHeldRestored()
 
 	sendAccessInteraction(t, srv2, "U001", accessAllowAction, "100.000", "U999", api.URL+"/response")
 	require.Eventually(t, func() bool { return len(captured()) == 2 },
@@ -191,8 +197,8 @@ func TestRestart_QueuedMessageRunsOnceAfterRestart(t *testing.T) {
 	gw2, captured := captureDispatch(shared)
 	gw2.resumes = &stubResumes{
 		durable: true,
-		turns: []channels.InFlightTurn{{
-			Msg:    channels.InboundMessage{Channel: "slack", ChannelID: "D1", ThreadID: "555.000", AgentRef: row.AgentRef, Resume: row.Resume},
+		turns: []channels.TurnDeliveryRecord{{
+			Msg:    channels.InboundMessage{Channel: "slack", ChannelID: "D1", ThreadID: "555.000", AgentRef: row.AgentRef, Recovery: row.Recovery},
 			TaskID: row.TaskID,
 		}},
 		deltas: map[string][]channels.OutboundDelta{row.TaskID: {{Content: "the nodes are fine"}, {Done: true}}},
@@ -247,7 +253,6 @@ func TestRestart_TurnStoppedInItsTailDoesNotRunAgain(t *testing.T) {
 	gw2, captured2 := captureDispatch(shared)
 	a2, _ := newEventsAdapter(t, gw2, api.URL)
 	a2.Open()
-	a2.WaitHeldRestored()
 	require.Never(t, func() bool { return len(captured2()) > 0 }, 500*time.Millisecond, 20*time.Millisecond,
 		"the message is not sent to the agent again")
 	require.False(t, queuedIn(t, shared, "D1", "555.000", "check the nodes"))
@@ -296,7 +301,6 @@ func TestRestart_MessageParkedAsTheGatewayStopsRunsOnce(t *testing.T) {
 	obo := &fakeOBO{linkedUser: "U123", token: "tok", notYetLinked: true}
 	a2.OBO = obo
 	a2.Open()
-	a2.WaitHeldRestored()
 	waitThreadIdle(t, a2, "100.000")
 	obo.completeLink()
 	a2.OnUserLinked(t.Context(), "U123", "u123@example.com")
@@ -363,9 +367,8 @@ func TestRestart_PausedPromptAnswersAfterRestart(t *testing.T) {
 		}}
 	a2, srv2 := newEventsAdapter(t, gw2, api.URL)
 	a2.Open()
-	a2.WaitHeldRestored()
 
-	sendInteraction(t, srv2, "hitl_approve", "400.000")
+	clickPosted(t, srv2, fake, "hitl_approve", "400.000")
 	require.Eventually(t, func() bool { return gw2.dispatchCount() == 1 },
 		flowWait, 20*time.Millisecond, "the click resumes the paused task")
 	mu.Lock()

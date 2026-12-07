@@ -9,7 +9,151 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next - public agents start with agent-manager v4.2.0-rc.2 or later
+## 4.22.4 - URL elicitation prompt persistence
+
+A URL elicitation prompt (a sign-in or an approval at muster's link, before a Session starts, on
+a paused task, a team review, a decision or a conversation reply) now keeps what its *Done*,
+*Not now* or muster's return continues in the routing store instead of process memory, for its
+30 minutes. On `valkey` each prompt adds a key under `klaus-gateway:prompt:` (the routing prefix
+with `route:` swapped for `prompt:`); the Valkey user needs the commands it has on
+`klaus-gateway:dedup:` (`GET`, `EVAL`, and `SET` and `DEL` from the update script) on those keys. On `bolt` the prompts go into a new `prompts` bucket. The
+record keeps the SHA-256 of the prompt link's return key, never the key.
+
+Valkey shares prompts across replicas; Bolt preserves them for the next process opening the
+same file. Memory remains local to one process. A recorded answer permits one continuation
+attempt; a crash during that attempt does not automatically retry arbitrary tool calls.
+
+The return link's `prompt` parameter now carries the prompt's id and its key. A prompt posted
+by an older gateway continues nothing after the upgrade: its *Done* says the prompt can no
+longer continue and the person asks again. The chart still runs the Slack adapter as one
+replica.
+
+## 4.22.2 - account-link prompt recovery
+
+Ordinary account-link cards and thread notices now persist in the routing row and retry
+unfinished Slack updates after restart. Existing rows need no migration; cards posted by an
+older gateway have no recoverable message reference. Rolling back can discard the new
+presentation sections, while existing parked-message sections retain their encoding.
+The chart still requires one Slack replica with Recreate updates.
+
+## 4.22.2 - Slack prompt request binding
+
+Approval and question controls identify the exact HITL request, including repeated
+interruptions of one A2A task. Older public controls are accepted only from their recorded
+Slack message. An older URL elicitation's **Not now** control may be rejected because it
+cannot identify its request; reply `Not now` in the thread or use a newly posted prompt.
+
+## 4.22.1 - canonical Muster metadata keys
+
+Run Muster 5.68.1 or later, or 6.0.0-rc.25 or later on the 6.0 candidate line.
+The gateway reads tool identity from `io.giantswarm.muster/tool` only.
+
+## 4.22.0 - Muster metadata keys
+
+The gateway accepts both `io.giantswarm.muster/tool` and the legacy
+`muster.giantswarm.io/tool` key when identifying a dispatched tool. Upgrade the
+gateway before deploying a Muster release that emits the canonical prefix.
+
+## 4.22.0 - a Slack thread's turn is held through a lock on Valkey
+
+On the `valkey` routing store, a Slack thread's turn now takes a lock under
+`klaus-gateway:lock:` (the routing prefix with `route:` swapped for `lock`), held for 5 s and
+extended while the turn runs. A process that finds the thread held by another one treats it as
+busy; a lock error also leaves queued input pending. A `stop` or `mute` on another process
+requests cancellation through the controller. Recovery scans every 15 s and can resume a
+recorded task after its lock expires; token, store and controller failures delay recovery.
+The Valkey user needs `EVAL`, `EVALSHA`, `SET`,
+`GET`, `DEL` and `PEXPIREAT` on those keys. The chart still runs
+the Slack adapter as one replica. The new `lock_lost` outcome of `klaus_gateway_turn_total`
+counts turns a process gave up after losing the lock.
+The lifecycle log record remains `task_left_running` for a running task preserved through
+shutdown or lock loss. A waiting or terminal task whose delivery journal is preserved uses
+`task_delivery_preserved`.
+
+This coordinates delivery through one Valkey primary; it does not provide fencing or
+exactly-once Slack delivery. Keep pod clocks synchronized and the Valkey lock keys intact.
+The shared `secret` account-link store and the remaining prompt-state work are required
+before lifting the chart's replica limit.
+
+## 4.22.0 - Slack events are deduplicated in the routing store
+
+The Slack adapter now keeps the event ids and message timestamps it deduplicates on in the
+routing store instead of in process memory, so a gateway process sharing a `valkey` store with
+another one can suppress a delivery the other has accepted. On `valkey` each Slack
+event adds a key under `klaus-gateway:dedup:` (the routing prefix with `route:` swapped for
+`dedup:`) that expires after two hours once accepted, covering Slack's default delivery window.
+The app manifest does not enable Slack's Delayed Events setting; enabling it requires longer
+retention for its hourly retries over 24 hours.
+On `bolt` the keys go into a new `dedup` bucket. Deduplication is best effort during store
+outages and crashes; acceptance does not guarantee a command executed after acknowledgement.
+Nothing needs to be done; the chart still runs the Slack adapter as one replica.
+
+## 4.22.0 - a Slack thread starts a fresh Session after its Session was deleted
+
+When the gateway resets a thread's Session (the recovery from a corrupt history) or finds it
+deleted from another surface, the thread's next turn now starts a fresh Session. Before, kagent
+refused that start, because it keeps the request id of a Session deleted on request, and every
+later turn in the thread failed as the agent being unavailable. The gateway now records the
+deleted Session's request id as spent in the thread's routing row (`request_generations`), and
+the thread's next start of that agent takes a new request id. Every other agent of the thread
+keeps its request id and its Session.
+
+- A thread whose Session an older gateway reset, or found deleted, has no such record. Its
+  next start meets kagent's refusal, and the gateway then records the request id as spent and
+  starts once more under a new one (below).
+
+## 4.22.0 - a Slack thread starts again after a Session deleted without a record
+
+A start whose request id belongs to a Session deleted where the thread keeps no record of it
+now records that request id as spent and starts once more, in the same turn, under a new one.
+This covers the Session agent-manager deletes after a start it refused (muster refused to bind
+its sandbox to the person), so the message a workspace prompt held runs once the person
+chooses, a thread an older gateway reset, and a thread whose row the store dropped after
+twice `--thread-ttl`. Before, every later start of that agent in the thread failed.
+
+`klaus_gateway_turn_total` and the `turn_complete` record have two new `failure_class` values
+for turns that were `unknown` before: `session_start` (agent-manager refused to start the
+Session for a cause it names, which the thread now shows instead of "Send the message again
+to retry") and `session_deleted` (the start under the new request id was refused the same
+way; the person's next message starts under another one). Nothing needs to be done.
+
+## 4.22.0 - a Slack thread starts the public agent after agent-manager's upgrade
+
+When an agent-manager older than v4.2.0-rc.2 answers a public agent's start in a Slack thread
+with a Session of the organization's own agent of that name, the gateway still refuses it and
+sends nothing to that Session. It now also records the start's request id as spent in the
+thread's routing row (`request_generations`), and the thread's next start of that agent takes
+a new request id. After agent-manager is upgraded to v4.2.0-rc.2 or later, the person starts
+the public agent in the same thread. Every other thread keeps its request id and its Session.
+
+- Each try before agent-manager's upgrade leaves one Session of the organization's own agent
+  that gets no message. kagent's idle sweep deletes it (`kagent.controller.sessionIdleTTL`,
+  336h in agent-platform).
+- A thread whose start gateway 4.21.0 refused has no such record: its request id is free
+  again once the sweep has deleted that Session.
+- A downgrade to 4.21.0 drops the record from a row the older gateway writes.
+
+## 4.21.0 - the A2A server offers platform and public agents
+
+The A2A server now addresses every agent agent-manager can start: `<agent>` for an agent of
+the platform namespace (`a2a.namespace`, the default agent among them) and
+`<organization>/public/<agent>` for an agent of an organization's public namespace, beside
+`<organization>/<agent>` (docs/a2a-server.md, "Addresses"). Which of them an application's
+identity reaches is its RBAC. With agent-platform's default `tenants.platform.users`
+(`system:authenticated`), every identity whose token the Kubernetes API accepts, an
+application acting as itself included, may use the platform namespace's agents and every
+public namespace's agents. Before enabling the A2A server for applications, set
+`tenants.platform.users` to the identity provider's group of the installation's people.
+Public agents need agent-manager v4.2.0-rc.2 or later (below). Without organizations the
+A2A server offers the platform namespace's agents only.
+
+The A2A server requests only the extensions its client requests (`A2A-Extensions`). A client
+that reads kagent's typed approval and sign-in payloads requests
+`https://kagent.dev/extensions/hitl/v1` itself; without it a sign-in during a turn reaches
+the client as the URL in the text part. The agent cards keep the agent's `provider`,
+`iconUrl` and `documentationUrl` when the agent's card has them.
+
+## 4.21.0 - public agents start with agent-manager v4.2.0-rc.2 or later
 
 The roster lists the agents of every organization's public namespace
 (`agent-platform.giantswarm.io/space: public`) for every person, and their start sends
@@ -18,9 +162,10 @@ v4.2.0-rc.2 or later beside this release: an older one ignores `public`, and a p
 then does not start. When the organization also has its own agent of that name, an older
 agent-manager starts a Session of that agent for a member who tries; the gateway sends nothing
 to it, and the Session stays until the controller ends it. That Slack thread keeps the request
-id of the start, so after the upgrade the person starts the public agent in a new thread.
+id of the start until kagent's idle sweep deletes the Session; the next release starts the
+public agent in the same thread (above).
 
-## Next - drain Slack inboxes before downgrading
+## 4.21.0 - drain Slack inboxes before downgrading
 
 Conversation messages waiting for a turn are stored in the routing row's `held.inbox`.
 Before downgrading to a version without inbox support, stop new Slack input and let every

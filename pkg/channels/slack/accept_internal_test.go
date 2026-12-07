@@ -64,7 +64,7 @@ func TestToInboundMessageRejectsEmptyUser(t *testing.T) {
 	event.User = "U123"
 	msg, ok := event.toInboundMessage(false)
 	require.True(t, ok)
-	require.Equal(t, "U123", msg.Subject)
+	require.Equal(t, "U123", msg.SenderID)
 }
 
 // A bot's message never becomes a turn, or the bot answers its own posts in a
