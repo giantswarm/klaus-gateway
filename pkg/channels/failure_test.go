@@ -37,6 +37,10 @@ func TestClassifyFailure(t *testing.T) {
 		{"model call unreachable", errors.New(`llm error response (code STREAM_ERROR): "Post \"http://agentgateway.agent-platform.svc:8081/v1/messages\": dial tcp 10.0.0.4:8081: connect: connection refused"`), channels.FailureModel},
 		{"gateway authorization of a model call", errors.New(gatewayRefusedModelCall), channels.FailurePolicy},
 		{"agent not the sender's", fmt.Errorf("slack: send completion: %w", &pkga2a.AgentNotPermittedError{Ref: "org-acme/billing", Cause: errors.New("permission denied")}), channels.FailurePolicy},
+		{"start refused, its request id left to a deleted Session", fmt.Errorf("%w: %w", pkga2a.ErrRequestSpent, &pkga2a.StartRefusedError{
+			Reason: "binding session s-1's sandbox to you in muster failed, so the session was not started: muster: invalid request: dial tcp: connection refused",
+			Err:    fmt.Errorf("%w: agent-manager: binding session s-1's sandbox …: connection refused", pkga2a.ErrInvalidSessionName),
+		}), channels.FailureSessionStart},
 		{"prompt guard", errors.New(`OpenAI chat completion request failed: 403 The request was rejected due to inappropriate content`), channels.FailurePolicy},
 		{"gateway authorization", errors.New(`OpenAI chat completion request failed: 403 Forbidden: authorization failed`), channels.FailurePolicy},
 		{"gateway rate limit", errors.New(`OpenAI chat completion request failed: 429 rate limit exceeded`), channels.FailurePolicy},
@@ -95,6 +99,8 @@ func TestFailureClass_Retryable(t *testing.T) {
 		channels.FailureUnknown:  false,
 
 		channels.FailureConnectionRequired: false,
+		channels.FailureSessionStart:       false,
+		channels.FailureSessionDeleted:     false,
 	} {
 		require.Equal(t, want, class.Retryable(), class)
 	}

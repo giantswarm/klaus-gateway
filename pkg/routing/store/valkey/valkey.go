@@ -1,13 +1,10 @@
-// Package valkey provides a Valkey-backed implementation of store.Store: one
-// key per routing entry, the JSON-encoded entry as its value, the entry's TTL
-// as the key's expiry; team reviews the same way under their own prefix, their
-// updates a compare-and-set so replicas cannot both claim one review. It is
-// the store installations run: the platform already operates a Valkey for
-// muster's token store, so the routing table shares it and survives a gateway
-// restart without a volume or API-server access.
+// Package valkey persists routing entries, reviews, delivery deduplication
+// records and URL elicitation prompt records as JSON under separate key prefixes with
+// server-side expiry.
+// Compare-and-set coordinates concurrent updates across replicas.
 //
-// Every operation is bounded by Options.Timeout (dial and command alike), so a
-// Valkey outage fails the turn within seconds instead of hanging the thread.
+// Dialing and each command are bounded by Options.Timeout. A compare-and-set
+// update shares one deadline across all its attempts.
 // The connection is opened on first use and re-established by the client on
 // its own once the server is back; a store that could not connect is retried
 // on the next call, never left broken.
@@ -45,19 +42,26 @@ const (
 	minExpiry = time.Millisecond
 
 	// routeSuffix is the last segment of the default routing prefix; the
-	// review prefix is derived by swapping it (see Store.reviewPrefix).
-	routeSuffix  = "route:"
-	reviewSuffix = "review:"
-	// reviewUpdateAttempts bounds how often UpdateReview re-reads a record
-	// another writer changed under it before giving up.
-	reviewUpdateAttempts = 8
+	// review and deduplication prefixes are derived by swapping it (see
+	// Store.reviewPrefix).
+	routeSuffix       = "route:"
+	reviewSuffix      = "review:"
+	dedupSuffix       = "dedup:"
+	elicitationSuffix = "elicitation:"
+	maxUpdateAttempts = 32
 )
 
-// reviewCAS writes ARGV[2] at KEYS[1] only while the key still holds ARGV[1],
-// with ARGV[3] milliseconds of expiry (0 for none); it answers 1 when it
-// wrote and 0 when the record changed or vanished meanwhile. Run as one
+// compareAndSetScript writes ARGV[2] at KEYS[1] only while the key still
+// holds ARGV[1], with ARGV[3] milliseconds of expiry (0 for none); an empty
+// ARGV[1] stands for an absent key and an empty ARGV[2] deletes the key. It
+// answers 1 when it wrote and 0 when the key changed meanwhile. Run as one
 // script, the compare and the write cannot interleave with another client's.
-const reviewCAS = `if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+// Stored values are JSON, never empty, so the empty string is free to mean
+// absent.
+const compareAndSetScript = `local current = redis.call('GET', KEYS[1])
+if current == false then current = '' end
+if current ~= ARGV[1] then return 0 end
+if ARGV[2] == '' then redis.call('DEL', KEYS[1]) return 1 end
 if tonumber(ARGV[3]) > 0 then redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]) else redis.call('SET', KEYS[1], ARGV[2]) end
 return 1`
 
@@ -75,7 +79,8 @@ type Options struct {
 	TLS *tls.Config
 	// KeyPrefix namespaces the routing keys; DefaultKeyPrefix when empty.
 	KeyPrefix string
-	// Timeout bounds the dial and every command; DefaultTimeout when zero.
+	// Timeout bounds dialing, each command and each compare-and-set update;
+	// DefaultTimeout when zero.
 	Timeout time.Duration
 }
 
@@ -89,13 +94,22 @@ type Store struct {
 	// with them. It sits next to the routing keys, not under them, so the
 	// routing SCAN never reads a review.
 	reviewPrefix string
+	// dedupPrefix namespaces the delivery deduplication keys, derived from KeyPrefix
+	// as reviewPrefix is, with "dedup:".
+	dedupPrefix string
+	// elicitationPrefix namespaces the elicitation prompt keys, derived from
+	// KeyPrefix as reviewPrefix is, with "elicitation:".
+	elicitationPrefix string
+	// locker takes the locks of processes sharing the server (Locker).
+	locker *Locker
 
-	mu     sync.Mutex
-	client valkeygo.Client
-	closed bool
+	connectionGate chan struct{}
+	client         valkeygo.Client
+	closed         bool
 
-	// keyLocks serialise read-modify-write on one key inside this process.
-	// Valkey has no CAS here, so a second replica is not protected.
+	// keyLocks serialise Update on one key inside this process, so writers
+	// of one row in the same process do not spend each other's
+	// compare-and-set attempts.
 	keyLocks [64]sync.Mutex
 }
 
@@ -112,55 +126,53 @@ func New(opts Options) (*Store, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = DefaultTimeout
 	}
+	base := strings.TrimSuffix(opts.KeyPrefix, routeSuffix)
 	return &Store{
-		opts:         opts,
-		reviewPrefix: strings.TrimSuffix(opts.KeyPrefix, routeSuffix) + reviewSuffix,
+		connectionGate:    make(chan struct{}, 1),
+		opts:              opts,
+		reviewPrefix:      base + reviewSuffix,
+		dedupPrefix:       base + dedupSuffix,
+		elicitationPrefix: base + elicitationSuffix,
+		locker:            newLocker(opts, base+lockSuffix),
 	}, nil
 }
 
 // Get returns the entry for k, or (_, false, nil) when absent or expired.
 func (s *Store) Get(ctx context.Context, k store.Key) (store.Entry, bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return store.Entry{}, false, err
 	}
-	raw, err := s.do(ctx, c, c.B().Get().Key(s.key(k)).Build()).AsBytes()
-	if valkeygo.IsValkeyNil(err) {
-		return store.Entry{}, false, nil
-	}
+	raw, err := s.readRaw(ctx, c, s.key(k))
 	if err != nil {
 		return store.Entry{}, false, fmt.Errorf("valkey: get: %w", err)
+	}
+	return decodeEntry(raw, time.Now())
+}
+
+// decodeEntry decodes the value of a routing key; a nil raw (no key) and an
+// entry that has expired are not found.
+func decodeEntry(raw []byte, now time.Time) (store.Entry, bool, error) {
+	if raw == nil {
+		return store.Entry{}, false, nil
 	}
 	var e store.Entry
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return store.Entry{}, false, fmt.Errorf("valkey: decode entry: %w", err)
 	}
-	if e.Expired(time.Now()) {
+	if e.Expired(now) {
 		return store.Entry{}, false, nil
 	}
 	return e, true, nil
 }
 
-// put writes an entry. An entry with a TTL expires server-side after what is
-// left of it (TTL counted from LastSeen, the contract Entry.Expired states);
-// an entry that has already expired removes the key instead.
-func (s *Store) put(ctx context.Context, k store.Key, e store.Entry) error {
-	now := time.Now()
-	if e.Expired(now) {
-		return s.del(ctx, k)
+// readRaw returns the bytes stored at key, nil when there is no key.
+func (s *Store) readRaw(ctx context.Context, c valkeygo.Client, key string) ([]byte, error) {
+	raw, err := s.do(ctx, c, c.B().Get().Key(key).Build()).AsBytes()
+	if valkeygo.IsValkeyNil(err) {
+		return nil, nil
 	}
-	buf, err := json.Marshal(e)
-	if err != nil {
-		return fmt.Errorf("valkey: encode entry: %w", err)
-	}
-	c, err := s.conn()
-	if err != nil {
-		return err
-	}
-	if err := s.set(ctx, c, s.key(k), buf, remaining(e.TTL, e.LastSeen, now)); err != nil {
-		return fmt.Errorf("valkey: set: %w", err)
-	}
-	return nil
+	return raw, err
 }
 
 // set writes value at key, expiring after px when it is positive.
@@ -175,37 +187,68 @@ func (s *Store) set(ctx context.Context, c valkeygo.Client, key string, value []
 	return s.do(ctx, c, cmd).Error()
 }
 
-// del removes an entry; a missing key is not an error.
-func (s *Store) del(ctx context.Context, k store.Key) error {
-	c, err := s.conn()
-	if err != nil {
-		return err
-	}
-	if err := s.do(ctx, c, c.B().Del().Key(s.key(k)).Build()).Error(); err != nil {
-		return fmt.Errorf("valkey: del: %w", err)
-	}
-	return nil
-}
-
 // Update applies mutate to the entry at k and writes the result when mutate
-// reports a change. The read-modify-write holds a per-key lock, so two writers
-// of the same row inside this process cannot lose each other's fields; a
-// second replica writing the same key is not protected.
+// reports a change, as a compare-and-set on the entry's bytes: an entry
+// another client changed between the read and the write is re-read and
+// mutate runs again on it, so replicas sharing the server never lose each
+// other's fields. An entry mutate leaves expired is deleted.
 func (s *Store) Update(ctx context.Context, k store.Key, mutate func(e *store.Entry, found bool) bool) error {
 	mu := s.keyLock(k)
 	mu.Lock()
 	defer mu.Unlock()
-	e, found, err := s.Get(ctx, k)
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
-	if !found {
-		e = store.Entry{}
+	return s.compareAndSet(ctx, c, s.key(k), func(raw []byte) ([]byte, time.Duration, bool, error) {
+		now := time.Now()
+		e, found, err := decodeEntry(raw, now)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if !mutate(&e, found) {
+			return nil, 0, false, nil
+		}
+		if e.Expired(now) {
+			return nil, 0, true, nil
+		}
+		buf, err := json.Marshal(e)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("valkey: encode entry: %w", err)
+		}
+		return buf, remaining(e.TTL, e.LastSeen, now), true, nil
+	})
+}
+
+// compareAndSet reads key and hands its bytes (nil for no key) to mutate,
+// which returns the next value with its expiry, or nil to delete the key,
+// and whether to write at all. The write happens only while the key still
+// holds what was read (compareAndSetScript); otherwise the key is read again
+// and mutate runs again, up to maxUpdateAttempts times, then it fails with
+// store.ErrConflict.
+func (s *Store) compareAndSet(ctx context.Context, c valkeygo.Client, key string, mutate func(raw []byte) (next []byte, px time.Duration, write bool, err error)) error {
+	ctx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
+	defer cancel()
+	for range maxUpdateAttempts {
+		raw, err := s.readRaw(ctx, c, key)
+		if err != nil {
+			return fmt.Errorf("valkey: get: %w", err)
+		}
+		next, px, write, err := mutate(raw)
+		if err != nil || !write {
+			return err
+		}
+		cmd := c.B().Eval().Script(compareAndSetScript).Numkeys(1).Key(key).
+			Arg(string(raw), string(next), fmt.Sprint(px.Milliseconds())).Build()
+		written, err := s.do(ctx, c, cmd).AsInt64()
+		if err != nil {
+			return fmt.Errorf("valkey: compare-and-set: %w", err)
+		}
+		if written == 1 {
+			return nil
+		}
 	}
-	if !mutate(&e, found) {
-		return nil
-	}
-	return s.put(ctx, k, e)
+	return fmt.Errorf("valkey: %s kept changing under %d update attempts: %w", key, maxUpdateAttempts, store.ErrConflict)
 }
 
 // keyLock is the stripe serialising updates of k.
@@ -220,7 +263,7 @@ func (s *Store) keyLock(k store.Key) *sync.Mutex {
 // routing key is skipped: a key of an older layout outlives the upgrade until
 // an operator removes it, and must not break the listing.
 func (s *Store) List(ctx context.Context) ([]store.KeyEntry, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +311,7 @@ func (s *Store) List(ctx context.Context) ([]store.KeyEntry, error) {
 // its TTL (counted from PostedAt) as the key's expiry; one that has already
 // expired removes the key instead.
 func (s *Store) PutReview(ctx context.Context, r store.Review) error {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
@@ -291,74 +334,105 @@ func (s *Store) PutReview(ctx context.Context, r store.Review) error {
 
 // GetReview returns the record for id, or (_, false, nil) when absent or expired.
 func (s *Store) GetReview(ctx context.Context, id string) (store.Review, bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return store.Review{}, false, err
 	}
-	_, r, found, err := s.readReview(ctx, c, s.reviewKey(id))
-	return r, found, err
+	raw, err := s.readRaw(ctx, c, s.reviewKey(id))
+	if err != nil {
+		return store.Review{}, false, fmt.Errorf("valkey: get review: %w", err)
+	}
+	return decodeReview(raw, time.Now())
 }
 
 // UpdateReview applies mutate to the record at id and writes the result as a
-// compare-and-set on the record's bytes (reviewCAS): a record another client
-// changed between the read and the write is not overwritten but re-read, and
-// mutate runs again on it. Replicas sharing the server therefore never lose
-// each other's writes — two clicks cannot both claim one review.
+// compare-and-set on the record's bytes (compareAndSet): a record another
+// client changed between the read and the write is not overwritten but
+// re-read, and mutate runs again on it. Replicas sharing the server therefore
+// never lose each other's writes — two clicks cannot both claim one review.
 func (s *Store) UpdateReview(ctx context.Context, id string, mutate func(r *store.Review) bool) (bool, error) {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return false, err
 	}
-	key := s.reviewKey(id)
-	for range reviewUpdateAttempts {
-		raw, r, found, err := s.readReview(ctx, c, key)
-		if err != nil || !found {
-			return false, err
-		}
-		if !mutate(&r) {
-			return true, nil
+	found := false
+	err = s.compareAndSet(ctx, c, s.reviewKey(id), func(raw []byte) ([]byte, time.Duration, bool, error) {
+		now := time.Now()
+		r, ok, err := decodeReview(raw, now)
+		found = ok
+		if err != nil || !ok || !mutate(&r) {
+			return nil, 0, false, err
 		}
 		buf, err := json.Marshal(r)
 		if err != nil {
-			return true, fmt.Errorf("valkey: encode review: %w", err)
+			return nil, 0, false, fmt.Errorf("valkey: encode review: %w", err)
 		}
-		px := remaining(r.TTL, r.PostedAt, time.Now())
-		cmd := c.B().Eval().Script(reviewCAS).Numkeys(1).Key(key).
-			Arg(string(raw), string(buf), fmt.Sprint(px.Milliseconds())).Build()
-		written, err := s.do(ctx, c, cmd).AsInt64()
-		if err != nil {
-			return true, fmt.Errorf("valkey: update review: %w", err)
-		}
-		if written == 1 {
-			return true, nil
-		}
-	}
-	return true, fmt.Errorf("valkey: review %s kept changing under %d update attempts", id, reviewUpdateAttempts)
+		return buf, remaining(r.TTL, r.PostedAt, now), true, nil
+	})
+	return found, err
 }
 
-// readReview returns the record at key with the bytes it was decoded from —
-// the value the compare-and-set in UpdateReview compares against.
-func (s *Store) readReview(ctx context.Context, c valkeygo.Client, key string) ([]byte, store.Review, bool, error) {
-	raw, err := s.do(ctx, c, c.B().Get().Key(key).Build()).AsBytes()
-	if valkeygo.IsValkeyNil(err) {
-		return nil, store.Review{}, false, nil
-	}
-	if err != nil {
-		return nil, store.Review{}, false, fmt.Errorf("valkey: get review: %w", err)
+// decodeReview decodes the value of a review key; a nil raw (no key) and a
+// record that has expired are not found.
+func decodeReview(raw []byte, now time.Time) (store.Review, bool, error) {
+	if raw == nil {
+		return store.Review{}, false, nil
 	}
 	var r store.Review
 	if err := json.Unmarshal(raw, &r); err != nil {
-		return nil, store.Review{}, false, fmt.Errorf("valkey: decode review: %w", err)
+		return store.Review{}, false, fmt.Errorf("valkey: decode review: %w", err)
 	}
-	if r.Expired(time.Now()) {
-		return nil, store.Review{}, false, nil
+	if r.Expired(now) {
+		return store.Review{}, false, nil
 	}
-	return raw, r, true, nil
+	return r, true, nil
+}
+
+// UpdateDedup atomically updates a delivery record with server-side expiry.
+func (s *Store) UpdateDedup(ctx context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, s.dedupKey(key), "dedup record", func(a store.DedupRecord) time.Time { return a.ExpiresAt }, mutate)
+}
+
+// UpdateElicitationPrompt atomically updates an elicitation prompt record with server-side expiry.
+func (s *Store) UpdateElicitationPrompt(ctx context.Context, id string, mutate func(p *store.ElicitationPromptRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, s.elicitationKey(id), "elicitation prompt record", func(p store.ElicitationPromptRecord) time.Time { return p.ExpiresAt }, mutate)
+}
+
+// updateExpiring is UpdateDedup and UpdateElicitationPrompt on key, a record named what
+// that ends at expiresAt. A record is found while its key lives: the server's
+// expiry decides, so a reader's clock cannot end another pod's record early.
+func updateExpiring[R any](ctx context.Context, s *Store, key, what string, expiresAt func(R) time.Time, mutate func(r *R, found bool) bool) error {
+	c, err := s.conn(ctx)
+	if err != nil {
+		return err
+	}
+	return s.compareAndSet(ctx, c, key, func(raw []byte) ([]byte, time.Duration, bool, error) {
+		now := time.Now()
+		var r R
+		found := raw != nil
+		if found {
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return nil, 0, false, fmt.Errorf("valkey: decode %s: %w", what, err)
+			}
+		}
+		if !mutate(&r, found) {
+			return nil, 0, false, nil
+		}
+		ttl := expiresAt(r).Sub(now)
+		if ttl <= 0 {
+			return nil, 0, true, nil
+		}
+		buf, err := json.Marshal(r)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("valkey: encode %s: %w", what, err)
+		}
+		return buf, max(ttl, minExpiry), true, nil
+	})
 }
 
 // Ping checks the connection; the readiness probe uses it instead of List.
 func (s *Store) Ping(ctx context.Context) error {
-	c, err := s.conn()
+	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
@@ -370,9 +444,10 @@ func (s *Store) Ping(ctx context.Context) error {
 
 // Close releases the connection. Further calls fail.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.connectionGate <- struct{}{}
+	defer func() { <-s.connectionGate }()
 	s.closed = true
+	s.locker.Close()
 	if s.client != nil {
 		s.client.Close()
 		s.client = nil
@@ -384,28 +459,67 @@ func (s *Store) key(k store.Key) string { return s.opts.KeyPrefix + k.String() }
 
 func (s *Store) reviewKey(id string) string { return s.reviewPrefix + id }
 
+func (s *Store) dedupKey(key string) string { return s.dedupPrefix + key }
+
+func (s *Store) elicitationKey(id string) string { return s.elicitationPrefix + id }
+
 // conn returns the client, dialing on first use. A failed dial is not
 // remembered: the next call tries again.
-func (s *Store) conn() (valkeygo.Client, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) conn(ctx context.Context) (valkeygo.Client, error) {
+	select {
+	case s.connectionGate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.connectionGate
+		return nil, err
+	}
 	if s.closed {
+		<-s.connectionGate
 		return nil, errors.New("valkey: store is closed")
 	}
 	if s.client != nil {
-		return s.client, nil
+		client := s.client
+		<-s.connectionGate
+		return client, nil
 	}
-	c, err := valkeygo.NewClient(valkeygo.ClientOption{
-		InitAddress:      []string{s.opts.URL},
-		Username:         s.opts.Username,
-		Password:         s.opts.Password,
-		SelectDB:         s.opts.DB,
-		TLSConfig:        s.opts.TLS,
+	// Initialization belongs to the store; callers may stop waiting without
+	// changing the client's timeout for later reconnects. Close joins it.
+	connected := make(chan struct{})
+	var client valkeygo.Client
+	var err error
+	go func() {
+		defer func() { <-s.connectionGate }()
+		client, err = s.newClient()
+		if err == nil {
+			s.client = client
+		}
+		close(connected)
+	}()
+	select {
+	case <-connected:
+		return client, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// clientOption is how every client of opts' server connects: the store's and
+// the Locker's.
+func (opts Options) clientOption() valkeygo.ClientOption {
+	return valkeygo.ClientOption{
+		InitAddress:      []string{opts.URL},
+		Username:         opts.Username,
+		Password:         opts.Password,
+		SelectDB:         opts.DB,
+		TLSConfig:        opts.TLS,
 		ClientName:       "klaus-gateway",
-		Dialer:           net.Dialer{Timeout: s.opts.Timeout},
-		ConnWriteTimeout: s.opts.Timeout,
-		// The store issues plain commands; no client-side cache, no cluster
-		// probe, and no retry that would stretch an outage past the timeout.
+		Dialer:           net.Dialer{Timeout: opts.Timeout},
+		ConnWriteTimeout: opts.Timeout,
+		// Plain commands only: no client-side cache (CLIENT TRACKING, which
+		// the server's ACL may not grant), no cluster probe, and no retry
+		// that would stretch an outage past the timeout.
 		DisableCache: true,
 		DisableRetry: true,
 		// One connection: PING and every keyed command share it, so the
@@ -415,11 +529,17 @@ func (s *Store) conn() (valkeygo.Client, error) {
 		// commands per turn and needs no multiplexing.
 		PipelineMultiplex: -1,
 		ForceSingleClient: true,
-	})
+	}
+}
+
+func (s *Store) newClient() (valkeygo.Client, error) {
+	c, err := valkeygo.NewClient(s.opts.clientOption())
 	if err != nil {
+		if c != nil {
+			c.Close()
+		}
 		return nil, fmt.Errorf("valkey: connect %s: %w", s.opts.URL, err)
 	}
-	s.client = c
 	return c, nil
 }
 
@@ -491,13 +611,7 @@ func remaining(ttl time.Duration, since, now time.Time) time.Duration {
 	if ttl <= 0 {
 		return 0
 	}
-	left := ttl - now.Sub(since)
-	if left > ttl {
-		left = ttl
-	}
-	if left < minExpiry {
-		left = minExpiry
-	}
+	left := max(min(ttl-now.Sub(since), ttl), minExpiry)
 	return left
 }
 

@@ -21,14 +21,25 @@ func newMemoryRecorder() *channels.Facade {
 	return &channels.Facade{Routes: memory.New(), ThreadTTL: channels.DefaultThreadTTL}
 }
 
-// ThreadIdle reports whether threadID's single turn slot is free. A turn that
-// arrives while another holds the slot is refused as busy and never
-// dispatched, so a test that sends a follow-up into a thread it has already
-// driven waits for this before sending.
+// ThreadIdle reports whether all turn slots and inbox drainers with threadID
+// are idle, including messages parked behind a prompt.
 func (a *Adapter) ThreadIdle(threadID string) bool {
-	idle := false
-	a.withThread(threadID, func(st *threadState) { idle = st.slot == nil })
-	return idle
+	a.threadsMu.Lock()
+	for key, state := range a.threads {
+		if key.ThreadID == threadID && state.slot != nil {
+			a.threadsMu.Unlock()
+			return false
+		}
+	}
+	a.threadsMu.Unlock()
+	a.inboxMu.Lock()
+	defer a.inboxMu.Unlock()
+	for key, state := range a.inboxes {
+		if key.ThreadID == threadID && state.draining {
+			return false
+		}
+	}
+	return true
 }
 
 // FlowWait re-exports the flow tests' wait budget for the external test
@@ -42,12 +53,4 @@ func SetRecoverBackoff(t interface{ Cleanup(func()) }, delay, maxDelay, window t
 	oldDelay, oldMax, oldWindow := recoverRetryDelay, recoverRetryMax, recoverWindow
 	recoverRetryDelay, recoverRetryMax, recoverWindow = delay, maxDelay, window
 	t.Cleanup(func() { recoverRetryDelay, recoverRetryMax, recoverWindow = oldDelay, oldMax, oldWindow })
-}
-
-// WaitHeldRestored blocks until RecoverTurns' restore of the held thread state
-// has read the rows back, so a test acts on the restored state.
-func (a *Adapter) WaitHeldRestored() {
-	if ch := a.heldRestored.Load(); ch != nil {
-		<-*ch
-	}
 }

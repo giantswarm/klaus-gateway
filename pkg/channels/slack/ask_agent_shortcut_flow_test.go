@@ -111,7 +111,7 @@ func TestAskAgentShortcut_StartsConversationInTheMessageThread(t *testing.T) {
 	require.Equal(t, "100.000", msgs[0].ThreadID, "the turn runs in the existing thread")
 	require.Equal(t, "kagent/sre-agent", msgs[0].AgentRef)
 	require.Equal(t, "why are pods crashlooping?", msgs[0].Text)
-	require.Equal(t, "U1", msgs[0].Subject)
+	require.Equal(t, "U1", msgs[0].SenderID)
 	require.True(t, msgs[0].Opener, "the question opens the conversation")
 
 	entry, ok, err := gw.rec().ThreadRecord(context.Background(), "slack", "C1", "100.000")

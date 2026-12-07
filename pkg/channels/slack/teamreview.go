@@ -12,11 +12,11 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
-	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
 // The team review is the prompt kind a manager posts into a team's channel
@@ -97,19 +97,19 @@ const (
 	// teamReviewConnectNotice heads the Connect prompt, above muster's message
 	// and the link, and teamReviewConnectTail follows them. The verbs are the
 	// decision's: approve/approval, deny/denial.
-	teamReviewConnectNotice = "To %s as yourself, *muster* asks you to sign in once:"
-	teamReviewConnectTail   = "Open it with *Sign in*: your %s is submitted once you're signed in."
+	teamReviewConnectNotice = "%s before your %s goes through."
+	teamReviewConnectTail   = "Open it, then choose *Done*: your %s is submitted."
 )
 
 // Team-review status lines, under the buttons, read by the clicker and the
 // team alike. Each replaces the previous one; the decision's outcome replaces
 // them all. The noun is the decision's: approval or denial.
 const (
-	teamReviewStatusConnecting      = "<@%s> is signing in to %s as themselves."
-	teamReviewStatusRefused         = "<@%s>'s %s was not accepted: %s"
-	teamReviewStatusFailed          = "<@%s>'s %s could not be submitted to the manager; another click may do."
-	teamReviewStatusStillChallenged = "<@%s> did not finish signing in in time; another click may do."
-	teamReviewStatusActor           = "<@%s>'s approval was not accepted: the action is theirs, a second person decides."
+	teamReviewStatusConnecting = "<@%s> is finishing a step at muster to %s as themselves."
+	teamReviewStatusRefused    = "<@%s>'s %s was not accepted: %s"
+	teamReviewStatusFailed     = "<@%s>'s %s could not be submitted to the manager; another click may do."
+	teamReviewStatusStillAsked = "<@%s> is not done at muster's link yet; their %s waits for it."
+	teamReviewStatusActor      = "<@%s>'s approval was not accepted: the action is theirs, a second person decides."
 )
 
 // teamReviewReasonMax bounds a tool's text — its refusal in the status line,
@@ -246,6 +246,7 @@ func newTeamReviewRecord(review channels.TeamReview, id string) store.Review {
 		Channel:      review.Channel,
 		Team:         review.Team,
 		Text:         review.Text,
+		Summary:      review.Summary,
 		Link:         review.Link,
 		Actor:        strings.TrimSpace(review.Actor),
 		PullRequests: review.PullRequests,
@@ -613,16 +614,10 @@ func (a *Adapter) decideTeamReview(ctx context.Context, rv store.Review, clicker
 		return
 	}
 	if res.SignIn != nil {
+		// Asked again after Done, the person gets the prompt again: a new
+		// call happens only on their next Done, never on their behalf.
 		a.releaseTeamReview(ctx, rv.ID)
-		if accepted != nil {
-			// The sign-in was accepted and muster still asks for one: it did
-			// not complete in time. Do not loop the person through it again
-			// on their behalf.
-			a.Logger.Warn("slack: team review still asks for a sign-in after the accepted one", "review", rv.ID, "team", rv.Team, "tool", tool, "user", clicker)
-			a.showTeamReviewStatus(ctx, rv, fmt.Sprintf(teamReviewStatusStillChallenged, clicker))
-			return
-		}
-		a.promptTeamReviewConnect(ctx, rv, clicker, decision, res.SignIn)
+		a.promptTeamReviewConnect(ctx, rv, clicker, decision, res.SignIn, accepted != nil)
 		return
 	}
 	if res.IsError {
@@ -640,9 +635,129 @@ func (a *Adapter) decideTeamReview(ctx context.Context, rv store.Review, clicker
 	a.finishTeamReview(ctx, rv.ID, decision.deny)
 	a.Logger.Info("slack: team review decided", "record", decision.record(),
 		"review", rv.ID, "team", rv.Team, "tool", tool, "slack_user", clicker, "subject", a.linkedSubject(clicker), "resumed", accepted != nil)
-	if err := a.apiClient().chatUpdate(ctx, rv.Channel, rv.TS, teamReviewOutcome(rv, clicker, decision, res.Text), teamReviewOutcomeBlocks(rv, clicker, decision, res.Text)); err != nil {
+	a.showTeamReviewDecided(ctx, rv, clicker, decision, res.Text)
+}
+
+// showTeamReviewDecided shortens the decided review to one line in the
+// channel and moves the ask, the pull requests, the link and what the tool
+// said into a reply in the message's thread. The reply is posted first: when
+// Slack refuses it, the message is rewritten to the whole outcome instead, so
+// nothing of the ask is lost. A failure Slack gave no verdict on may have
+// posted the reply, so the message is shortened then all the same.
+func (a *Adapter) showTeamReviewDecided(ctx context.Context, rv store.Review, decider string, decision teamReviewDecision, result string) {
+	text, blocks := teamReviewDecided(rv, decider, decision), []any(nil)
+	if err := a.postTeamReviewDetails(ctx, rv, decision, result); err != nil && slackErrorClass(methodChatPostMessage, err) == classPermanent {
+		a.Logger.Warn("slack: team review details reply refused; the message keeps them", "review", rv.ID, "error", err)
+		text, blocks = teamReviewOutcome(rv, decider, decision, result), teamReviewOutcomeBlocks(rv, decider, decision, result)
+	} else {
+		if err != nil {
+			a.Logger.Warn("slack: team review details reply failed; it may be posted", "review", rv.ID, "error", err)
+		}
+		blocks = []any{sectionBlock(text)}
+	}
+	if err := a.apiClient().chatUpdate(ctx, rv.Channel, rv.TS, text, blocks); err != nil {
 		a.Logger.Warn("slack: team review outcome rewrite failed", "review", rv.ID, "error", err)
 	}
+}
+
+// postTeamReviewDetails posts the decided review's details into its thread.
+// The review notified the people its ask mentions already, and a mention
+// notifies only when the message is posted, so the reply is posted with its
+// mentions as plain text and then rewritten to the details as written.
+func (a *Adapter) postTeamReviewDetails(ctx context.Context, rv store.Review, decision teamReviewDecision, result string) error {
+	note := teamReviewDecisionNote(decision, result)
+	fallback := teamMessageFallback(rv.Team, rv.Text)
+	quietText, quietAsk := quietMentions(fallback), quietMentions(rv.Text)
+	ts, err := a.apiClient().postJSON(ctx, methodChatPostMessage, map[string]any{
+		paramChannel:  rv.Channel,
+		paramThreadTS: rv.TS,
+		paramText:     quietText,
+		paramBlocks:   teamReviewDetailsBlocks(rv, quietAsk, note),
+	})
+	if err != nil || (quietText == fallback && quietAsk == rv.Text) {
+		return err
+	}
+	if err := a.apiClient().chatUpdate(ctx, rv.Channel, ts, fallback, teamReviewDetailsBlocks(rv, rv.Text, note)); err != nil {
+		a.Logger.Warn("slack: team review details mentions rewrite failed", "review", rv.ID, "error", err)
+	}
+	return nil
+}
+
+// notifyingMentionRe matches what notifies when posted: a user, a user
+// group, and @here, @channel and @everyone, each with or without a label.
+var notifyingMentionRe = regexp.MustCompile(`<(@[UWB][A-Z0-9]+|!subteam\^[A-Z0-9]+|!here|!channel|!everyone)(?:\|([^>]*))?>`)
+
+// quietMentions writes every mention in s as plain text: its label, or what
+// it names.
+func quietMentions(s string) string {
+	return notifyingMentionRe.ReplaceAllStringFunc(s, func(m string) string {
+		groups := notifyingMentionRe.FindStringSubmatch(m)
+		if groups[2] != "" {
+			return groups[2]
+		}
+		return "@" + strings.TrimLeft(strings.TrimPrefix(groups[1], "!subteam^"), "@!")
+	})
+}
+
+// teamReviewDecided is the one line a decided review is shortened to: the
+// outcome, the decider, the team and the summary.
+func teamReviewDecided(rv store.Review, decider string, decision teamReviewDecision) string {
+	line := fmt.Sprintf("*%s* by <@%s> for %s", decision.outcome(), decider, escapeMrkdwn(rv.Team))
+	if summary := reviewSummary(rv); summary != "" {
+		return line + ": " + summary
+	}
+	return line + "."
+}
+
+// reviewSummary is the review's summary, or the first line of its text when
+// the manager gave none. A first line too long for the summary is left out
+// rather than cut: a cut can fall inside a link or a mention and leave its
+// markup bare.
+func reviewSummary(rv store.Review) string {
+	if s := strings.TrimSpace(rv.Summary); s != "" {
+		return s
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(rv.Text), "\n")
+	if utf8.RuneCountInString(first) > channels.TeamSummaryMax {
+		return ""
+	}
+	return first
+}
+
+// teamReviewDecisionNote is what a decision adds to the ask: the reason of a
+// denial, and what the tool said.
+func teamReviewDecisionNote(decision teamReviewDecision, result string) string {
+	var lines []string
+	if decision.deny {
+		lines = append(lines, "> "+escapeMrkdwn(decision.reason))
+	}
+	if said := toolMessage(result); said != "" {
+		lines = append(lines, "_"+truncateRunes(escapeMrkdwn(said), teamReviewReasonMax)+"_")
+	}
+	return truncateRunes(strings.Join(lines, "\n"), slackSectionTextMax)
+}
+
+// teamReviewDetailsBlocks renders the details reply: the ask, the decision's
+// note in a section of its own so a long ask cannot cut it off, the pull
+// requests and the link as small print.
+func teamReviewDetailsBlocks(rv store.Review, ask, note string) []any {
+	blocks := []any{sectionBlock(truncateRunes(ask, slackSectionTextMax))}
+	if note != "" {
+		blocks = append(blocks, sectionBlock(note))
+	}
+	blocks = appendPullRequests(blocks, rv.PullRequests)
+	if rv.Link != "" {
+		blocks = append(blocks, contextBlock(openLink(rv.Link)))
+	}
+	return blocks
+}
+
+// outcome names a decision that went through, as the message shows it.
+func (d teamReviewDecision) outcome() string {
+	if d.deny {
+		return "Denied"
+	}
+	return "Approved"
 }
 
 // record names the log record of a decision that went through.
@@ -704,19 +819,29 @@ func decidedNotice(rv store.Review) string {
 	return fmt.Sprintf(teamReviewApprovedNotice, rv.DecidedBy)
 }
 
-// promptTeamReviewConnect answers the sign-in muster asked a decision for:
-// the review is reopened for the team, the team sees who is signing in, and
-// the clicker gets a Connect prompt. Its completion state remembers the
-// review and the decision, so the click on its link submits the decision as
-// the person once they signed in.
-func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, clicker string, decision teamReviewDecision, signIn *muster.SignIn) {
-	a.Logger.Info("slack: team review needs the person's sign-in", "record", "team_review_connect",
-		"review", rv.ID, "team", rv.Team, "tool", rv.Tool, "slack_user", clicker, "denial", decision.deny)
-	a.showTeamReviewStatus(ctx, rv, fmt.Sprintf(teamReviewStatusConnecting, clicker, decision.verb()))
+// promptTeamReviewConnect answers the URL elicitation muster asked a
+// decision for: the review is reopened for the team, the team sees who is at
+// muster's link, and the clicker gets a prompt. Its continuation
+// remembers the review and the decision, so its Done submits the decision as
+// the person. stillAsked is set when muster asked again on the retry of an
+// earlier prompt's Done: the prompt is posted again, saying so.
+func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, clicker string, decision teamReviewDecision, signIn *muster.SignIn, stillAsked bool) {
+	a.Logger.Info("slack: team review waits for the person at muster's link", "record", "team_review_connect",
+		"review", rv.ID, "team", rv.Team, "tool", rv.Tool, "slack_user", clicker, "denial", decision.deny, "still_asked", stillAsked)
+	status := fmt.Sprintf(teamReviewStatusConnecting, clicker, decision.verb())
+	if stillAsked {
+		status = fmt.Sprintf(teamReviewStatusStillAsked, clicker, decision.noun())
+	}
+	a.showTeamReviewStatus(ctx, rv, status)
 
-	stateID := a.mintConnectorCompletion(connectorCompletion{slackUser: clicker, channel: rv.Channel, signIn: signIn, review: rv.ID, decision: decision})
-	text := signInPromptText(fmt.Sprintf(teamReviewConnectNotice, decision.verb()), signIn.Message, signIn.URL, fmt.Sprintf(teamReviewConnectTail, decision.noun()))
-	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", clicker, text, signIn.URL, stateID); err != nil {
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: clicker, channel: rv.Channel, signIn: signIn, review: rv.ID, decision: decision}, signIn.URL)
+	if err != nil {
+		a.Logger.Warn("slack: team review connect prompt failed", "review", rv.ID, "user", clicker, "error", err)
+		a.tellPromptUnavailable(ctx, rv.Channel, clicker, "")
+		return
+	}
+	text := elicitationPromptText(signIn.Message, fmt.Sprintf(teamReviewConnectNotice, elicitationLead(stillAsked), decision.noun()), link, fmt.Sprintf(teamReviewConnectTail, decision.noun()))
+	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", clicker, text, link, promptID); err != nil {
 		a.Logger.Warn("slack: team review connect prompt failed", "review", rv.ID, "user", clicker, "error", err)
 	}
 }
@@ -726,7 +851,7 @@ func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, 
 // for is submitted again as them, accepting the sign-in. A review gone
 // meanwhile (its TTL passed) is told to the person alone; so is a store that
 // does not answer.
-func (a *Adapter) resumeTeamReviewDecision(ctx context.Context, entry connectorCompletion) {
+func (a *Adapter) resumeTeamReviewDecision(ctx context.Context, entry elicitationContinuation) {
 	rv, found, err := a.reviews().GetReview(ctx, entry.review)
 	if err != nil {
 		a.Logger.Warn("slack: team review lookup failed", "record", "team_review_store_failed", "review", entry.review, "slack_user", entry.slackUser, "error", err)
@@ -758,19 +883,19 @@ func (a *Adapter) callOrAccept(ctx context.Context, token, tool string, args map
 }
 
 // teamReviewOutcome is the text the review message is rewritten to once it is
-// decided: who decided and how, for which team, the ask, the reason of a
-// denial, and what the tool said.
+// decided and its details could not go into the thread: who decided and how,
+// for which team, the ask, the reason of a denial, and what the tool said.
 func teamReviewOutcome(rv store.Review, decider string, decision teamReviewDecision, result string) string {
-	var b strings.Builder
-	if decision.deny {
-		fmt.Fprintf(&b, "*Denied* by <@%s> for %s.\n%s\n> %s", decider, escapeMrkdwn(rv.Team), rv.Text, escapeMrkdwn(decision.reason))
-	} else {
-		fmt.Fprintf(&b, "*Approved* by <@%s> for %s.\n%s", decider, escapeMrkdwn(rv.Team), rv.Text)
+	text := teamReviewOutcomeHead(rv, decider, decision)
+	if note := teamReviewDecisionNote(decision, result); note != "" {
+		text += "\n" + note
 	}
-	if said := toolMessage(result); said != "" {
-		fmt.Fprintf(&b, "\n_%s_", truncateRunes(escapeMrkdwn(said), teamReviewReasonMax))
-	}
-	return truncateRunes(b.String(), slackSectionTextMax)
+	return truncateRunes(text, slackSectionTextMax)
+}
+
+// teamReviewOutcomeHead is the outcome, the decider, the team and the ask.
+func teamReviewOutcomeHead(rv store.Review, decider string, decision teamReviewDecision) string {
+	return truncateRunes(fmt.Sprintf("*%s* by <@%s> for %s.\n%s", decision.outcome(), decider, escapeMrkdwn(rv.Team), rv.Text), slackSectionTextMax)
 }
 
 // toolMessage is what of a tool's answer is shown to people: a plain text as
@@ -797,8 +922,9 @@ func toolMessage(result string) string {
 // requests, and the link kept as small print so the change stays one click
 // away.
 func teamReviewOutcomeBlocks(rv store.Review, decider string, decision teamReviewDecision, result string) []any {
-	blocks := []any{
-		map[string]any{bkType: bkSection, bkText: map[string]any{bkType: bkMrkdwn, bkText: teamReviewOutcome(rv, decider, decision, result)}},
+	blocks := []any{sectionBlock(teamReviewOutcomeHead(rv, decider, decision))}
+	if note := teamReviewDecisionNote(decision, result); note != "" {
+		blocks = append(blocks, sectionBlock(note))
 	}
 	blocks = appendPullRequests(blocks, rv.PullRequests)
 	if rv.Link != "" {
@@ -849,19 +975,12 @@ func (a *Adapter) linkedSubject(slackUser string) string {
 // --- review records: one atomic update of the store's record per transition ---
 
 // reviews returns the store the review records live in: Adapter.Reviews, the
-// gateway's store, or — for an adapter given none (tests, a gateway without a
-// store) — an in-process memory store, so the records live for the life of
-// the process as on --store=memory.
+// gateway's store, or localStore for an adapter given none.
 func (a *Adapter) reviews() store.ReviewStore {
 	if a.Reviews != nil {
 		return a.Reviews
 	}
-	a.reviewsMu.Lock()
-	defer a.reviewsMu.Unlock()
-	if a.memReviews == nil {
-		a.memReviews = memory.New()
-	}
-	return a.memReviews
+	return a.localStore()
 }
 
 // claimTeamReview marks the review as being decided by user, as one atomic

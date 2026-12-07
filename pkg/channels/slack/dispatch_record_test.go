@@ -80,7 +80,7 @@ func TestDispatch_EmitsTurnDispatchRecord(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", "agent-1"))
 
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", Subject: "U1", Text: "hello"}
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", SenderID: "U1", Text: "hello"}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 
 	rec := h.find("record", "turn_dispatch")
@@ -122,7 +122,7 @@ func TestDispatch_TurnDispatchRecord_AgentSource(t *testing.T) {
 	t.Run("replay", func(t *testing.T) {
 		a, h := newRecorded(t)
 		// The picker stamped the ref before the message was parked.
-		msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "T1", MessageID: "T1", Subject: "U1", Text: "hi", AgentRef: "sre-agent"}
+		msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "T1", MessageID: "T1", SenderID: "U1", Text: "hi", AgentRef: "sre-agent"}
 		require.NoError(t, a.dispatch(t.Context(), msg, "C1"))
 		rec := h.find("record", "turn_dispatch")
 		require.NotNil(t, rec)
@@ -133,7 +133,7 @@ func TestDispatch_TurnDispatchRecord_AgentSource(t *testing.T) {
 	t.Run("thread", func(t *testing.T) {
 		a, h := newRecorded(t)
 		require.NoError(t, a.bindThreadAgent(t.Context(), "C1", "T2", "sre-agent"))
-		msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "T2", MessageID: "M2", Subject: "U1", Text: "reply"}
+		msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "T2", MessageID: "M2", SenderID: "U1", Text: "reply"}
 		require.NoError(t, a.dispatch(t.Context(), msg, "C1"))
 		rec := h.find("record", "turn_dispatch")
 		require.NotNil(t, rec)
@@ -143,7 +143,7 @@ func TestDispatch_TurnDispatchRecord_AgentSource(t *testing.T) {
 
 	t.Run("no conversation", func(t *testing.T) {
 		a, h := newRecorded(t)
-		msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "T3", MessageID: "T3", Subject: "U1", Text: "hi"}
+		msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "T3", MessageID: "T3", SenderID: "U1", Text: "hi"}
 		require.NoError(t, a.dispatch(t.Context(), msg, "C1"))
 		require.Nil(t, h.find("record", "turn_dispatch"), "nothing is dispatched on the default agent")
 		rec := h.find("record", "no_conversation")
@@ -175,7 +175,7 @@ func TestDispatch_TurnDispatchRecord_NoIdentitySource(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T2", "agent-1"))
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T2", MessageID: "M2", Subject: "U2", Text: "hi"}
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T2", MessageID: "M2", SenderID: "U2", Text: "hi"}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 
 	rec := h.find("record", "turn_dispatch")
@@ -204,9 +204,9 @@ func TestDispatch_TurnDispatchRecord_Resume(t *testing.T) {
 	t.Cleanup(func() { _ = a.Stop(context.Background()) })
 
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T3", "agent-1"))
-	a.storePendingTask("T3", &pendingTask{TaskID: "task-9", AgentRef: "agent-1", Channel: "D1", ChannelID: "D1"})
+	storeTask(t, a, "T3", &interruptedTask{TaskID: "task-9", AgentRef: "agent-1", Channel: "D1", ChannelID: "D1"})
 
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T3", MessageID: "M3", Subject: "U3", Text: "approve"}
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T3", MessageID: "M3", SenderID: "U3", Text: "approve"}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 
 	rec := h.find("record", "turn_dispatch")

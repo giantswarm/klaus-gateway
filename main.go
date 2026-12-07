@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/go-chi/chi/v5"
@@ -31,6 +32,7 @@ import (
 	slackchannel "github.com/giantswarm/klaus-gateway/pkg/channels/slack"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/observability"
+	"github.com/giantswarm/klaus-gateway/pkg/orgnamespaces"
 	"github.com/giantswarm/klaus-gateway/pkg/refusals"
 	"github.com/giantswarm/klaus-gateway/pkg/reviews"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
@@ -130,12 +132,23 @@ func run(args []string) error {
 
 	publicMux := chi.NewRouter()
 
+	// The Kubernetes clients are built on the first feature's ask and shared by
+	// every feature after it: the link store's Secret, the team-review
+	// endpoint, the refusal watcher and the organization directory.
+	kube := newKubeClients(buildKubeConfig)
+
 	// One muster client serves every tool the gateway calls as the linked
 	// person: agent-manager's start_session, the workspace-manager's tools and
 	// a team review's approval.
 	var musterClient *muster.Client
-	if cfg.OBO.Enabled {
+	elicitationReturnURL := ""
+	if cfg.OBO.Enabled || cfg.A2AServer.Enabled {
 		musterClient = muster.NewClient(cfg.OBO.MusterURL)
+		// muster sends the browser back here after the person acted at a URL
+		// elicitation's link on its origin (a sign-in, a tool approval).
+		if cfg.OBO.Enabled {
+			elicitationReturnURL = strings.TrimRight(cfg.OBO.CallbackBaseURL, "/") + slackchannel.ElicitationReturnPath
+		}
 	}
 
 	var slackAdapter *slackchannel.Adapter
@@ -163,15 +176,21 @@ func run(args []string) error {
 			Turns:               metrics,
 			Streams:             metrics,
 			RateLimits:          metrics,
+			Calls:               metrics,
 		}
 		if cfg.A2A.Enabled {
 			slackAdapter.DefaultAgent = cfg.A2A.DefaultAgent
 			slackAdapter.Namespace = cfg.A2A.Namespace
 		}
-		// The team reviews live in the same store as the routing table, so a
-		// review posted before a restart is decided by a click after it on
-		// every store that outlives the process.
+		// Reviews, delivery deduplication and elicitation prompts share the routing store's durability.
 		slackAdapter.Reviews = routeStore
+		slackAdapter.Dedup = routeStore
+		slackAdapter.ElicitationPrompts = routeStore
+		// Only Valkey is shared by processes: the slot orders a thread's turns
+		// within the one process a memory or bolt store serves.
+		if shared, ok := routeStore.(*valkeystore.Store); ok {
+			slackAdapter.Locker = shared.Locker()
+		}
 		if cfg.Store == config.StoreMemory {
 			logger.Warn("slack: the routing store is memory, so every thread's agent, initiator, grants and session binding, and every open team review, are lost on a restart; installations run routing.store: valkey")
 		}
@@ -189,7 +208,7 @@ func run(args []string) error {
 			slackEmail = slackAdapter.LookupUserEmail
 			onLinked = slackAdapter.OnUserLinked
 		}
-		linker, closeLinker, err := buildOBOLinker(cfg.OBO, logger, slackEmail, onLinked)
+		linker, closeLinker, err := buildOBOLinker(cfg.OBO, kube, logger, slackEmail, onLinked)
 		if err != nil {
 			return fmt.Errorf("build obo linker: %w", err)
 		}
@@ -206,10 +225,14 @@ func run(args []string) error {
 		if slackAdapter != nil {
 			slackAdapter.OBO = linker
 			slackAdapter.SignIns = musterClient
+			slackAdapter.MusterURL = cfg.OBO.MusterURL
+			slackAdapter.ElicitationReturnURL = elicitationReturnURL
+			publicMux.Get(slackchannel.ElicitationReturnPath, slackAdapter.HandleElicitationReturn)
 		}
 		logger.Info("obo linking routes mounted",
 			"link_path", musterlink.LinkPath,
 			"callback_path", musterlink.CallbackPath,
+			"elicitation_return", elicitationReturnURL,
 			"muster_url", cfg.OBO.MusterURL,
 			"email_match", slackEmail != nil,
 		)
@@ -234,11 +257,7 @@ func run(args []string) error {
 		// the manager's tool through muster as the clicking, linked member. The
 		// same surface puts decisions to a person or a team (POST /decisions)
 		// and holds conversations with a person (POST /conversations).
-		restCfg, err := buildKubeConfig()
-		if err != nil {
-			return fmt.Errorf("team reviews: %w", err)
-		}
-		kclient, err := kubernetes.NewForConfig(restCfg)
+		kclient, err := kube.Clientset()
 		if err != nil {
 			return fmt.Errorf("team reviews: %w", err)
 		}
@@ -262,7 +281,7 @@ func run(args []string) error {
 
 	if cfg.Refusals.Enabled {
 		slackAdapter.RefusalWindow = cfg.Refusals.Window
-		watcher, closeWatcher, err := refusalWatcher(cfg.Refusals, slackAdapter, metrics, logger)
+		watcher, closeWatcher, err := refusalWatcher(cfg.Refusals, kube, slackAdapter, metrics, logger)
 		if err != nil {
 			return fmt.Errorf("egress refusals: %w", err)
 		}
@@ -282,16 +301,23 @@ func run(args []string) error {
 		// refused instead of running as the gateway's machine identity.
 		// A Session is started through agent-manager's start_session, as the
 		// person: the checks every surface shares run there. Without OBO there
-		// is no person to start it as, and no turn would run either.
+		// is no person to start it as, and no turn would run either. The
+		// directory that names the roster's organizations also names the
+		// organization of a public namespace for its start.
+		organizations := organizationNames(ctx, kube, logger)
 		var starter pkga2a.SessionStarter
 		if musterClient != nil {
-			starter = agentmanager.New(musterClient, cfg.A2A.AgentManagerToolsPrefix)
+			starter = agentmanager.New(musterClient, cfg.A2A.AgentManagerToolsPrefix, agentmanager.Options{
+				PlatformNamespaces: []string{cfg.A2A.Namespace},
+				Directory:          organizations,
+			})
 		} else {
 			logger.Warn("kagent client without obo: no Session can be started (agent-manager's start_session runs as the linked person)")
 		}
 		kagentClient, err := pkga2a.Dial(pkga2a.Config{
 			Target:                  cfg.A2A.URL,
 			Starter:                 starter,
+			Organizations:           organizations,
 			CAFile:                  cfg.A2A.CAFile,
 			Namespace:               cfg.A2A.Namespace,
 			FallbackIconURLTemplate: cfg.A2A.FallbackIconURLTemplate,
@@ -318,12 +344,18 @@ func run(args []string) error {
 			"ca_file", cfg.A2A.CAFile,
 			"agent_manager_tools_prefix", cfg.A2A.AgentManagerToolsPrefix,
 		)
+		if cfg.A2AServer.Enabled {
+			if err := mountA2AServer(ctx, cfg.A2AServer, kagentClient, organizations, cfg.A2A.Namespace, publicMux, logger); err != nil {
+				return fmt.Errorf("a2a server: %w", err)
+			}
+		}
 	}
 
-	// Everything a resubscription needs is wired now: the turns the previous
-	// process left running are picked up from here.
+	// Everything an event, a resubscription and a replay need is wired now:
+	// the adapter takes events and picks up the turns the previous process
+	// left running from here.
 	if slackAdapter != nil {
-		slackAdapter.RecoverTurns()
+		slackAdapter.Open()
 	}
 
 	srv := server.New(server.Options{
@@ -421,7 +453,7 @@ func valkeyPassword(cfg config.ValkeyConfig) (string, error) {
 // the Slack adapter uses it to replace the sign-in prompt. The OAuth client_id
 // and redirect URI are derived from CallbackBaseURL by musterlink (CIMD); an
 // explicit cfg.ClientID overrides it.
-func buildOBOLinker(cfg config.OBOConfig, logger *slog.Logger,
+func buildOBOLinker(cfg config.OBOConfig, kube *kubeClients, logger *slog.Logger,
 	slackEmail func(context.Context, string) (string, error),
 	onLinked func(ctx context.Context, slackUserID, email string),
 ) (*musterlink.Linker, func() error, error) {
@@ -430,7 +462,7 @@ func buildOBOLinker(cfg config.OBOConfig, logger *slog.Logger,
 		return nil, nil, fmt.Errorf("read obo state key: %w", err)
 	}
 
-	store, cleanup, err := buildOBOStore(cfg, logger)
+	store, cleanup, err := buildOBOStore(cfg, kube, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -492,7 +524,7 @@ func buildShareSealer(cfg config.OBOConfig, logger *slog.Logger) (*seal.Sealer, 
 // unlinked; when a bolt file is configured next to it, its links are imported
 // first (the file is read, never written) so nobody signs in again after the
 // move off the volume.
-func buildOBOStore(cfg config.OBOConfig, logger *slog.Logger) (musterlink.Store, func() error, error) {
+func buildOBOStore(cfg config.OBOConfig, kube *kubeClients, logger *slog.Logger) (musterlink.Store, func() error, error) {
 	noop := func() error { return nil }
 	switch backend := cfg.ResolvedStore(); backend {
 	case config.OBOStoreMemory:
@@ -512,11 +544,7 @@ func buildOBOStore(cfg config.OBOConfig, logger *slog.Logger) (musterlink.Store,
 		if err != nil {
 			return nil, nil, fmt.Errorf("read obo store key: %w", err)
 		}
-		restCfg, err := buildKubeConfig()
-		if err != nil {
-			return nil, nil, fmt.Errorf("obo secret store: %w", err)
-		}
-		kclient, err := kubernetes.NewForConfig(restCfg)
+		kclient, err := kube.Clientset()
 		if err != nil {
 			return nil, nil, fmt.Errorf("obo secret store: %w", err)
 		}
@@ -576,16 +604,12 @@ func podNamespace() string {
 // refusalWatcher builds the egress refusal watcher: the egress pods read
 // through the Kubernetes API, the kagent controller asked as this gateway's
 // ServiceAccount, the notices posted by the Slack adapter.
-func refusalWatcher(cfg config.RefusalsConfig, notifier channels.RefusalNotifier, metrics *observability.Metrics, logger *slog.Logger) (*refusals.Watcher, func(), error) {
-	restCfg, err := buildKubeConfig()
+func refusalWatcher(cfg config.RefusalsConfig, kube *kubeClients, notifier channels.RefusalNotifier, metrics *observability.Metrics, logger *slog.Logger) (*refusals.Watcher, func(), error) {
+	kclient, err := kube.Clientset()
 	if err != nil {
 		return nil, nil, err
 	}
-	kclient, err := kubernetes.NewForConfig(restCfg)
-	if err != nil {
-		return nil, nil, err
-	}
-	dclient, err := dynamic.NewForConfig(restCfg)
+	dclient, err := kube.Dynamic()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -605,6 +629,58 @@ func refusalWatcher(cfg config.RefusalsConfig, notifier channels.RefusalNotifier
 		Record:   metrics.RecordRefusal,
 	}, func() { _ = conn.Close() }, nil
 }
+
+// organizationNames watches the organization namespaces, so the roster names
+// their Agents by the organization and marks a public namespace's Agents, and
+// their start names the organization. Without a Kubernetes client it returns
+// nil: those Agents keep their namespace's label, and a public namespace's
+// Agent does not start.
+func organizationNames(ctx context.Context, kube *kubeClients, logger *slog.Logger) pkga2a.OrganizationNames {
+	kclient, err := kube.Clientset()
+	if err != nil {
+		logger.Warn("organization namespaces are labelled by namespace: no Kubernetes client", "error", err)
+		return nil
+	}
+	dir := orgnamespaces.New(kclient)
+	dir.Start(ctx)
+	return dir
+}
+
+// kubeClients builds the gateway's Kubernetes configuration and clients on the
+// first ask, once, and hands the same ones to every feature that needs them. A
+// gateway whose features never ask makes no Kubernetes access at all. A build
+// that fails fails every ask the same way; each feature decides whether that
+// stops the start.
+type kubeClients struct {
+	clientset func() (kubernetes.Interface, error)
+	dynamic   func() (dynamic.Interface, error)
+}
+
+func newKubeClients(load func() (*rest.Config, error)) *kubeClients {
+	config := sync.OnceValues(load)
+	return &kubeClients{
+		clientset: sync.OnceValues(func() (kubernetes.Interface, error) {
+			cfg, err := config()
+			if err != nil {
+				return nil, err
+			}
+			return kubernetes.NewForConfig(cfg)
+		}),
+		dynamic: sync.OnceValues(func() (dynamic.Interface, error) {
+			cfg, err := config()
+			if err != nil {
+				return nil, err
+			}
+			return dynamic.NewForConfig(cfg)
+		}),
+	}
+}
+
+// Clientset is the shared typed client.
+func (k *kubeClients) Clientset() (kubernetes.Interface, error) { return k.clientset() }
+
+// Dynamic is the shared dynamic client, built from the same configuration.
+func (k *kubeClients) Dynamic() (dynamic.Interface, error) { return k.dynamic() }
 
 // buildKubeConfig returns a *rest.Config using in-cluster config when running
 // inside Kubernetes, falling back to the local kubeconfig otherwise.

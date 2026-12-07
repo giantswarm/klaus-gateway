@@ -30,6 +30,10 @@ type AgentInfo struct {
 	Namespace string
 	// Tenant is the tenant of the Agent's namespace (Client.Tenant).
 	Tenant string
+	// Public is true for an Agent of an organization's public namespace
+	// (OrganizationNames.Public), which the organization shares with every
+	// person on the installation; Tenant names the organization.
+	Public bool
 	// DisplayName is the ui.giantswarm.io/display-name annotation of the
 	// Agent, or of its AgentTemplate; empty when neither carries one.
 	DisplayName string
@@ -178,7 +182,8 @@ func (c *Client) Agent(ctx context.Context, agentRef string) (AgentInfo, error) 
 func (c *Client) notPermitted(agentRef string, cause error) *AgentNotPermittedError {
 	e := &AgentNotPermittedError{Ref: agentRef, Name: agentRef, Cause: cause}
 	if namespace, name, err := c.splitRef(agentRef); err == nil {
-		e.Name, e.Tenant = name, c.Tenant(namespace)
+		e.Name = name
+		e.Tenant, e.Admin = c.tenantOf(namespace)
 		// The controller's refusal names an Agent the caller already reached;
 		// a roster miss shows nothing another caller's roster listed, so it
 		// does not tell an Agent that exists from one that does not.
@@ -259,6 +264,7 @@ func (c *Client) agentInfo(a *apiv1alpha1.Agent, templates map[string]*apiv1alph
 		Name:        a.GetRef().GetName(),
 		Namespace:   a.GetRef().GetNamespace(),
 		Tenant:      c.Tenant(a.GetRef().GetNamespace()),
+		Public:      c.organizations != nil && c.organizations.Public(a.GetRef().GetNamespace()),
 		DisplayName: stringAt(annotations, DisplayNameAnnotation),
 		IconURL:     stringAt(annotations, IconURLAnnotation),
 	}

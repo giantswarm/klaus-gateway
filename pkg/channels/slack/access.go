@@ -48,6 +48,7 @@ type recordAccess struct {
 func (p *recordAccess) SetInitiator(ctx context.Context, channelID, threadID, userID string) string {
 	initiator := userID
 	err := p.rec.UpdateThreadRecord(ctx, p.channel, channelID, threadID, func(e *store.Entry, _ bool) bool {
+		initiator = userID
 		if e.Initiator == "" {
 			e.Initiator = userID
 			return true
@@ -100,12 +101,16 @@ func (p *recordAccess) Grant(ctx context.Context, channelID, threadID, userID st
 		if !found {
 			return false
 		}
-		if !slices.Contains(e.Granted, userID) {
-			e.Granted = append(e.Granted, userID)
-		}
+		grantThreadAccess(e, userID)
 		return true
 	})
 	if err != nil {
 		slog.Warn("slack: write grant failed", "thread", threadID, "user", userID, "error", err)
+	}
+}
+
+func grantThreadAccess(e *store.Entry, userID string) {
+	if !slices.Contains(e.Granted, userID) {
+		e.Granted = append(e.Granted, userID)
 	}
 }

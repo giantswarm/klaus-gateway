@@ -157,16 +157,16 @@ func TestInitiator_RecoveredCollaboratorTurnRunsAsTheCollaborator(t *testing.T) 
 		return true
 	}))
 	turn := leftoverTurn("task-9")
-	turn.Msg.Resume = map[string]string{"slack_user": "U002", "message_ts": "700.000"}
+	turn.Msg.Recovery = map[string]string{"slack_user": "U002", "message_ts": "700.000"}
 	gw := &stubGateway{records: records, resumes: &stubResumes{
 		durable: true,
-		turns:   []channels.InFlightTurn{turn},
+		turns:   []channels.TurnDeliveryRecord{turn},
 		deltas:  map[string][]channels.OutboundDelta{"task-9": {{Content: "done"}, {Done: true}}},
 	}}
 	obo := perUserOBO{tokens: map[string]string{"U001": "tok-initiator", "U002": "tok-collab"}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = obo })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		gw.mu.Lock()
@@ -221,16 +221,16 @@ func TestInitiator_RecordedInstanceCreatorIsTheOwner(t *testing.T) {
 		return true
 	}))
 	turn := leftoverTurn("task-9")
-	turn.Msg.Resume = map[string]string{"slack_user": "U001", "message_ts": "700.000"}
+	turn.Msg.Recovery = map[string]string{"slack_user": "U001", "message_ts": "700.000"}
 	gw := &stubGateway{records: records, resumes: &stubResumes{
 		durable: true,
-		turns:   []channels.InFlightTurn{turn},
+		turns:   []channels.TurnDeliveryRecord{turn},
 		deltas:  map[string][]channels.OutboundDelta{"task-9": {{Content: "done"}, {Done: true}}},
 	}}
 	obo := perUserOBO{tokens: map[string]string{"U001": "tok-initiator", "U002": "tok-collab"}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = obo })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		gw.mu.Lock()

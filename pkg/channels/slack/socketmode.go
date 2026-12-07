@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	appsConnectionsOpen = "https://slack.com/api/apps.connections.open"
+	appsConnectionsOpen = "apps.connections.open"
 	smReconnectDelay    = 5 * time.Second
 	smTypeHello         = "hello"
 	smTypeSlashCommands = "slash_commands"
@@ -22,6 +22,9 @@ const (
 // socketModeClient connects to Slack Socket Mode and forwards events to the
 // adapter. Intended for development environments; use Events API in production.
 type socketModeClient struct {
+	// apiBase is the Slack Web API base URL apps.connections.open is
+	// called under.
+	apiBase  string
 	appToken string
 	botToken string
 	adapter  *Adapter
@@ -45,7 +48,7 @@ func (c *socketModeClient) run(ctx context.Context) {
 
 // openWSURL calls apps.connections.open and returns the wss:// URL.
 func (c *socketModeClient) openWSURL(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, appsConnectionsOpen, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiBase+"/"+appsConnectionsOpen, nil)
 	if err != nil {
 		return "", err
 	}
@@ -130,30 +133,28 @@ func (c *socketModeClient) readLoop(ctx context.Context, ws *websocket.Conn) {
 			continue
 		}
 
-		// Acknowledge the envelope before any further processing.
-		if env.EnvelopeID != "" {
-			ack := `{"envelope_id":"` + env.EnvelopeID + `"}`
-			_ = websocket.Message.Send(ws, ack) //nolint:staticcheck
+		// An event is acknowledged once a message for a conversation is in
+		// its thread's inbox (handleInbound); every other envelope before any
+		// further processing.
+		ack := func() {
+			if env.EnvelopeID != "" {
+				_ = websocket.Message.Send(ws, `{"envelope_id":"`+env.EnvelopeID+`"}`) //nolint:staticcheck
+			}
+		}
+		if env.Type != "events_api" {
+			ack()
 		}
 
-		// Slack load-balances events across every open Socket Mode connection
-		// for an app, delivering each to exactly one of them. A second consumer
-		// (a deployed gateway, another developer's session) silently steals a
-		// share of messages. Surface num_connections on connect so a "nothing
-		// arrives" symptom is diagnosable instead of baffling.
+		// Slack delivers each event to one of the app's open Socket Mode
+		// connections. Replicas sharing a Valkey store expect several; a
+		// consumer that does not share the store (another developer's session)
+		// takes a share of the messages, so the count is logged on connect.
 		if env.Type == smTypeHello {
 			var h struct {
 				NumConnections int `json:"num_connections"`
 			}
 			_ = json.Unmarshal(raw, &h)
-			if h.NumConnections > 1 {
-				c.logger.Warn("slack socket mode: multiple active connections for this app; "+
-					"Slack delivers each event to only one, so this gateway will miss messages "+
-					"handled by the others. Stop the other consumer or use a dedicated app token.",
-					"num_connections", h.NumConnections)
-			} else {
-				c.logger.Info("slack socket mode: sole active connection", "num_connections", h.NumConnections)
-			}
+			c.logger.Info("slack socket mode: connected", "num_connections", h.NumConnections)
 			continue
 		}
 
@@ -188,11 +189,20 @@ func (c *socketModeClient) readLoop(ctx context.Context, ws *websocket.Conn) {
 
 		var payload smEventPayload
 		if err := json.Unmarshal(env.Payload, &payload); err != nil {
+			ack()
 			continue
 		}
 
 		ev := payload.Event
 		ev.receivedAt = time.Now()
-		c.adapter.background(func(ctx context.Context) { c.adapter.handleInbound(ctx, ev, payload.EventID) })
+		next, err := c.adapter.handleInbound(ctx, ev, payload.EventID)
+		if err != nil {
+			c.logger.Warn("slack socket mode: event preparation failed", "event_id", payload.EventID, "error", err)
+			continue
+		}
+		ack()
+		if next != nil {
+			c.adapter.background(next)
+		}
 	}
 }

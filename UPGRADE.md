@@ -9,7 +9,281 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next — sign-in links open unchanged
+## 4.23.0 - several Slack replicas
+
+With `slack.enabled`, `replicaCount` above 1 is now allowed on `routing.store: valkey` with
+`obo.store: secret`, and the Deployment rolls with `RollingUpdate` on those stores. The chart
+refuses more than one Slack replica on any other combination, and keeps `Recreate` there and
+while `obo.persistence.enabled` mounts the link-store claim for the import from bolt: drop it
+once the links are in the Secret.
+
+On Valkey with the Secret link store, the next upgrade already rolls instead of recreating,
+even at one replica: two pods briefly run side by side, and either may handle a message, a
+click or muster's return. Check the Valkey user's prefixes first: `klaus-gateway:route:`,
+`review:`, `dedup:`, `elicitation:` and `lock:`, with `GET`, `SET`, `DEL`, `EVAL`, `EVALSHA` and
+`PEXPIREAT`. Socket Mode no longer warns when the app has more than one connection.
+
+## 4.23.0 - elicitation prompt keys renamed
+
+The routing store's URL elicitation prompt records, added in 4.22.4, move from
+`klaus-gateway:prompt:` to `klaus-gateway:elicitation:` on `valkey` (the routing prefix with
+`route:` swapped for `elicitation:`) and from the `prompts` to the `elicitations` bucket on
+`bolt`; the gateway drops the old bucket when it opens the database. Records live 30 minutes,
+so nothing is moved: a prompt posted in the 30 minutes before the upgrade continues nothing
+after it, and its *Done* says to ask again. A Valkey ACL that names `klaus-gateway:prompt:*`
+needs `klaus-gateway:elicitation:*` instead, with the same commands; one granting
+`klaus-gateway:*` needs no change.
+
+## 4.22.4 - URL elicitation prompt persistence
+
+A URL elicitation prompt (a sign-in or an approval at muster's link, before a Session starts, on
+a paused task, a team review, a decision or a conversation reply) now keeps what its *Done*,
+*Not now* or muster's return continues in the routing store instead of process memory, for its
+30 minutes. On `valkey` each prompt adds a key under `klaus-gateway:prompt:` (the routing prefix
+with `route:` swapped for `prompt:`); the Valkey user needs the commands it has on
+`klaus-gateway:dedup:` (`GET`, `EVAL`, and `SET` and `DEL` from the update script) on those keys. On `bolt` the prompts go into a new `prompts` bucket. The
+record keeps the SHA-256 of the prompt link's return key, never the key.
+
+Valkey shares prompts across replicas; Bolt preserves them for the next process opening the
+same file. Memory remains local to one process. A recorded answer permits one continuation
+attempt; a crash during that attempt does not automatically retry arbitrary tool calls.
+
+The return link's `prompt` parameter now carries the prompt's id and its key. A prompt posted
+by an older gateway continues nothing after the upgrade: its *Done* says the prompt can no
+longer continue and the person asks again. The chart still runs the Slack adapter as one
+replica.
+
+## 4.22.2 - account-link prompt recovery
+
+Ordinary account-link cards and thread notices now persist in the routing row and retry
+unfinished Slack updates after restart. Existing rows need no migration; cards posted by an
+older gateway have no recoverable message reference. Rolling back can discard the new
+presentation sections, while existing parked-message sections retain their encoding.
+The chart still requires one Slack replica with Recreate updates.
+
+## 4.22.2 - Slack prompt request binding
+
+Approval and question controls identify the exact HITL request, including repeated
+interruptions of one A2A task. Older public controls are accepted only from their recorded
+Slack message. An older URL elicitation's **Not now** control may be rejected because it
+cannot identify its request; reply `Not now` in the thread or use a newly posted prompt.
+
+## 4.22.1 - canonical Muster metadata keys
+
+Run Muster 5.68.1 or later, or 6.0.0-rc.25 or later on the 6.0 candidate line.
+The gateway reads tool identity from `io.giantswarm.muster/tool` only.
+
+## 4.22.0 - Muster metadata keys
+
+The gateway accepts both `io.giantswarm.muster/tool` and the legacy
+`muster.giantswarm.io/tool` key when identifying a dispatched tool. Upgrade the
+gateway before deploying a Muster release that emits the canonical prefix.
+
+## 4.22.0 - a Slack thread's turn is held through a lock on Valkey
+
+On the `valkey` routing store, a Slack thread's turn now takes a lock under
+`klaus-gateway:lock:` (the routing prefix with `route:` swapped for `lock`), held for 5 s and
+extended while the turn runs. A process that finds the thread held by another one treats it as
+busy; a lock error also leaves queued input pending. A `stop` or `mute` on another process
+requests cancellation through the controller. Recovery scans every 15 s and can resume a
+recorded task after its lock expires; token, store and controller failures delay recovery.
+The Valkey user needs `EVAL`, `EVALSHA`, `SET`,
+`GET`, `DEL` and `PEXPIREAT` on those keys. The chart still runs
+the Slack adapter as one replica. The new `lock_lost` outcome of `klaus_gateway_turn_total`
+counts turns a process gave up after losing the lock.
+The lifecycle log record remains `task_left_running` for a running task preserved through
+shutdown or lock loss. A waiting or terminal task whose delivery journal is preserved uses
+`task_delivery_preserved`.
+
+This coordinates delivery through one Valkey primary; it does not provide fencing or
+exactly-once Slack delivery. Keep pod clocks synchronized and the Valkey lock keys intact.
+The shared `secret` account-link store and the remaining prompt-state work are required
+before lifting the chart's replica limit.
+
+## 4.22.0 - Slack events are deduplicated in the routing store
+
+The Slack adapter now keeps the event ids and message timestamps it deduplicates on in the
+routing store instead of in process memory, so a gateway process sharing a `valkey` store with
+another one can suppress a delivery the other has accepted. On `valkey` each Slack
+event adds a key under `klaus-gateway:dedup:` (the routing prefix with `route:` swapped for
+`dedup:`) that expires after two hours once accepted, covering Slack's default delivery window.
+The app manifest does not enable Slack's Delayed Events setting; enabling it requires longer
+retention for its hourly retries over 24 hours.
+On `bolt` the keys go into a new `dedup` bucket. Deduplication is best effort during store
+outages and crashes; acceptance does not guarantee a command executed after acknowledgement.
+Nothing needs to be done; the chart still runs the Slack adapter as one replica.
+
+## 4.22.0 - a Slack thread starts a fresh Session after its Session was deleted
+
+When the gateway resets a thread's Session (the recovery from a corrupt history) or finds it
+deleted from another surface, the thread's next turn now starts a fresh Session. Before, kagent
+refused that start, because it keeps the request id of a Session deleted on request, and every
+later turn in the thread failed as the agent being unavailable. The gateway now records the
+deleted Session's request id as spent in the thread's routing row (`request_generations`), and
+the thread's next start of that agent takes a new request id. Every other agent of the thread
+keeps its request id and its Session.
+
+- A thread whose Session an older gateway reset, or found deleted, has no such record. Its
+  next start meets kagent's refusal, and the gateway then records the request id as spent and
+  starts once more under a new one (below).
+
+## 4.22.0 - a Slack thread starts again after a Session deleted without a record
+
+A start whose request id belongs to a Session deleted where the thread keeps no record of it
+now records that request id as spent and starts once more, in the same turn, under a new one.
+This covers the Session agent-manager deletes after a start it refused (muster refused to bind
+its sandbox to the person), so the message a workspace prompt held runs once the person
+chooses, a thread an older gateway reset, and a thread whose row the store dropped after
+twice `--thread-ttl`. Before, every later start of that agent in the thread failed.
+
+`klaus_gateway_turn_total` and the `turn_complete` record have two new `failure_class` values
+for turns that were `unknown` before: `session_start` (agent-manager refused to start the
+Session for a cause it names, which the thread now shows instead of "Send the message again
+to retry") and `session_deleted` (the start under the new request id was refused the same
+way; the person's next message starts under another one). Nothing needs to be done.
+
+## 4.22.0 - a Slack thread starts the public agent after agent-manager's upgrade
+
+When an agent-manager older than v4.2.0-rc.2 answers a public agent's start in a Slack thread
+with a Session of the organization's own agent of that name, the gateway still refuses it and
+sends nothing to that Session. It now also records the start's request id as spent in the
+thread's routing row (`request_generations`), and the thread's next start of that agent takes
+a new request id. After agent-manager is upgraded to v4.2.0-rc.2 or later, the person starts
+the public agent in the same thread. Every other thread keeps its request id and its Session.
+
+- Each try before agent-manager's upgrade leaves one Session of the organization's own agent
+  that gets no message. kagent's idle sweep deletes it (`kagent.controller.sessionIdleTTL`,
+  336h in agent-platform).
+- A thread whose start gateway 4.21.0 refused has no such record: its request id is free
+  again once the sweep has deleted that Session.
+- A downgrade to 4.21.0 drops the record from a row the older gateway writes.
+
+## 4.21.0 - the A2A server offers platform and public agents
+
+The A2A server now addresses every agent agent-manager can start: `<agent>` for an agent of
+the platform namespace (`a2a.namespace`, the default agent among them) and
+`<organization>/public/<agent>` for an agent of an organization's public namespace, beside
+`<organization>/<agent>` (docs/a2a-server.md, "Addresses"). Which of them an application's
+identity reaches is its RBAC. With agent-platform's default `tenants.platform.users`
+(`system:authenticated`), every identity whose token the Kubernetes API accepts, an
+application acting as itself included, may use the platform namespace's agents and every
+public namespace's agents. Before enabling the A2A server for applications, set
+`tenants.platform.users` to the identity provider's group of the installation's people.
+Public agents need agent-manager v4.2.0-rc.2 or later (below). Without organizations the
+A2A server offers the platform namespace's agents only.
+
+The A2A server requests only the extensions its client requests (`A2A-Extensions`). A client
+that reads kagent's typed approval and sign-in payloads requests
+`https://kagent.dev/extensions/hitl/v1` itself; without it a sign-in during a turn reaches
+the client as the URL in the text part. The agent cards keep the agent's `provider`,
+`iconUrl` and `documentationUrl` when the agent's card has them.
+
+## 4.21.0 - public agents start with agent-manager v4.2.0-rc.2 or later
+
+The roster lists the agents of every organization's public namespace
+(`agent-platform.giantswarm.io/space: public`) for every person, and their start sends
+`organization` and `public: true` to agent-manager's `start_session`. Run agent-manager
+v4.2.0-rc.2 or later beside this release: an older one ignores `public`, and a public agent
+then does not start. When the organization also has its own agent of that name, an older
+agent-manager starts a Session of that agent for a member who tries; the gateway sends nothing
+to it, and the Session stays until the controller ends it. That Slack thread keeps the request
+id of the start until kagent's idle sweep deletes the Session; the next release starts the
+public agent in the same thread (above).
+
+## 4.21.0 - drain Slack inboxes before downgrading
+
+Conversation messages waiting for a turn are stored in the routing row's `held.inbox`.
+Before downgrading to a version without inbox support, stop new Slack input and let every
+queue drain. An older gateway can discard this field when it rewrites held state, losing
+acknowledged input. Keep the Slack deployment at one replica with `Recreate`; overlapping
+gateways are unsupported.
+
+## 4.20.1 - the Slack adapter runs as one instance
+
+- With `slack.enabled` the chart refuses `replicaCount` above 1 and always uses the `Recreate`
+  strategy, not only when the bolt link-store volume is mounted. The adapter keeps turn slots,
+  recovery ownership and prompts inside one process; overlapping pods can run or recover the
+  same turn. A rollout now has a few
+  seconds without a gateway pod: Slack retries the Events API deliveries it makes meanwhile, and
+  a button clicked in that window shows Slack's error and is clicked again.
+- The note in 1.3.0 that a second replica works once the routing store is Valkey no longer
+  holds for Slack: atomic Valkey row updates, the Secret link store and team reviews do not
+  coordinate turn ownership or prompts. Without Slack (the A2A server alone) the pods hold no
+  thread state and may scale.
+
+## 4.20.0 — one Slack prompt for every URL elicitation
+
+- Sign-ins, tool approvals muster asks for and any later URL elicitation get one Slack prompt:
+  muster's message, *Open ↗ <host>*, *Done*, *Not now*. Opening the link no longer continues the
+  conversation; the person chooses *Done* or muster's return does. This is the client side of
+  muster's tool approval: roll it out with or before the muster release that asks for approvals.
+- Links on muster's origin get `redirect=<obo.callbackBaseUrl>/auth/slack/return?prompt=<key>`.
+  To bring the browser back automatically, add `<obo.callbackBaseUrl>/auth/slack/return` to
+  muster's `oauth.mcpClient.postLoginRedirectAllowlist`. Without it muster drops the redirect
+  (a warning per link) and *Done* is the one way back.
+- `obo.musterUrl` must be muster's public origin (`aggregator.oauth.mcpClient.publicUrl`); an
+  in-cluster address gets no return.
+- What *Done* and the return continue lives in the posting process's memory for 30 minutes.
+  After a restart, or on another replica, *Done* says the prompt can no longer continue. Run
+  one replica (the chart's default).
+- A prompt posted before the upgrade continues nothing; the person sends their message again.
+
+## 4.20.0 - A2A server issuer configuration
+
+The single-issuer flags `--a2a-server-issuer`, `--a2a-server-jwks-url`,
+`--a2a-server-audience`, `--a2a-server-allowed-clients`, `--a2a-server-token-url`,
+`--a2a-server-exchange-connector-id` and `--a2a-server-allow-private-ip-jwks-hosts`
+are removed. They shipped in 4.20.0 release candidates only. Move their values to one
+entry in the YAML list named by `--a2a-server-issuers-file`: `issuer`, `jwksUrl`,
+`audience`, `allowedClients`, `tokenUrl`, `connectorId` and `allowPrivateIpJwksHosts`.
+Every entry needs a nonempty `allowedClients` list. The chart's `a2aServer.issuers`
+already uses this list format.
+
+`a2aServer.minTokenLifetime` is a minimum remaining lifetime at admission, not a
+turn timeout or renewal mechanism. Set Dex's `expiry.idTokens` above that floor.
+A turn that outlasts its token can still fail; the runtime does not refresh it.
+
+## 4.20.0 — an organization's agent starts by the organization's name only
+
+- Run agent-manager 4.0.0 or later before this release. The gateway starts an organization's
+  agent only with `start_session`'s `organization`, and an older agent-manager does not take
+  it: there, a conversation with an organization's agent does not start.
+- A first message to an agent outside `a2a.namespace` needs agent-manager's
+  `list_organizations` to name the agent's organization for the person. When it does not
+  answer, or lists no organization of the person's with the agent's namespace, the
+  conversation does not start and the thread says why; the gateway no longer tries a start by
+  namespace.
+- An agent in a namespace that agent-manager manages besides `a2a.namespace`
+  (`kagent.additionalNamespaces`) does not start from the gateway.
+
+## 4.20.0 - agentgateway checks and exchanges A2A client tokens
+
+- The A2A server accepts only the platform token agentgateway's exchange issues. Before enabling
+  `a2aServer`, render agentgateway's JWT authentication, authorization rule and
+  `oauthTokenExchange` backend auth on the `/a2a` route (agent-platform does this), as
+  described in `docs/a2a-server.md`.
+- New: `a2aServer.token.{issuer, jwksUrl, audience, allowedClients, allowPrivateIpJwksHosts}`
+  (flags `--a2a-server-token-*`). `allowedClients` lists agentgateway's exchange client.
+- Removed, shipped only in 4.20.0 release candidates: `a2aServer.exchange.*` and its Secret,
+  and the `a2aServer.issuers[]` fields `jwksUrl`, `allowedClients`, `connectorId`,
+  `subjectTokenType`, `caFile` and `allowPrivateIpJwksHosts` (they move to agentgateway's
+  policy). The flags `--a2a-server-exchange-token-url`, `--a2a-server-exchange-client-id`,
+  `--a2a-server-exchange-client-secret-file` and `--a2a-server-exchange-audiences` are gone.
+  An issuer entry with a removed field fails the values schema and the gateway's start.
+- `a2aServer.caSecret` and `caFile` now trust a CA for `a2aServer.token.jwksUrl`.
+  `a2aServer.caSecretKey` selects the CA bundle's key in that Secret and defaults
+  to `ca.crt`.
+- Run muster 5.67.0-rc.18 or later to identify caller-token refusals through
+  `structuredContent.status: unauthenticated`. Older versions do not supply that
+  status, so the gateway cannot classify their refusal text as `UNAUTHENTICATED`.
+- Configure each application's Agent Card URL as
+  `/a2a/<organization>/<agent>/.well-known/agent-card.json`. The root card no longer
+  offers a tenantless extended card listing different agents as interfaces.
+  `/a2a` requests with an explicit tenant keep working, including `GetExtendedAgentCard`
+  for that agent. Per-agent cards advertise streaming and extended cards, with push
+  notification configuration disabled.
+
+## 4.16.32 — sign-in links open unchanged
 
 - The gateway's muster client declares URL mode elicitation on MCP protocol 2026-07-28 and no
   longer reads `auth_required` text. Run muster 5.55.0 or later (mcp-go 1.5.0, which answers

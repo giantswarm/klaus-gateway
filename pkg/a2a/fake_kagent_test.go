@@ -53,8 +53,16 @@ type fakeKagent struct {
 	sessions     map[string]*apiv1alpha1.Session
 	byRequest    map[string]string // creator|request_id -> session id
 	tasks        map[string]*a2apkg.Task
-	events       []a2apkg.Event // played back by SendStreamingMessage
-	busy         bool           // refuse a new task: one is active
+	cards        map[string]*a2apkg.AgentCard // tenant -> the Agent's card
+	events       []a2apkg.Event               // played back by SendStreamingMessage
+	// requestMetadata and requestExtensions are the metadata and the
+	// a2a-extensions values of the last SendStreamingMessage.
+	requestMetadata   map[string]any
+	requestExtensions []string
+	sendRequest       *a2apb.SendMessageRequest
+	taskRequest       *a2apb.GetTaskRequest
+	listRequest       *a2apb.ListTasksRequest
+	busy              bool // refuse a new task: one is active
 	// shareRefusal, when set, is the controller's refusal to share any
 	// session, answered to its creator as FailedPrecondition.
 	shareRefusal string
@@ -68,6 +76,16 @@ type fakeKagent struct {
 	// createDenied refuses every Session create with PermissionDenied: access
 	// revoked between the roster read and the start.
 	createDenied bool
+	// organizations are the organizations the fake agent-manager's
+	// list_organizations lists and its start_session takes by name,
+	// organization name -> namespace. Unset, list_organizations is not behind
+	// muster, so only an Agent of kagent starts.
+	organizations map[string]string
+	// bindRefusal, when set, is the fake agent-manager's answer to every
+	// start whose Session the controller created: muster refused the bind of
+	// its sandbox to the person, so agent-manager deletes the Session again
+	// and refuses the start. %s is the Session's id.
+	bindRefusal string
 
 	serverOpts []grpc.ServerOption // the controller's gRPC options (size limits)
 	clientOpts []grpc.DialOption   // the client connection's extra options
@@ -253,9 +271,46 @@ func (f *fakeKagent) routedSession(ctx context.Context, tenant, contextID, taskI
 
 // --- lf.a2a.v1.A2AService ---
 
+func (f *fakeKagent) SendMessage(ctx context.Context, request *a2apb.SendMessageRequest) (*a2apb.SendMessageResponse, error) {
+	f.record(ctx, "SendMessage")
+	message, err := pbconv.FromProtoMessage(request.GetMessage())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	session, err := f.routedSession(ctx, request.GetTenant(), message.ContextID, string(message.TaskID))
+	if err != nil {
+		return nil, err
+	}
+	if session.GetState() != apiv1alpha1.RuntimeState_RUNTIME_STATE_READY {
+		return nil, unsupportedOperation("Session cannot accept work during a lifecycle operation")
+	}
+	f.mu.Lock()
+	f.sendRequest = request
+	f.requestMetadata = request.GetMetadata().AsMap()
+	metadataValues, _ := metadata.FromIncomingContext(ctx)
+	f.requestExtensions = metadataValues.Get("a2a-extensions")
+	f.sent = append(f.sent, message)
+	refusal := f.refuse
+	f.mu.Unlock()
+	if refusal != nil {
+		return nil, refusal
+	}
+	task, err := pbconv.ToProtoTask(&a2apkg.Task{ID: "native-task", ContextID: session.GetId(), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateSubmitted}})
+	if err != nil {
+		return nil, err
+	}
+	return &a2apb.SendMessageResponse{Payload: &a2apb.SendMessageResponse_Task{Task: task}}, nil
+}
+
 func (f *fakeKagent) SendStreamingMessage(req *a2apb.SendMessageRequest, stream grpc.ServerStreamingServer[a2apb.StreamResponse]) error {
 	ctx := stream.Context()
 	f.record(ctx, "SendStreamingMessage")
+	f.mu.Lock()
+	f.sendRequest = req
+	f.requestMetadata = req.GetMetadata().AsMap()
+	md, _ := metadata.FromIncomingContext(ctx)
+	f.requestExtensions = md.Get("a2a-extensions")
+	f.mu.Unlock()
 	msg, err := pbconv.FromProtoMessage(req.GetMessage())
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
@@ -319,9 +374,35 @@ func (f *fakeKagent) GetTask(ctx context.Context, req *a2apb.GetTaskRequest) (*a
 		return nil, err
 	}
 	f.mu.Lock()
+	f.taskRequest = req
 	task := f.tasks[req.GetId()]
 	f.mu.Unlock()
 	return pbconv.ToProtoTask(task)
+}
+
+// ListTasks mirrors the controller: the tasks of the tenant's Agent in the
+// sessions the caller reaches, those of req's context only when it names one.
+func (f *fakeKagent) ListTasks(ctx context.Context, req *a2apb.ListTasksRequest) (*a2apb.ListTasksResponse, error) {
+	f.record(ctx, "ListTasks")
+	if req.GetContextId() != "" {
+		if _, err := f.routedSession(ctx, req.GetTenant(), req.GetContextId(), ""); err != nil {
+			return nil, err
+		}
+	}
+	f.mu.Lock()
+	f.listRequest = req
+	var tasks []*a2apkg.Task
+	for _, task := range f.tasks {
+		session, ok := f.sessions[string(task.ContextID)]
+		if !ok || !f.reaches(ctx, session) || session.GetAgent().GetNamespace()+"/"+session.GetAgent().GetName() != req.GetTenant() {
+			continue
+		}
+		if req.GetContextId() == "" || string(task.ContextID) == req.GetContextId() {
+			tasks = append(tasks, task)
+		}
+	}
+	f.mu.Unlock()
+	return pbconv.ToProtoListTasksResponse(&a2apkg.ListTasksResponse{Tasks: tasks, TotalSize: len(tasks), PageSize: len(tasks)})
 }
 
 // SubscribeToTask serves a stored quiescent task whole, as the controller does,
@@ -374,6 +455,27 @@ func (f *fakeKagent) CancelTask(ctx context.Context, req *a2apb.CancelTaskReques
 	canceled.Status = a2apkg.TaskStatus{State: a2apkg.TaskStateCanceled}
 	f.tasks[req.GetId()] = &canceled
 	return pbconv.ToProtoTask(&canceled)
+}
+
+// GetExtendedAgentCard mirrors the A2A gateway's per-Agent card: the tenant
+// names the Agent, which the caller must be allowed to use.
+func (f *fakeKagent) GetExtendedAgentCard(ctx context.Context, req *a2apb.GetExtendedAgentCardRequest) (*a2apb.AgentCard, error) {
+	f.record(ctx, "GetExtendedAgentCard")
+	if _, err := creator(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tenants = append(f.tenants, req.GetTenant())
+	namespace, _, ok := strings.Cut(req.GetTenant(), "/")
+	if !ok {
+		return nil, invalidRequest("Agent tenant must be namespace/name")
+	}
+	card, ok := f.cards[req.GetTenant()]
+	if !ok || !f.permits(ctx, namespace) {
+		return nil, status.Error(codes.PermissionDenied, "not authorized")
+	}
+	return pbconv.ToProtoAgentCard(card)
 }
 
 // --- kagent.api.v1alpha1.AgentService ---
@@ -463,7 +565,11 @@ func (f *fakeKagent) CreateSession(ctx context.Context, req *apiv1alpha1.CreateS
 	}
 	key := who + "|" + req.GetRequestId()
 	if id, ok := f.byRequest[key]; ok {
-		existing := f.sessions[id]
+		existing, live := f.sessions[id]
+		if !live {
+			// kagent keeps the request id of a Session deleted on request.
+			return nil, status.Error(codes.FailedPrecondition, "request_id belongs to a deleted Session")
+		}
 		if existing.GetAgent().GetName() != req.GetAgent().GetName() {
 			return nil, status.Error(codes.AlreadyExists, "request_id was already used for a different Session")
 		}

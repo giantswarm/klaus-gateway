@@ -97,7 +97,7 @@ func (f *collaboratorFlow) row(t *testing.T) store.Entry {
 // the pass is remembered by name, and their next turn asks nothing.
 func TestCollaboratorWorkspace_GrantedIsAskedOnceAndRuns(t *testing.T) {
 	f := newCollaboratorFlow(t, "platform")
-	require.Equal(t, 1, f.wm.calls("authorize_workspace"), "the initiator's choice")
+	require.Equal(t, 2, f.wm.calls("authorize_workspace"), "the initiator's choice and queued dispatch")
 
 	f.allow(t)
 	require.Contains(t, allText(f.fake.pathCalls("response")),
@@ -106,7 +106,7 @@ func TestCollaboratorWorkspace_GrantedIsAskedOnceAndRuns(t *testing.T) {
 	created, _, turns := f.kagent.state()
 	require.Equal(t, 1, created, "the initiator's Session, shared")
 	require.Contains(t, turns[1], "and on staging?")
-	require.Equal(t, 2, f.wm.calls("authorize_workspace"), "asked as the collaborator")
+	require.Equal(t, 3, f.wm.calls("authorize_workspace"), "asked as the collaborator")
 	require.Equal(t, "Bearer tok2", f.wm.Calls()[len(f.wm.Calls())-1].Bearer)
 	row := f.row(t)
 	require.Equal(t, []string{"U002"}, row.WorkspaceReaders)
@@ -114,11 +114,11 @@ func TestCollaboratorWorkspace_GrantedIsAskedOnceAndRuns(t *testing.T) {
 
 	sendEvent(t, f.srv, mention("U002", "<@UBOT> and on dev?", "102.000", "100.000"))
 	f.waitTurns(t, 3)
-	require.Equal(t, 2, f.wm.calls("authorize_workspace"), "remembered: not asked again")
+	require.Equal(t, 3, f.wm.calls("authorize_workspace"), "remembered: not asked again")
 
 	sendEvent(t, f.srv, mention("U001", "<@UBOT> thanks", "103.000", "100.000"))
 	f.waitTurns(t, 4)
-	require.Equal(t, 2, f.wm.calls("authorize_workspace"), "the initiator is not asked")
+	require.Equal(t, 3, f.wm.calls("authorize_workspace"), "the initiator is not asked")
 }
 
 // A collaborator who cannot read the thread's workspace is told so privately,
@@ -142,7 +142,7 @@ func TestCollaboratorWorkspace_RefusedPrivatelyAndNoTurnRuns(t *testing.T) {
 	waitThreadIdle(t, f.a, "100.000")
 	_, _, turns := f.kagent.state()
 	require.Len(t, turns, 1, "only the initiator's turn reached the agent")
-	require.Equal(t, 3, f.wm.calls("authorize_workspace"), "a refusal is not remembered")
+	require.Equal(t, 4, f.wm.calls("authorize_workspace"), "a refusal is not remembered")
 	require.Empty(t, f.row(t).WorkspaceReaders)
 }
 
@@ -216,8 +216,7 @@ func TestCollaboratorWorkspace_HeldMessageSurvivesARestart(t *testing.T) {
 	require.NoError(t, f.a.Stop(context.Background()))
 
 	a2, srv2 := newEventsAdapter(t, f.facade, f.fakeURL, withWorkspaces(f.wm), withInfoLog(f.log))
-	a2.RecoverTurns()
-	a2.WaitHeldRestored()
+	a2.Open()
 	f.wm.connect("tok2")
 	sendEvent(t, srv2, mention("U002", "<@UBOT> connected now", "102.000", "100.000"))
 	require.Eventually(t, func() bool { _, _, turns := f.kagent.state(); return len(turns) == 3 }, flowWait, 20*time.Millisecond)

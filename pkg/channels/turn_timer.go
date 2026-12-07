@@ -58,12 +58,14 @@ const (
 	OutcomeInputRequired   = "input_required"   // the task paused on a prompt to the person
 	OutcomeCanceled        = "canceled"         // the person stopped the turn (the stop command, the stop button, a closed stream)
 	OutcomeShutdown        = "shutdown"         // the gateway's shutdown cut the turn short
+	OutcomeLockLost        = "lock_lost"        // the process lost the thread's lock; the process that takes it delivers the turn
 	OutcomeTimeout         = "timeout"          // the turn ran into the gateway's turn deadline
 	OutcomeFailed          = "failed"           // the task failed, or the stream broke
 	OutcomeRenderFailed    = "render_failed"    // the task completed but the channel refused (part of) the answer
 	OutcomeSendFailed      = "send_failed"      // the turn died before it was sent: the controller refused it
 	OutcomeConnectRequired = "connect_required" // the Session could not start: a muster server waits for the person's consent, the Connect prompt went out and the message is held
 	OutcomeShareRefused    = "share_refused"    // a collaborator's turn the thread's Session could not be opened to: the controller refused to share it, or the share needs the initiator's sign-in; the thread was told why
+	OutcomeStartRefused    = "start_refused"    // the Session start was refused with a reason (the Agent cannot run, it or its organization is not there, or it is in none of the person's organizations); the thread was told why
 	OutcomePromptAnswered  = "prompt_answered"  // an answer to a prompt the task no longer waits on: it was answered elsewhere first; nothing was sent
 )
 
@@ -72,7 +74,8 @@ const (
 const RecordTurnComplete = "turn_complete"
 
 // RecordTurnRetry is the `record` value of the log line of a turn sent a
-// second time (Facade.SendCompletion).
+// second time (Facade.SendCompletion), or whose task is picked up again after
+// its stream broke (`reason=stream_lost`).
 const RecordTurnRetry = "turn_retry"
 
 // RecordA2AEvent is the `record` value of the debug line written for every
@@ -228,7 +231,7 @@ func (t *TurnTimer) Retry() {
 	delete(t.phases, PhaseStreamEnd)
 }
 
-// Retries is how often the turn was sent again.
+// Retries is how often the turn was sent again, or its task picked up again.
 func (t *TurnTimer) Retries() int {
 	if t == nil {
 		return 0

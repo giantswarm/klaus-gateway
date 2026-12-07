@@ -26,6 +26,7 @@ import (
 
 	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
+	"github.com/a2aproject/a2a-go/v2/a2aext"
 	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	a2apb "github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -67,6 +68,11 @@ var (
 	// actionable "too large" notice instead of the generic turn-failed message.
 	ErrPayloadTooLarge = errors.New("a2a: request payload too large")
 
+	// ErrTaskTooLarge is returned by GetTask when the task does not fit in a
+	// gRPC message, on the controller's send side or this client's receive
+	// side. Reading it again does not get past the limit.
+	ErrTaskTooLarge = errors.New("a2a: task larger than a gRPC message")
+
 	// ErrSessionBusy is returned when the controller refuses a new task because
 	// the Session already has an active one. One task runs per session;
 	// channels map it to their "still working" notice.
@@ -86,6 +92,28 @@ var (
 	// refused as an invalid request: the display name is the only free text
 	// of a start, so StartSession goes again unnamed.
 	ErrInvalidSessionName = errors.New("a2a: session start refused as invalid")
+
+	// ErrRequestSpent is returned by a SessionStarter whose start spent its
+	// request id: the conversation's next start names a new one. The start
+	// was answered with a Session of another Agent than the one it named (an
+	// agent-manager older than v4.2.0-rc.2 drops public and starts the
+	// organization's own Agent of that name, and one older than 4.0.0 drops
+	// organization and starts the Agent of that name in its default
+	// namespace), and the controller keeps the request id for that Session
+	// and refuses it for any other Agent; or the request id belongs to a
+	// Session deleted since (ErrRequestOfDeletedSession). It wraps the
+	// refusal the start ends with (for public, an AgentUnavailableError).
+	ErrRequestSpent = errors.New("a2a: the start's request id is spent")
+
+	// ErrRequestOfDeletedSession is returned by a SessionStarter whose start
+	// was refused because its request id belongs to a Session deleted since:
+	// agent-manager's conflict "requestId … belongs to a session that no
+	// longer exists", kagent's "request_id belongs to a deleted Session"
+	// through an older one. kagent keeps the request id of a Session deleted
+	// on request, whoever deleted it (agent-manager after a start it refused,
+	// a reset, another surface), and nothing releases it. It is
+	// ErrRequestSpent, and wraps the refusal as an AgentUnavailableError.
+	ErrRequestOfDeletedSession = fmt.Errorf("%w: it belongs to a deleted Session", ErrRequestSpent)
 
 	// ErrNoStarter is returned by StartSession on a Client configured without
 	// a SessionStarter: the gateway starts a Session only through
@@ -112,8 +140,10 @@ type AgentNotPermittedError struct {
 	// Name is the Agent's name, and DisplayName its display name when the
 	// gateway has seen one.
 	Name, DisplayName string
-	// Tenant is the tenant of the Agent's namespace (Tenant).
-	Tenant string
+	// Tenant is the tenant of the Agent's namespace (Tenant), and Admin who
+	// grants access to it, as a refusal names them ("the organization acme");
+	// an empty Admin is "the " and the tenant.
+	Tenant, Admin string
 	// Cause is the controller's or agent-manager's refusal, nil for an Agent
 	// the caller's roster does not list.
 	Cause error
@@ -138,13 +168,15 @@ const PlatformTenant = "platform"
 const organizationPrefix = "org-"
 
 // AgentUnavailableError says why an Agent that exists cannot start a
-// conversation: its Ready condition is not True. It matches
+// conversation: its Ready condition is not True, or the platform cannot start
+// it (an agent-manager too old for a public Agent). It matches
 // ErrAgentUnavailable in errors.Is, so a channel can render the reason instead
 // of parsing the message.
 type AgentUnavailableError struct {
 	// Ref is the agent ref as selected.
 	Ref string
-	// Reason is the sentence the roster readiness check or the controller gave.
+	// Reason is the sentence the roster readiness check, the controller or
+	// the SessionStarter gave.
 	Reason string
 }
 
@@ -153,6 +185,58 @@ func (e *AgentUnavailableError) Error() string {
 }
 
 func (e *AgentUnavailableError) Is(target error) bool { return target == ErrAgentUnavailable }
+
+// AgentNotFoundError is agent-manager's not_found to a Session start: the
+// Agent, or the organization it was named by, is not there. Reason is
+// agent-manager's own sentence. It matches ErrAgentUnknown in errors.Is.
+type AgentNotFoundError struct {
+	Ref    string
+	Reason string
+}
+
+func (e *AgentNotFoundError) Error() string {
+	return fmt.Sprintf("%s: %s: %s", ErrAgentUnknown.Error(), e.Ref, e.Reason)
+}
+
+func (e *AgentNotFoundError) Is(target error) bool { return target == ErrAgentUnknown }
+
+// StartRefusedError is agent-manager's refusal of a Session start for a
+// cause it names that no other error here does: a caller it cannot act as
+// (muster refused to bind the Session's sandbox to the person, and
+// agent-manager deleted the Session it had created), a start it takes as
+// invalid, a start it cannot make (the controller mounts no toolchains). A
+// retry does not get past it while the cause lasts. Reason is
+// agent-manager's own sentence. Err is the error the refusal also is
+// (ErrNoIdentity for a caller it cannot act as, ErrInvalidSessionName for an
+// invalid start), whose text it keeps.
+type StartRefusedError struct {
+	Reason string
+	Err    error
+}
+
+func (e *StartRefusedError) Error() string { return e.Err.Error() }
+
+func (e *StartRefusedError) Unwrap() error { return e.Err }
+
+// OrganizationLookupError refuses the Session start of an Agent outside the
+// installation's platform namespace before anything is started: agent-manager's
+// list_organizations, asked as the person, did not answer (Cause), or named
+// no organization of theirs whose namespace is the Agent's. Reason is the
+// sentence a channel shows the person.
+type OrganizationLookupError struct {
+	Ref    string
+	Reason string
+	Cause  error
+}
+
+func (e *OrganizationLookupError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("a2a: no organization for %s: %s: %v", e.Ref, e.Reason, e.Cause)
+	}
+	return fmt.Sprintf("a2a: no organization for %s: %s", e.Ref, e.Reason)
+}
+
+func (e *OrganizationLookupError) Unwrap() error { return e.Cause }
 
 // ConnectRequiredError is the sign-in muster asks for on the way to the
 // controller: the caller is signed in, but the muster server a call goes
@@ -166,6 +250,22 @@ type ConnectRequiredError struct {
 
 func (e *ConnectRequiredError) Error() string {
 	return "a2a: muster waits for the caller's sign-in"
+}
+
+// TokenRefusedError is muster refusing to run a call as the caller's token
+// itself: the token lacks an audience muster needs, or the Kubernetes API
+// rejects it. Reason is muster's own explanation. It is ErrNoIdentity.
+type TokenRefusedError struct {
+	Reason string
+}
+
+func (e *TokenRefusedError) Error() string {
+	return "a2a: muster refused the caller's token: " + e.Reason
+}
+
+// Is makes a refused token ErrNoIdentity for every caller that checks for it.
+func (e *TokenRefusedError) Is(target error) bool {
+	return target == ErrNoIdentity
 }
 
 // Config configures a Client.
@@ -188,19 +288,63 @@ type Config struct {
 	// called through muster as the person. Without one StartSession refuses
 	// with ErrNoStarter.
 	Starter SessionStarter
-	Logger  *slog.Logger
+	// Organizations names an Agent Platform organization namespace by its
+	// organization. Nil, or a namespace it does not know, leaves the
+	// namespace's own label (Tenant).
+	Organizations OrganizationNames
+	Logger        *slog.Logger
+}
+
+// OrganizationNames names an organization namespace, and an organization's
+// public namespace, by its organization. *orgnamespaces.Directory satisfies
+// it.
+type OrganizationNames interface {
+	// Organization is the name of the organization whose namespace namespace
+	// is, its public namespace included, and the parent namespace the
+	// organization lives in (empty when not known); ok is false when it is not
+	// one, or is not known yet.
+	Organization(namespace string) (name, parent string, ok bool)
+	// Public is true when namespace is the public namespace of the
+	// organization Organization names, where the organization shares agents
+	// with every person on the installation.
+	Public(namespace string) bool
+	// Shared is true when more than one organization the source knows is
+	// named name.
+	Shared(name string) bool
 }
 
 // SessionStarter starts the Session of a conversation as the person bearer
-// belongs to, with the Agent namespace/name, keyed by requestID (a retried
-// start answers the Session the first one created) and named sessionName
-// (empty: unnamed), in the workspace grant admits it to (zero: none). It
-// returns the Session as created, ready or not. Its refusals are the errors a
-// channel renders: AgentUnavailableError, ErrNoIdentity, ErrAgentUnknown,
-// ErrInvalidSessionName, and ErrAgentNotPermitted for a caller the controller
-// refuses the Agent to. *agentmanager.Starter satisfies it.
+// belongs to. Target resolves how a start names the Agent namespace/name;
+// StartSession starts the Session with that target, keyed by requestID (a
+// retried start answers the Session the first one created) and named
+// sessionName (empty: unnamed), in the workspace grant admits it to (zero:
+// none), and returns it as created, ready or not. Client.StartSession
+// resolves the target once for each start, and its unnamed retry takes the
+// same target. Their refusals are the errors a channel renders:
+// AgentUnavailableError, ErrNoIdentity, ErrAgentUnknown,
+// ErrInvalidSessionName, OrganizationLookupError, and ErrAgentNotPermitted
+// for a caller the controller refuses the Agent to; a StartRefusedError
+// carries agent-manager's cause. A refusal that is also ErrRequestSpent
+// spent requestID: it started a Session of another Agent under it, or it
+// belongs to a deleted Session (ErrRequestOfDeletedSession).
+// *agentmanager.Starter satisfies it.
 type SessionStarter interface {
-	StartSession(ctx context.Context, bearer, namespace, name, requestID, sessionName string, grant workspaces.Grant) (Session, error)
+	Target(ctx context.Context, bearer, namespace, name string) (SessionTarget, error)
+	StartSession(ctx context.Context, bearer string, target SessionTarget, requestID, sessionName string, grant workspaces.Grant) (Session, error)
+}
+
+// SessionTarget is the Agent namespace/name as SessionStarter.Target resolved
+// it for one start: named by Organization, the name of the organization whose
+// namespace Namespace is, when that is set, else by Namespace (a platform
+// namespace of the installation). It is not
+// Config.Target, the controller's address, and Organization is the Agent
+// Platform organization the Agent's namespace is of. Public is true when
+// Namespace is that organization's public namespace.
+type SessionTarget struct {
+	Namespace    string
+	Name         string
+	Organization string
+	Public       bool
 }
 
 // Client speaks to one kagent controller. It is safe for concurrent use.
@@ -212,10 +356,11 @@ type Client struct {
 	models    apiv1alpha1.ModelServiceClient
 	starter   SessionStarter
 
-	namespace    string
-	iconTemplate string
-	logger       *slog.Logger
-	closeConn    func() error
+	organizations OrganizationNames
+	namespace     string
+	iconTemplate  string
+	logger        *slog.Logger
+	closeConn     func() error
 
 	looks agentLooks
 }
@@ -283,13 +428,14 @@ func NewClient(conn grpc.ClientConnInterface, cfg Config) (*Client, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	transport := a2agrpc.NewGRPCTransportFromClient(a2apb.NewA2AServiceClient(conn))
+	transport := a2agrpc.NewGRPCTransportFromClient(skillFillingClient{a2apb.NewA2AServiceClient(conn)})
 	// NewFromEndpoints does no I/O: the factory below hands back the transport
 	// on the shared connection, so the only error source is a configuration
 	// mismatch between the endpoint and the registered transport.
 	a2aClient, err := a2aclient.NewFromEndpoints(context.Background(),
 		[]*a2apkg.AgentInterface{{URL: cfg.Target, ProtocolBinding: a2apkg.TransportProtocolGRPC, ProtocolVersion: a2apkg.Version}},
 		a2aclient.WithDefaultsDisabled(),
+		a2aclient.WithCallInterceptors(metadataPropagator()),
 		a2aclient.WithTransport(a2apkg.TransportProtocolGRPC, a2aclient.TransportFactoryFn(
 			func(context.Context, *a2apkg.AgentCard, *a2apkg.AgentInterface) (a2aclient.Transport, error) {
 				return transport, nil
@@ -299,16 +445,17 @@ func NewClient(conn grpc.ClientConnInterface, cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("a2a: build A2A client: %w", err)
 	}
 	return &Client{
-		a2a:          a2aClient,
-		agents:       apiv1alpha1.NewAgentServiceClient(conn),
-		templates:    apiv1alpha1.NewAgentTemplateServiceClient(conn),
-		sessions:     apiv1alpha1.NewSessionServiceClient(conn),
-		models:       apiv1alpha1.NewModelServiceClient(conn),
-		starter:      cfg.Starter,
-		namespace:    cfg.Namespace,
-		iconTemplate: cfg.FallbackIconURLTemplate,
-		logger:       logger,
-		closeConn:    func() error { return nil },
+		a2a:           a2aClient,
+		agents:        apiv1alpha1.NewAgentServiceClient(conn),
+		templates:     apiv1alpha1.NewAgentTemplateServiceClient(conn),
+		sessions:      apiv1alpha1.NewSessionServiceClient(conn),
+		models:        apiv1alpha1.NewModelServiceClient(conn),
+		starter:       cfg.Starter,
+		organizations: cfg.Organizations,
+		namespace:     cfg.Namespace,
+		iconTemplate:  cfg.FallbackIconURLTemplate,
+		logger:        logger,
+		closeConn:     func() error { return nil },
 	}, nil
 }
 
@@ -321,16 +468,39 @@ func (c *Client) Close() error {
 func (c *Client) Namespace() string { return c.namespace }
 
 // Tenant is the tenant an Agent of namespace belongs to: PlatformTenant for
-// the served namespace, the organization's name for an org-<name> namespace,
-// the namespace itself otherwise.
+// the served namespace, "organization <name>" for a Giant Swarm
+// Organization's org-<name> namespace, the organization's name alone for an
+// Agent Platform organization namespace Organizations knows (its public
+// namespace too: AgentInfo.Public tells the two apart), and "namespace
+// <namespace>" otherwise. An Agent Platform organization's name is unique
+// only in its parent namespace: when two organizations Organizations knows
+// share the name, the parent follows it without its org- prefix
+// ("payments, acme"), so the two never read the same. An organization named
+// like PlatformTenant gets its parent too, so it never reads like the
+// platform.
 func (c *Client) Tenant(namespace string) string {
+	tenant, _ := c.tenantOf(namespace)
+	return tenant
+}
+
+// tenantOf is Tenant, and who grants access to it as a refusal names them.
+func (c *Client) tenantOf(namespace string) (tenant, admin string) {
 	if namespace == c.namespace {
-		return PlatformTenant
+		return PlatformTenant, "the platform"
 	}
 	if org, ok := strings.CutPrefix(namespace, organizationPrefix); ok && org != "" {
-		return "organization " + org
+		return "organization " + org, "the organization " + org
 	}
-	return "namespace " + namespace
+	if c.organizations != nil {
+		if org, parent, ok := c.organizations.Organization(namespace); ok {
+			if parent == "" || (org != PlatformTenant && !c.organizations.Shared(org)) {
+				return org, "the organization " + org
+			}
+			parent = strings.TrimPrefix(parent, organizationPrefix)
+			return org + ", " + parent, "the organization " + org + " (" + parent + ")"
+		}
+	}
+	return "namespace " + namespace, "the namespace " + namespace
 }
 
 func transportCredentials(useTLS bool, hostPort, caFile string) (credentials.TransportCredentials, error) {
@@ -381,8 +551,25 @@ func (c *Client) serviceCtx(ctx context.Context) (context.Context, error) {
 	return metadata.AppendToOutgoingContext(ctx, kv...), nil
 }
 
+type clientExtensionsKey struct{}
+
+// WithClientExtensions marks ctx as a call made for an A2A client, which
+// requests the extensions it implements itself (A2A-Extensions, forwarded by
+// the metadata propagator): the gateway then requests none of its own.
+func WithClientExtensions(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clientExtensionsKey{}, true)
+}
+
+// ClientExtensionsFromContext reports whether ctx is marked by
+// WithClientExtensions.
+func ClientExtensionsFromContext(ctx context.Context) bool {
+	marked, _ := ctx.Value(clientExtensionsKey{}).(bool)
+	return marked
+}
+
 // a2aCtx attaches the A2A service parameters of a call: the caller's bearer,
-// the share token ctx carries, and the HITL extension request. The gRPC
+// the share token ctx carries, and, unless an A2A client requests its own
+// (WithClientExtensions), the HITL extension the channels implement. The gRPC
 // transport carries them as metadata (keys lower-cased), so the extension
 // request lands as `a2a-extensions`.
 func (c *Client) a2aCtx(ctx context.Context) (context.Context, error) {
@@ -390,9 +577,9 @@ func (c *Client) a2aCtx(ctx context.Context) (context.Context, error) {
 	if err != nil {
 		return nil, err
 	}
-	params := a2aclient.ServiceParams{
-		"authorization":           {"Bearer " + token},
-		a2apkg.SvcParamExtensions: {HITLExtensionURI},
+	params := a2aclient.ServiceParams{"authorization": {"Bearer " + token}}
+	if !ClientExtensionsFromContext(ctx) {
+		params[a2apkg.SvcParamExtensions] = []string{HITLExtensionURI}
 	}
 	if share := ShareTokenFromContext(ctx); share != "" {
 		params[ShareTokenHeader] = []string{share}
@@ -417,6 +604,36 @@ func (c *Client) tenant(ctx context.Context) (string, error) {
 // other value. A session the controller reports SUSPENDED is resumed once and
 // the message sent again.
 func (c *Client) Stream(ctx context.Context, sessionID string, msg *a2apkg.Message) iter.Seq2[a2apkg.Event, error] {
+	return c.StreamWithConfig(ctx, sessionID, msg, nil)
+}
+
+// SendMessage delegates task execution and blocking behavior to the controller.
+func (c *Client) SendMessage(ctx context.Context, sessionID string, message *a2apkg.Message, configuration *a2apkg.SendMessageConfig) (a2apkg.SendMessageResult, error) {
+	callCtx, err := c.a2aCtx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tenant, err := c.tenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	messageCopy := *message
+	messageCopy.ContextID = sessionID
+	request := &a2apkg.SendMessageRequest{Tenant: tenant, Message: &messageCopy, Config: configuration}
+	for attempt := 0; ; attempt++ {
+		result, err := c.a2a.SendMessage(callCtx, request)
+		if err == nil {
+			return result, nil
+		}
+		refusal := c.mapA2AError(ctx, err)
+		if attempt > 0 || !c.resumeIfSuspended(ctx, sessionID, refusal) {
+			return nil, refusal
+		}
+	}
+}
+
+// StreamWithConfig sends a turn with the caller's response configuration.
+func (c *Client) StreamWithConfig(ctx context.Context, sessionID string, msg *a2apkg.Message, configuration *a2apkg.SendMessageConfig) iter.Seq2[a2apkg.Event, error] {
 	return func(yield func(a2apkg.Event, error) bool) {
 		callCtx, err := c.a2aCtx(ctx)
 		if err != nil {
@@ -428,12 +645,13 @@ func (c *Client) Stream(ctx context.Context, sessionID string, msg *a2apkg.Messa
 			yield(nil, err)
 			return
 		}
-		msg.ContextID = sessionID
+		messageCopy := *msg
+		messageCopy.ContextID = sessionID
 		resumed := false
 		for {
 			var refused error
 			first := true
-			for event, err := range c.a2a.SendStreamingMessage(callCtx, &a2apkg.SendMessageRequest{Tenant: tenant, Message: msg}) {
+			for event, err := range c.a2a.SendStreamingMessage(callCtx, &a2apkg.SendMessageRequest{Tenant: tenant, Message: &messageCopy, Config: configuration}) {
 				if err != nil {
 					// The controller refuses an oversize request on the stream's first
 					// read. The same refusal later is an event too large for this
@@ -481,10 +699,8 @@ func (c *Client) resumeIfSuspended(ctx context.Context, sessionID string, refusa
 	return true
 }
 
-// Subscribe attaches to a task the Session is already running and yields its
-// events from here on: a task that has since quiesced arrives whole, as its
-// one and only event. This is how a restarted gateway picks up the turns its
-// predecessor left running.
+// Subscribe yields updates for a nonterminal task. A terminal task is read
+// with GetTask; SubscribeToTask may refuse it with ErrUnsupportedOperation.
 func (c *Client) Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Seq2[a2apkg.Event, error] {
 	return func(yield func(a2apkg.Event, error) bool) {
 		callCtx, err := c.a2aCtx(ctx)
@@ -509,8 +725,10 @@ func (c *Client) Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Seq2[
 	}
 }
 
-// GetTask returns a task of the agent's, found by its id.
-func (c *Client) GetTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
+// ListTasks lists the tasks of the agent ctx names (WithAgentRef) that the
+// caller may read, filtered and paged as req asks. req's tenant is replaced by
+// the agent's.
+func (c *Client) ListTasks(ctx context.Context, req *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error) {
 	callCtx, err := c.a2aCtx(ctx)
 	if err != nil {
 		return nil, err
@@ -519,14 +737,62 @@ func (c *Client) GetTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Tas
 	if err != nil {
 		return nil, err
 	}
-	task, err := c.a2a.GetTask(callCtx, &a2apkg.GetTaskRequest{Tenant: tenant, ID: taskID})
+	request := a2apkg.ListTasksRequest{}
+	if req != nil {
+		request = *req
+	}
+	request.Tenant = tenant
+	listed, err := c.a2a.ListTasks(callCtx, &request)
 	if err != nil {
+		return nil, c.mapA2AError(ctx, err)
+	}
+	return listed, nil
+}
+
+// GetTask returns a task of the agent's, found by its id.
+func (c *Client) GetTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
+	return c.GetTaskWithHistory(ctx, taskID, nil)
+}
+
+// GetTaskWithHistory retrieves at most historyLength recent task messages.
+func (c *Client) GetTaskWithHistory(ctx context.Context, taskID a2apkg.TaskID, historyLength *int) (*a2apkg.Task, error) {
+	callCtx, err := c.a2aCtx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tenant, err := c.tenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	task, err := c.a2a.GetTask(callCtx, &a2apkg.GetTaskRequest{Tenant: tenant, ID: taskID, HistoryLength: historyLength})
+	if err != nil {
+		if isMessageSizeLimit(err) {
+			return nil, fmt.Errorf("%w: %s", ErrTaskTooLarge, err.Error())
+		}
 		return nil, c.mapA2AError(ctx, err)
 	}
 	return task, nil
 }
 
-// CancelTask cancels a running task server-side and returns its final state.
+// AgentCard returns the Agent Card of the Agent ctx names (WithAgentRef), as
+// the caller: the controller's extended card for the Agent's tenant.
+func (c *Client) AgentCard(ctx context.Context) (*a2apkg.AgentCard, error) {
+	callCtx, err := c.a2aCtx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tenant, err := c.tenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	card, err := c.a2a.GetExtendedAgentCard(callCtx, &a2apkg.GetExtendedAgentCardRequest{Tenant: tenant})
+	if err != nil {
+		return nil, c.mapA2AError(ctx, err)
+	}
+	return card, nil
+}
+
+// CancelTask requests server-side cancellation and returns the updated task.
 func (c *Client) CancelTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
 	callCtx, err := c.a2aCtx(ctx)
 	if err != nil {
@@ -579,4 +845,23 @@ func isSizeRefusal(err error) bool {
 	msg := err.Error()
 	return errors.Is(err, a2apkg.ErrInternalError) &&
 		(strings.Contains(msg, "grpc: received message") || strings.Contains(msg, "grpc: message after decompression"))
+}
+
+// isMessageSizeLimit reports whether err is gRPC's message-size limit on
+// either side of the call. a2a-go keeps only the status message of a
+// ResourceExhausted, under ErrInternalError, and gRPC's text for each of its
+// size limits says "larger than max".
+func isMessageSizeLimit(err error) bool {
+	return errors.Is(err, a2apkg.ErrInternalError) && strings.Contains(err.Error(), "larger than max")
+}
+
+// metadataPropagator forwards the request metadata and the requested
+// extensions (A2A-Extensions) the server propagator recorded.
+func metadataPropagator() a2aclient.CallInterceptor {
+	return a2aext.NewClientPropagator(&a2aext.ClientPropagatorConfig{
+		MetadataPredicate: func(context.Context, *a2apkg.AgentCard, string) bool { return true },
+		HeaderPredicate: func(_ context.Context, _ *a2apkg.AgentCard, key, _ string) bool {
+			return strings.EqualFold(key, a2apkg.SvcParamExtensions)
+		},
+	})
 }

@@ -115,7 +115,7 @@ func TestDispatch_EmitsTurnCompleteRecord(t *testing.T) {
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", a.DefaultAgent))
 
 	received := time.Now().Add(-300 * time.Millisecond)
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", Subject: "U1", Text: "hello", ReceivedAt: received}
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", SenderID: "U1", Text: "hello", ReceivedAt: received}
 	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
 
 	records := h.findAll("record", channels.RecordTurnComplete)
@@ -158,7 +158,8 @@ func TestDispatch_EmitsTurnCompleteRecord(t *testing.T) {
 // record, with the send_failed outcome and the error; so does one whose
 // stream fails, with failed; a turn paused on a prompt ends with
 // input_required; a collaborator's turn the Session could not be opened to
-// ends with share_refused. A failed turn's record and metric carry its
+// ends with share_refused, and a Session start refused with a reason with
+// start_refused. A failed turn's record and metric carry its
 // failure class, any other turn's none.
 func TestDispatch_TurnCompleteOutcomes(t *testing.T) {
 	const toolSet = `failed to extract tools from the tool set "mcp_tool_set": failed to list MCP tools: failed to init MCP session: calling "initialize": read: connection reset by peer`
@@ -176,14 +177,20 @@ func TestDispatch_TurnCompleteOutcomes(t *testing.T) {
 		{"share refused", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.ShareRefusedError{SessionID: "session-1", Reason: "cannot be shared"}}, channels.OutcomeShareRefused, true, channels.FailureNone},
 		{"share unavailable", &fakeGateway{Facade: newMemoryRecorder(), sendErr: channels.ErrShareUnavailable}, channels.OutcomeShareRefused, true, channels.FailureNone},
 		{"answered elsewhere", &fakeGateway{Facade: newMemoryRecorder(), sendErr: fmt.Errorf("%w: task task-1 is TASK_STATE_WORKING", channels.ErrNoPendingPrompt)}, channels.OutcomePromptAnswered, true, channels.FailureNone},
+		{"start refused", &fakeGateway{Facade: newMemoryRecorder(), sendErr: fmt.Errorf("channels: start: %w", &pkga2a.AgentNotFoundError{Ref: "agents-acme/billing", Reason: "organization acme not found"})}, channels.OutcomeStartRefused, true, channels.FailureNone},
+		{"organization lookup unanswered", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.OrganizationLookupError{Ref: "agents-acme/billing", Reason: "could not be looked up", Cause: errors.New("dial tcp: connect: connection refused")}}, channels.OutcomeSendFailed, true, channels.FailurePlatform},
 		{"agent not the sender's", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.AgentNotPermittedError{Ref: "org-acme/billing", Tenant: "organization acme"}}, channels.OutcomeSendFailed, true, channels.FailurePolicy},
+		{"start refused by agent-manager", &fakeGateway{Facade: newMemoryRecorder(), sendErr: &pkga2a.StartRefusedError{Reason: "binding session s-1's sandbox to you in muster failed, so the session was not started: muster did not accept the caller's token (401 Unauthorized): invalid_token",
+			Err: fmt.Errorf("%w: agent-manager: binding session s-1's sandbox …", pkga2a.ErrNoIdentity)}}, channels.OutcomeSendFailed, true, channels.FailureSessionStart},
+		{"request id of a deleted Session", &fakeGateway{Facade: newMemoryRecorder(), sendErr: fmt.Errorf("%w: %w", pkga2a.ErrRequestOfDeletedSession,
+			&pkga2a.AgentUnavailableError{Ref: "sre-agent", Reason: "request_id belongs to a deleted Session"})}, channels.OutcomeSendFailed, true, channels.FailureSessionDeleted},
 		{"prompt", &fakeGateway{Facade: newMemoryRecorder(), deltas: []channels.OutboundDelta{{Kind: channels.DeltaPrompt, Content: "approve?", TaskID: "task-1"}}}, channels.OutcomeInputRequired, false, channels.FailureNone},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			a, h, rec := newRecordedAdapter(t, tc.gw)
 			require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T-"+tc.name, a.DefaultAgent))
-			msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T-" + tc.name, MessageID: "M1", Subject: "U1", Text: "hello"}
+			msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T-" + tc.name, MessageID: "M1", SenderID: "U1", Text: "hello"}
 			_ = a.dispatch(t.Context(), msg, "D1")
 			records := h.findAll("record", channels.RecordTurnComplete)
 			require.Len(t, records, 1)
@@ -213,8 +220,8 @@ func TestDispatch_ParkedMessageLeavesNoTurnRecord(t *testing.T) {
 	a.OBO = deadLinkOBO{}
 	require.NoError(t, a.bindThreadAgent(t.Context(), "D1", "T1", a.DefaultAgent))
 
-	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", Subject: "U1", Text: "hello"}
-	require.NoError(t, a.dispatch(t.Context(), msg, "D1"))
+	msg := channels.InboundMessage{Channel: ChannelName, ChannelID: "D1", ThreadID: "T1", MessageID: "M1", SenderID: "U1", Text: "hello"}
+	require.ErrorIs(t, a.dispatch(t.Context(), msg, "D1"), errInputMoved, "the parked message left the inbox")
 	require.Empty(t, h.findAll("record", channels.RecordTurnComplete))
 	_, outcome, _ := rec.last()
 	require.Empty(t, outcome)

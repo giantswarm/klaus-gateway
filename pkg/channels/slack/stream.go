@@ -78,6 +78,9 @@ const (
 	methodChatStartStream  = "chat.startStream"
 	methodChatAppendStream = "chat.appendStream"
 	methodChatStopStream   = "chat.stopStream"
+	// The methods a refusal can find already done (convergedSlackErrors).
+	methodReactionsAdd    = "reactions.add"
+	methodReactionsRemove = "reactions.remove"
 	// slackMarkdownBlockMax caps the text of one Block Kit markdown block and
 	// of one streamed message, Slack's 12 000-char limit. A narration passage
 	// is split under it by splitMarkdown, fence close and reopen included; a
@@ -128,6 +131,7 @@ const (
 // (flushing the queue first) and returns nil. The caller is responsible for
 // posting the approval prompt and registering the pending task.
 type batchedWriter struct {
+	taskID   string
 	client   *slackAPIClient
 	channel  string
 	threadTS string // thread root — the reply and the turn's prompts hang off it
@@ -214,11 +218,12 @@ type batchedWriter struct {
 	// streamRecovered marks a stream Slack closed under us as already reopened
 	// once this turn; streamStopped closes the text path quietly for the rest
 	// of the turn (the user pressed Stop); streamFailed closes it as a failure
-	// (Slack kept closing the stream), so the terminal flush reports the reply
-	// as incomplete instead of ending the turn as if it were whole.
+	// (Slack kept closing the stream, or refused a write for good), so the
+	// terminal flush reports the reply as incomplete instead of ending the turn
+	// as if it were whole. It is what every later write returns.
 	streamRecovered bool
 	streamStopped   bool
-	streamFailed    bool
+	streamFailed    error
 	// failedCalls counts the tool calls whose result was an error since this
 	// reply began, so its last message can say so (failedCallsBlocks). Only
 	// touched from run()'s goroutine and the terminal flush after it.
@@ -228,13 +233,13 @@ type batchedWriter struct {
 	// previous process delivered of the turn this writer continues; skipText
 	// is how much answer text is still to be dropped, trimLead whether the
 	// whitespace the cut left in front is still to go, and leadTrimmed (under
-	// mu) how much of it went. onDelivered, when set, receives the delivery
+	// mu) how much of it went. onDeliveryProgress, when set, receives the delivery
 	// record after every flush.
-	carried     store.Delivered
-	skipText    int
-	trimLead    bool
-	leadTrimmed int
-	onDelivered func(ctx context.Context, d store.Delivered)
+	carried            store.DeliveryProgress
+	skipText           int
+	trimLead           bool
+	leadTrimmed        int
+	onDeliveryProgress func(ctx context.Context, d store.DeliveryProgress)
 	// ran is set by run(): a second cycle over the same writer opens a stream
 	// of its own instead of reopening the one the previous cycle closed.
 	ran bool
@@ -311,6 +316,9 @@ func (w *batchedWriter) run(ctx context.Context, ch <-chan channels.OutboundDelt
 					return ctx.Err()
 				}
 				return w.finish(ctx)
+			}
+			if d.TaskID != "" {
+				w.taskID = d.TaskID
 			}
 			if d.Usage != nil {
 				// kagent reports usage on each LLM call's artifact; add them for
@@ -414,8 +422,12 @@ func (w *batchedWriter) tickFlush(ctx context.Context, now time.Time) {
 // fatal to the turn — the agent keeps working, the reply lands once Slack
 // accepts it again, and only the final flush's failure is reported (as a
 // renderError). Aborting the turn here instead used to cancel the task
-// server-side over a rendering problem (klaus-gateway#242).
+// server-side over a rendering problem (klaus-gateway#242). A refusal no retry
+// fixes is not retried (failPermanently).
 func (w *batchedWriter) noteFlushFailure(now time.Time, err error) {
+	if w.failPermanently(err) {
+		return
+	}
 	w.flushFailures++
 	if w.flushFailures < maxFlushFailures {
 		w.logger.Warn("slack: flush failed, retrying next tick", "failures", w.flushFailures, "error", err)
@@ -425,6 +437,26 @@ func (w *batchedWriter) noteFlushFailure(now time.Time, err error) {
 		w.logger.Warn("slack: flush keeps failing, retrying until the turn ends", "every", flushRetryBackoff, "error", err)
 	}
 	w.flushRetryAt = now.Add(flushRetryBackoff)
+}
+
+// failPermanently reports whether err is a refusal of Slack's that no retry
+// of the write changes (classPermanent). The first one closes the text path
+// for the rest of the turn: what is queued is dropped, and every later write
+// returns err without a call, so the turn ends in its failure note without the
+// retries a transient failure is worth.
+func (w *batchedWriter) failPermanently(err error) bool {
+	var refusal *apiError
+	if !errors.As(err, &refusal) || slackErrorClass(refusal.method, err) != classPermanent {
+		return false
+	}
+	if w.streamFailed == nil {
+		w.streamFailed = err
+		w.dropStream()
+		w.takeQueued(true)
+		w.logger.Warn("slack: Slack refused the reply for good, the rest of this turn's text is not delivered",
+			"channel", w.channel, "thread", w.threadTS, "error", err)
+	}
+	return true
 }
 
 // finish lands the reply once the stream has ended. A final flush that fails
@@ -454,14 +486,15 @@ func (e *renderError) Unwrap() error { return e.err }
 // Retried up to maxFlushFailures attempts: no later tick will re-send that
 // tail, so a single transient Slack error here would discard it even though the
 // turn completed server-side; a short reply that never hits a ticker flush
-// would otherwise be killable by one such error.
+// would otherwise be killable by one such error. A permanent refusal is not
+// retried.
 func (w *batchedWriter) finalFlush(ctx context.Context) error {
 	var err error
 	for attempt := 1; ; attempt++ {
 		if err = w.closeStream(ctx); err == nil {
 			return nil
 		}
-		if errors.Is(err, errStreamLost) || attempt >= maxFlushFailures || ctx.Err() != nil {
+		if errors.Is(err, errStreamLost) || w.failPermanently(err) || attempt >= maxFlushFailures || ctx.Err() != nil {
 			return err
 		}
 		w.logger.Warn("slack: final flush failed, retrying", "attempt", attempt, "error", err)
@@ -546,7 +579,7 @@ func (w *batchedWriter) recordToolCall(e toolLogEntry) {
 		return
 	}
 	e.turn = w.logTurn()
-	w.adapter.appendToolLog(w.threadTS, e)
+	w.adapter.appendToolLog(w.channel, w.threadTS, e)
 }
 
 // recordToolResult retains a result: it completes its call's entry in this
@@ -556,13 +589,13 @@ func (w *batchedWriter) recordToolResult(e toolLogEntry) {
 		return
 	}
 	e.turn = w.logTurn()
-	w.adapter.completeToolLog(w.threadTS, e)
+	w.adapter.completeToolLog(w.channel, w.threadTS, e)
 }
 
 // logTurn is this turn's ordinal in the tool log, opened on first use.
 func (w *batchedWriter) logTurn() int {
 	if w.toolLogTurn == 0 {
-		w.toolLogTurn = w.adapter.beginToolLogTurn(w.threadTS)
+		w.toolLogTurn = w.adapter.beginToolLogTurn(w.channel, w.threadTS)
 	}
 	return w.toolLogTurn
 }
@@ -608,7 +641,7 @@ const (
 // A transport failure on the exit call is retried a few times here, because
 // the working indicator does not clear itself.
 func (w *batchedWriter) setSessionStatus(ctx context.Context, status sessionStatus) {
-	if w.adapter == nil || w.adapter.sessionStatusUnsupported.Load() {
+	if w.adapter == nil || w.adapter.sessionStatusUnsupported.Load() || errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
 		return
 	}
 	// The title and the initiator ride on the call that can CREATE the session
@@ -622,6 +655,9 @@ func (w *batchedWriter) setSessionStatus(ctx context.Context, status sessionStat
 	base := context.WithoutCancel(ctx)
 	var err error
 	for attempt := 1; ; attempt++ {
+		if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+			return
+		}
 		cctx, cancel := context.WithTimeout(base, sessionStatusTimeout)
 		err = w.client.setSessionStatus(cctx, w.channel, w.threadTS, status, title, initiator)
 		cancel()
@@ -709,10 +745,10 @@ func unwrapCallTool(tool *channels.ToolActivity) (name string, args map[string]a
 	return name, args, true
 }
 
-// musterDispatchedToolMetaKey is the _meta key under which muster (≥ 5.36.0)
+// musterDispatchedToolMetaKey is the _meta key under which muster
 // names the tool a call_tool call ran: {name, server, serverTool}. The same
 // object is the call_tool envelope's last field, "tool".
-const musterDispatchedToolMetaKey = "muster.giantswarm.io/tool"
+const musterDispatchedToolMetaKey = "io.giantswarm.muster/tool"
 
 // effectiveToolName resolves the muster tool a result belongs to: the stream's
 // tool name directly, or, for a result of the call_tool meta-tool, the tool
@@ -949,9 +985,9 @@ func (w *batchedWriter) flush(ctx context.Context) error {
 		w.takeQueued(true) // the reply is closed; drop what is left
 		return nil
 	}
-	if w.streamFailed {
+	if w.streamFailed != nil {
 		w.takeQueued(true)
-		return errStreamLost
+		return w.streamFailed
 	}
 	items := w.takeQueued(false)
 	if len(items) == 0 {
@@ -975,9 +1011,9 @@ func (w *batchedWriter) closeStream(ctx context.Context) error {
 		w.takeQueued(true)
 		return nil
 	}
-	if w.streamFailed {
+	if w.streamFailed != nil {
 		w.takeQueued(true)
-		return errStreamLost
+		return w.streamFailed
 	}
 	items := w.takeQueued(true)
 	if len(items) == 0 && w.streamTS == "" {
@@ -995,6 +1031,9 @@ func (w *batchedWriter) closeStream(ctx context.Context) error {
 // message would keep animating and everything queued since the last append
 // would be lost. It runs on a context outliving the cancellation.
 func (w *batchedWriter) endStream(ctx context.Context) {
+	if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+		return
+	}
 	if w.streamTS == "" && !w.hasQueuedContent() {
 		return
 	}
@@ -1015,6 +1054,9 @@ func (w *batchedWriter) endStream(ctx context.Context) {
 // what pressing Stop mid-chunk used to do. An enclosing deadline that is nearer
 // still wins, so the closing pass keeps its own budget.
 func streamCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
+		return context.WithCancel(ctx)
+	}
 	timeout := streamCallTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		if left := time.Until(deadline); left < timeout {
@@ -1368,7 +1410,7 @@ var errStreamLost = errors.New("slack: the reply stream keeps closing")
 func (w *batchedWriter) recoverStream(ctx context.Context, b *streamBatch, chunks []any) error {
 	w.dropStream()
 	if w.streamRecovered {
-		w.streamFailed = true
+		w.streamFailed = errStreamLost
 		w.logger.Warn("slack: the reply stream keeps closing, the rest of this turn's text is not delivered",
 			"channel", w.channel, "thread", w.threadTS)
 		return errStreamLost
@@ -1406,7 +1448,7 @@ func (w *batchedWriter) dropStream() {
 // run() cycle over the same writer.
 func (w *batchedWriter) resetStream() {
 	w.dropStream()
-	w.streamRecovered, w.streamStopped, w.streamFailed = false, false, false
+	w.streamRecovered, w.streamStopped, w.streamFailed = false, false, nil
 	w.failedCalls = 0
 }
 
@@ -1585,6 +1627,18 @@ const (
 	rateLimitExhausted = "exhausted"
 )
 
+// CallRecorder counts every Web API call by method and by how it ended: ok,
+// or the class of the error it failed with (slackErrorClass), so a dashboard
+// tells a refusal no retry fixes from an outage. The observability package
+// implements it with a labelled counter. Nil is fine wherever a recorder is
+// optional.
+type CallRecorder interface {
+	RecordSlackCall(method, class string)
+}
+
+// callOK is the class a call Slack accepted is counted under.
+const callOK = "ok"
+
 // slackHTTPClient bounds every Slack Web API call. Without a timeout a
 // blackholed connection blocks the calling goroutine indefinitely; some call
 // sites hold the per-thread slot while calling (e.g. the users.info lookup
@@ -1642,6 +1696,10 @@ type slackAPIClient struct {
 	// that construct the client directly; every client the adapter builds
 	// carries the adapter's recorder.
 	rateLimits RateLimitRecorder
+	// calls, when set, counts every call under its class. Nil in tests that
+	// construct the client directly; every client the adapter builds carries
+	// the adapter's recorder.
+	calls CallRecorder
 	// authorizeAll adds the "Authorize all" button to every muster server's
 	// Connect prompt (a workspace provider's has none):
 	// the modal it opens lists each muster server the person still has to
@@ -1656,6 +1714,27 @@ func (c *slackAPIClient) noteRateLimited(method, outcome string) {
 		return
 	}
 	c.rateLimits.RecordSlackRateLimit(method, outcome)
+}
+
+// noteCall counts one call under its class: ok when Slack accepted it, else
+// the class of the error it failed with, which for an answer of Slack's is
+// read off its error code. A client built without a recorder counts nothing.
+func (c *slackAPIClient) noteCall(method string, body []byte, err error) {
+	if c.calls == nil {
+		return
+	}
+	if err == nil {
+		var answer struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &answer) == nil && answer.OK {
+			c.calls.RecordSlackCall(method, callOK)
+			return
+		}
+		err = &apiError{method: method, code: answer.Error}
+	}
+	c.calls.RecordSlackCall(method, string(slackErrorClass(method, err)))
 }
 
 // identityRejectedErr reports whether err is Slack rejecting a post because of
@@ -2138,7 +2217,7 @@ const sessionTitleMax = 200
 // reads as the opener. The turn that finally sends the processing status
 // takes the title. An empty title (a bare command, an upload with no caption)
 // parks nothing, so Slack names that session itself.
-func (a *Adapter) storeSessionTitle(threadID, title string) {
+func (a *Adapter) storeSessionTitle(slackChannel string, threadID, title string) {
 	if title == "" {
 		return
 	}
@@ -2146,22 +2225,22 @@ func (a *Adapter) storeSessionTitle(threadID, title string) {
 	a.sessionTitleMu.Lock()
 	defer a.sessionTitleMu.Unlock()
 	if a.sessionTitles == nil {
-		a.sessionTitles = make(map[string]ttlEntry[string])
+		a.sessionTitles = make(map[store.Key]ttlEntry[string])
 	}
 	sweepExpired(a.sessionTitles, now)
-	a.sessionTitles[threadID] = ttlEntry[string]{value: title, expires: now.Add(threadStateTTL)}
+	a.sessionTitles[slackThreadKey(slackChannel, threadID)] = ttlEntry[string]{value: title, expires: now.Add(threadStateTTL)}
 }
 
 // takeSessionTitle returns and clears threadID's parked session title, or ""
 // when this turn is not the conversation's first.
-func (a *Adapter) takeSessionTitle(threadID string) string {
+func (a *Adapter) takeSessionTitle(slackChannel, threadID string) string {
 	a.sessionTitleMu.Lock()
 	defer a.sessionTitleMu.Unlock()
-	entry, ok := a.sessionTitles[threadID]
+	entry, ok := a.sessionTitles[slackThreadKey(slackChannel, threadID)]
 	if !ok {
 		return ""
 	}
-	delete(a.sessionTitles, threadID)
+	delete(a.sessionTitles, slackThreadKey(slackChannel, threadID))
 	if time.Now().After(entry.expires) {
 		return ""
 	}
@@ -2267,11 +2346,11 @@ func (c *slackAPIClient) noteSessionStatusWarnings(r sessionStatusResponse) {
 }
 
 func (c *slackAPIClient) reactionsAdd(ctx context.Context, channel, ts, name string) error {
-	return c.reaction(ctx, "reactions.add", channel, ts, name)
+	return c.reaction(ctx, methodReactionsAdd, channel, ts, name)
 }
 
 func (c *slackAPIClient) reactionsRemove(ctx context.Context, channel, ts, name string) error {
-	return c.reaction(ctx, "reactions.remove", channel, ts, name)
+	return c.reaction(ctx, methodReactionsRemove, channel, ts, name)
 }
 
 func (c *slackAPIClient) reaction(ctx context.Context, method, channel, ts, name string) error {
@@ -2451,9 +2530,8 @@ func streamErr(err error) error {
 
 // postApprovalPrompt posts the approval card of a HITL tool approval: the
 // section card (approvalCard), who may decide, and the Approve and Deny
-// buttons. The button values encode the thread (routing) and the task
-// the prompt renders (staleness check).
-func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, threadID, taskID, card, initiator string) (string, error) {
+// buttons. Controls identify the thread, A2A task and HITL request.
+func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, threadID, taskID, requestID, card, initiator string) (string, error) {
 	blocks := []any{
 		map[string]any{
 			bkType: bkSection,
@@ -2463,7 +2541,7 @@ func (c *slackAPIClient) postApprovalPrompt(ctx context.Context, channel, thread
 	if initiator != "" {
 		blocks = append(blocks, contextBlock(fmt.Sprintf(approvalDeciders, initiator)))
 	}
-	value := encodeHitlValue(threadID, taskID)
+	value := encodeHitlValue(threadID, taskID, requestID)
 	blocks = append(blocks, map[string]any{
 		bkType: bkActions,
 		bkElements: []any{
@@ -2490,10 +2568,8 @@ func questionSection(question string) map[string]any {
 	}
 }
 
-// submitActions renders the Submit button that commits a widget selection. Its
-// value encodes the thread (routing) and the task the prompt renders
-// (staleness check).
-func submitActions(threadID, taskID string) map[string]any {
+// submitActions binds a widget submission to its thread, task and HITL request.
+func submitActions(threadID, taskID, requestID string) map[string]any {
 	return map[string]any{
 		bkType: bkActions,
 		bkElements: []any{
@@ -2502,7 +2578,7 @@ func submitActions(threadID, taskID string) map[string]any {
 				bkText:     map[string]any{bkType: bkPlainText, bkText: "Submit"},
 				bkStyle:    bkPrimary,
 				bkActionID: hitlSubmit,
-				bkValue:    encodeHitlValue(threadID, taskID),
+				bkValue:    encodeHitlValue(threadID, taskID, requestID),
 			},
 		},
 	}
@@ -2549,7 +2625,7 @@ func choiceWidgetBlock(blockID string, choices []string, multiple bool) map[stri
 // radio_buttons (single-select) or checkboxes (multi-select) widget plus a
 // Submit button. Each option's value is its choice index; the interaction
 // handler reads the selection out of state.values on Submit.
-func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, threadID, taskID, question string, choices []string, multiple bool) (string, error) {
+func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, threadID, taskID, requestID, question string, choices []string, multiple bool) (string, error) {
 	body := map[string]any{
 		paramChannel:  channel,
 		paramThreadTS: threadID,
@@ -2557,7 +2633,7 @@ func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, th
 		paramBlocks: []any{
 			questionSection(question),
 			choiceWidgetBlock(hitlGroupBlock, choices, multiple),
-			submitActions(threadID, taskID),
+			submitActions(threadID, taskID, requestID),
 		},
 	}
 	return c.postJSON(ctx, methodChatPostMessage, body)
@@ -2569,7 +2645,7 @@ func (c *slackAPIClient) postChoiceWidgetPrompt(ctx context.Context, channel, th
 // block_id encodes its question index (hitlQGroupPrefix + "_<qi>") so the
 // handler maps each answer back to its question. The caller (formRenderable)
 // guarantees every question with choices is widgetable.
-func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, threadID, taskID string, questions []channels.HitlQuestion) (string, error) {
+func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, threadID, taskID, requestID string, questions []channels.HitlQuestion) (string, error) {
 	blocks := make([]any, 0, 2*len(questions)+1)
 	for qi, q := range questions {
 		blockID := fmt.Sprintf("%s_%d", hitlQGroupPrefix, qi)
@@ -2580,7 +2656,7 @@ func (c *slackAPIClient) postChoiceFormPrompt(ctx context.Context, channel, thre
 		}
 		blocks = append(blocks, choiceWidgetBlock(blockID, q.Choices, q.Multiple))
 	}
-	blocks = append(blocks, submitActions(threadID, taskID), contextBlock(formReplyHint))
+	blocks = append(blocks, submitActions(threadID, taskID, requestID), contextBlock(formReplyHint))
 	body := map[string]any{
 		paramChannel:  channel,
 		paramThreadTS: threadID,
@@ -2621,7 +2697,7 @@ func textInputBlock(blockID, actionID, label string, maxLength int) map[string]a
 // choice per row is unambiguous); multi-select uses an accessory single-option
 // checkbox per row plus a Submit button, and the handler gathers the selected
 // rows out of state.values.
-func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, threadID, taskID, question string, choices []string, multiple bool) (string, error) {
+func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, threadID, taskID, requestID, question string, choices []string, multiple bool) (string, error) {
 	blocks := []any{questionSection(question)}
 	for i, choice := range choices {
 		section := map[string]any{
@@ -2645,13 +2721,13 @@ func (c *slackAPIClient) postChoiceSectionPrompt(ctx context.Context, channel, t
 				bkType:     bkButton,
 				bkText:     map[string]any{bkType: bkPlainText, bkText: "Select"},
 				bkActionID: fmt.Sprintf("%s_%d", hitlChoice, i),
-				bkValue:    encodeChoiceValue(threadID, taskID, i),
+				bkValue:    encodeChoiceValue(threadID, taskID, requestID, i),
 			}
 		}
 		blocks = append(blocks, section)
 	}
 	if multiple {
-		blocks = append(blocks, submitActions(threadID, taskID))
+		blocks = append(blocks, submitActions(threadID, taskID, requestID))
 	}
 	body := map[string]any{
 		paramChannel:  channel,
@@ -2866,12 +2942,12 @@ const slackSectionTextMax = 3000
 // group's label.
 const slackOptionTextMax = 75
 
-// postConnectPrompt posts an ephemeral (target-user-only) Connect prompt:
-// text over a "Sign in" URL button opening link, in threadID when set.
-// connectValue is the button's value, the prompt's completion state, whose
-// click is the person's consent.
+// postConnectPrompt posts an ephemeral (target-user-only) prompt for a URL
+// elicitation muster answered one of the gateway's own calls with: text over
+// an Open URL button opening link, in threadID when set, then Done and Not
+// now. connectValue is the buttons' value, the prompt's id.
 func (c *slackAPIClient) postConnectPrompt(ctx context.Context, channel, threadID, user, text, link, connectValue string) error {
-	return c.postConnectEphemeral(ctx, channel, threadID, user, text, connectPromptBlocks(text, signInButtonLabel, link, connectValue, connectValue != "", c.authorizeAll))
+	return c.postConnectEphemeral(ctx, channel, threadID, user, text, connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, connectValue, connectValue != "", c.authorizeAll))
 }
 
 // postProviderConnectPrompt posts a workspace's Connect prompt: its
@@ -2905,9 +2981,10 @@ func (c *slackAPIClient) postConnectEphemeral(ctx context.Context, channel, thre
 // connectPromptBlocks are a Connect prompt's blocks: text, verbatim so Slack
 // links no URL in it but the button's, over a URL button
 // labelled label opening link exactly as given, with connectValue as its
-// value, a Not now button carrying the same value when declinable (the value
-// is then the prompt's completion state), and an "Authorize all" button
-// opening the authorize modal when authorizeAll is set.
+// value, Done and Not now buttons carrying the same value when declinable
+// (the value is then the prompt's id: the prompt is a URL
+// elicitation's), and an "Authorize all" button opening the authorize modal
+// when authorizeAll is set.
 func connectPromptBlocks(text, label, link, connectValue string, declinable, authorizeAll bool) []any {
 	elements := []any{
 		map[string]any{
@@ -2920,7 +2997,7 @@ func connectPromptBlocks(text, label, link, connectValue string, declinable, aut
 		},
 	}
 	if declinable {
-		elements = append(elements, map[string]any{
+		elements = append(elements, elicitationDoneButton(connectValue), map[string]any{
 			bkType:     bkButton,
 			bkText:     map[string]any{bkType: bkPlainText, bkText: signInDeclineText},
 			bkActionID: connectorDecline,
@@ -3008,11 +3085,21 @@ var interactionHTTPClient = &http.Client{Timeout: 10 * time.Second, Transport: t
 // is updated this way after a click. The response_url is unauthenticated and
 // short-lived; a failure is non-fatal (the decision has already been recorded).
 func respondURL(ctx context.Context, responseURL, threadTS, text string) error {
+	return respond(ctx, responseURL, threadTS, text, true)
+}
+
+// respondEphemeralNote posts text through a Slack interaction response_url as
+// a new ephemeral to the clicker, the clicked message left as it is.
+func respondEphemeralNote(ctx context.Context, responseURL, threadTS, text string) error {
+	return respond(ctx, responseURL, threadTS, text, false)
+}
+
+func respond(ctx context.Context, responseURL, threadTS, text string, replace bool) error {
 	if responseURL == "" {
 		return nil
 	}
 	payload := map[string]any{
-		"replace_original": true,
+		"replace_original": replace,
 		"response_type":    "ephemeral",
 		paramText:          text,
 	}
@@ -3044,9 +3131,12 @@ func respondURL(ctx context.Context, responseURL, threadTS, text string) error {
 	return nil
 }
 
+// slackButtonLabelMax is Slack's limit on a button's label.
+const slackButtonLabelMax = 75
+
 // truncateButtonLabel keeps a button label within Slack's 75-character limit.
 func truncateButtonLabel(s string) string {
-	return truncateRunes(s, 75)
+	return truncateRunes(s, slackButtonLabelMax)
 }
 
 // truncateRunes caps s at max runes, replacing the tail with an ellipsis.
@@ -3172,7 +3262,8 @@ func (c *slackAPIClient) send(ctx context.Context, method, contentType, payload 
 	return resp.Ts, err
 }
 
-// sendResponse is send answering with the decoded response.
+// sendResponse is send answering with the decoded response. A refusal that
+// finds the call's effect already in place (classConverged) is a success.
 func (c *slackAPIClient) sendResponse(ctx context.Context, method, contentType, payload string) (slackResponse, error) {
 	body, err := c.call(ctx, method, contentType, payload)
 	if err != nil {
@@ -3183,7 +3274,11 @@ func (c *slackAPIClient) sendResponse(ctx context.Context, method, contentType, 
 		return slackResponse{}, fmt.Errorf("slack %s: decode response: %w", method, err)
 	}
 	if !result.OK {
-		return slackResponse{}, &apiError{method: method, code: result.Error}
+		err := &apiError{method: method, code: result.Error}
+		if slackErrorClass(method, err) == classConverged {
+			return slackResponse{}, nil
+		}
+		return slackResponse{}, err
 	}
 	return result, nil
 }
@@ -3214,7 +3309,15 @@ func hasErrorCode(err error, codes ...string) bool {
 	return code != "" && slices.Contains(codes, code)
 }
 
-// call executes one Slack Web API POST and returns the raw response body. A
+// call executes one Slack Web API POST (paced) and counts it under its class
+// (CallRecorder).
+func (c *slackAPIClient) call(ctx context.Context, method, contentType, payload string) ([]byte, error) {
+	body, err := c.paced(ctx, method, contentType, payload)
+	c.noteCall(method, body, err)
+	return body, err
+}
+
+// paced executes one Slack Web API POST and returns the raw response body. A
 // 429 is retried honoring Retry-After: rate limiting is a pacing signal, not a
 // turn-fatal error, and a multi-chunk flush plus tool posts can draw several
 // consecutive 429s against chat.postMessage's ~1 msg/sec/channel limit. A
@@ -3222,7 +3325,7 @@ func hasErrorCode(err error, codes ...string) bool {
 // out, fails the call rather than waiting it out. Any other non-2xx status is
 // an error carrying the status code, not a JSON decode attempt on a non-API
 // body.
-func (c *slackAPIClient) call(ctx context.Context, method, contentType, payload string) ([]byte, error) {
+func (c *slackAPIClient) paced(ctx context.Context, method, contentType, payload string) ([]byte, error) {
 	const maxAttempts = 4
 	for attempt := 1; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/"+method, strings.NewReader(payload))

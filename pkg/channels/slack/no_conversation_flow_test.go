@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -110,16 +111,13 @@ func TestNoConversation_ClaimedThreadStaysSilentToPlainReplies(t *testing.T) {
 }
 
 // A thread row the store cannot read is not "no conversation": the message is
-// not handled, its author is told, and no help goes out.
+// left retryable, and no help goes out.
 func TestNoConversation_StoreOutageIsNotNoConversation(t *testing.T) {
 	fake := newFakeSlackAPI()
 	gw := &stubGateway{recordsErr: errors.New("valkey down")}
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	sendEvent(t, srv, dmEvent("U1", "hello", "500.000"))
-	require.Eventually(t, func() bool { return len(fake.pathCalls("chat.postEphemeral")) == 1 },
-		flowWait, 20*time.Millisecond, "the author is told the thread state could not be read")
-	require.Contains(t, allText(fake.pathCalls("chat.postEphemeral")), "The thread state could not be read")
+	require.Equal(t, http.StatusServiceUnavailable, sendEvent(t, srv, dmEvent("U1", "hello", "500.000")))
 	require.Empty(t, fake.pathCalls("chat.postMessage"), "no help: the store, not the conversation, is what is missing")
 	require.Zero(t, gw.dispatchCount())
 }

@@ -1,12 +1,14 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 // threadStateTTL bounds how long per-thread transparency state (usage figures,
@@ -81,13 +83,13 @@ func (a *Adapter) recordTurnUsage(threadID, channelID string, turn channels.Turn
 	a.usageMu.Lock()
 	defer a.usageMu.Unlock()
 	if a.threadUsage == nil {
-		a.threadUsage = make(map[string]ttlEntry[usageTotals])
+		a.threadUsage = make(map[store.Key]ttlEntry[usageTotals])
 		a.channelUsage = make(map[string]ttlEntry[usageTotals])
 	}
 	sweepExpired(a.threadUsage, now)
 	sweepExpired(a.channelUsage, now)
 	expires := now.Add(threadStateTTL)
-	a.threadUsage[threadID] = ttlEntry[usageTotals]{value: a.threadUsage[threadID].value.add(turn), expires: expires}
+	a.threadUsage[slackThreadKey(channelID, threadID)] = ttlEntry[usageTotals]{value: a.threadUsage[slackThreadKey(channelID, threadID)].value.add(turn), expires: expires}
 	if isDMChannelID(channelID) {
 		a.channelUsage[channelID] = ttlEntry[usageTotals]{value: a.channelUsage[channelID].value.add(turn), expires: expires}
 	}
@@ -103,7 +105,7 @@ const usageGuidance = "No token usage recorded for this thread yet. `usage` coun
 // command reads instead of claiming no usage exists.
 func (a *Adapter) usageReport(ctx context.Context, threadID, channelID string) string {
 	a.usageMu.Lock()
-	entry, ok := a.threadUsage[threadID]
+	entry, ok := a.threadUsage[slackThreadKey(channelID, threadID)]
 	if !ok && isDMChannelID(channelID) {
 		entry, ok = a.channelUsage[channelID]
 	}
@@ -164,7 +166,7 @@ func (a *Adapter) agentModelLabel(ctx context.Context, agentRef string) string {
 func (a *Adapter) maybeAnnounceResume(ctx context.Context, msg channels.InboundMessage, slackChannel string) {
 	now := time.Now()
 	a.resumeMu.Lock()
-	if expiry, seen := a.resumeChecked[msg.ThreadID]; seen && now.Before(expiry) {
+	if expiry, seen := a.resumeChecked[slackThreadKey(slackChannel, msg.ThreadID)]; seen && now.Before(expiry) {
 		a.resumeMu.Unlock()
 		return
 	}
@@ -178,18 +180,18 @@ func (a *Adapter) maybeAnnounceResume(ctx context.Context, msg channels.InboundM
 	// Session binding (a conversation from before the cut-over, or one
 	// whose session was deleted), so surface the conclusive outcome at info.
 	a.Logger.Info("slack: session resume check", "record", "resume_check",
-		"thread", msg.ThreadID, "channel_id", msg.ChannelID, "subject", msg.Subject, "exists", exists)
+		"thread", msg.ThreadID, "channel_id", msg.ChannelID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "exists", exists)
 
 	a.resumeMu.Lock()
 	if a.resumeChecked == nil {
-		a.resumeChecked = make(map[string]time.Time)
+		a.resumeChecked = make(map[store.Key]time.Time)
 	}
 	for threadID, expiry := range a.resumeChecked {
 		if now.After(expiry) {
 			delete(a.resumeChecked, threadID)
 		}
 	}
-	a.resumeChecked[msg.ThreadID] = now.Add(threadStateTTL)
+	a.resumeChecked[slackThreadKey(slackChannel, msg.ThreadID)] = now.Add(threadStateTTL)
 	a.resumeMu.Unlock()
 
 	if exists {

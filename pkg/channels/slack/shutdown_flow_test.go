@@ -114,11 +114,11 @@ func TestStop_IsAPlainCancellationNotAShutdown(t *testing.T) {
 
 // leftoverTurn is a turn a previous process left running on DM thread 700.000
 // for user U1, as the routing store hands it back.
-func leftoverTurn(taskID string) channels.InFlightTurn {
-	return channels.InFlightTurn{
+func leftoverTurn(taskID string) channels.TurnDeliveryRecord {
+	return channels.TurnDeliveryRecord{
 		Msg: channels.InboundMessage{
 			Channel: "slack", ChannelID: "D1", ThreadID: "700.000", AgentRef: "test-agent",
-			Resume: map[string]string{"slack_user": "U1", "message_ts": "700.000"},
+			Recovery: map[string]string{"slack_user": "U1", "message_ts": "700.000"},
 		},
 		TaskID: taskID,
 	}
@@ -132,12 +132,12 @@ func TestRecoverTurns_DeliversTheAnswerIntoTheThread(t *testing.T) {
 	fake := newFakeSlackAPI()
 	gw := &stubGateway{resumes: &stubResumes{
 		durable: true,
-		turns:   []channels.InFlightTurn{leftoverTurn("task-9")},
+		turns:   []channels.TurnDeliveryRecord{leftoverTurn("task-9")},
 		deltas:  map[string][]channels.OutboundDelta{"task-9": {{Content: "recovered answer"}, {Done: true}}},
 	}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "recovered answer")
@@ -152,7 +152,7 @@ func TestRecoverTurns_DeliversTheAnswerIntoTheThread(t *testing.T) {
 	gw.mu.Lock()
 	defer gw.mu.Unlock()
 	require.Equal(t, []string{"task-9"}, gw.resumes.resumedTasks)
-	require.Equal(t, "U1", gw.resumes.resumed[0].Subject, "the delivery runs as the recorded user")
+	require.Equal(t, "U1", gw.resumes.resumed[0].SenderID, "the delivery runs as the recorded user")
 	require.Equal(t, "700.000", gw.resumes.resumed[0].ThreadID)
 }
 
@@ -165,7 +165,7 @@ func TestReply_DeliversTheLeftoverTurnBeforeItself(t *testing.T) {
 		deltas: []channels.OutboundDelta{{Content: "reply answer"}, {Done: true}},
 		resumes: &stubResumes{
 			durable: true,
-			turns:   []channels.InFlightTurn{leftoverTurn("task-9")},
+			turns:   []channels.TurnDeliveryRecord{leftoverTurn("task-9")},
 			deltas:  map[string][]channels.OutboundDelta{"task-9": {{Content: "recovered answer"}, {Done: true}}},
 		},
 	}
@@ -194,12 +194,12 @@ func TestRecoverTurns_GoneTaskPostsANote(t *testing.T) {
 	fake := newFakeSlackAPI()
 	gw := &stubGateway{resumes: &stubResumes{
 		durable:   true,
-		turns:     []channels.InFlightTurn{leftoverTurn("task-9")},
+		turns:     []channels.TurnDeliveryRecord{leftoverTurn("task-9")},
 		resumeErr: errTaskGone,
 	}}
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(allBlockText(fake.pathCalls("chat.postMessage")), "could not be recovered")
@@ -255,7 +255,7 @@ func (o *flakyOBO) Unlink(string) error   { return nil }
 func recoveringGateway() *stubGateway {
 	return &stubGateway{resumes: &stubResumes{
 		durable: true,
-		turns:   []channels.InFlightTurn{leftoverTurn("task-9")},
+		turns:   []channels.TurnDeliveryRecord{leftoverTurn("task-9")},
 		deltas:  map[string][]channels.OutboundDelta{"task-9": {{Content: "recovered answer"}, {Done: true}}},
 	}}
 }
@@ -269,7 +269,7 @@ func TestRecoverTurns_RetriesUntilTheTokenMints(t *testing.T) {
 	obo := &flakyOBO{failures: 6}
 	a, _ := newEventsAdapter(t, recoveringGateway(), fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = obo })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "recovered answer")
@@ -288,7 +288,7 @@ func TestRecoverTurns_RetriesTheListing(t *testing.T) {
 	gw.resumes.listFailures = 4
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "recovered answer")
@@ -304,7 +304,7 @@ func TestRecoverTurns_GivingUpTellsTheThreadToReply(t *testing.T) {
 	gw := recoveringGateway()
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = &flakyOBO{failures: 1 << 30} })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(allBlockText(fake.pathCalls("chat.postMessage")), "Reply in this thread to get it")
@@ -323,7 +323,7 @@ func TestRecoverTurns_SignedOutUserIsToldToReply(t *testing.T) {
 	gw := recoveringGateway()
 	a, _ := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) { a.OBO = &fakeOBO{linkedUser: "U999", token: "tok"} })
 
-	a.RecoverTurns()
+	a.Open()
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(allBlockText(fake.pathCalls("chat.postMessage")), "Reply in this thread to get it")

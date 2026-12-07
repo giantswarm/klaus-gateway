@@ -10,7 +10,7 @@ sees; nothing there depends on the carrier.
 
 | Concern | Carrier |
 |---|---|
-| Turns | A2A v1 over gRPC (`lf.a2a.v1.A2AService`: `SendStreamingMessage`, `GetTask`, `CancelTask`) through the `a2a-go/v2` client on its gRPC transport |
+| Turns | A2A v1 over gRPC (`lf.a2a.v1.A2AService`: `SendStreamingMessage`, `GetTask`, `SubscribeToTask`, `CancelTask`) through the `a2a-go/v2` client on its gRPC transport |
 | Agent roster | `kagent.api.v1alpha1.AgentService/ListAgents`, with `AgentTemplateService/ListAgentTemplates` for what an Agent takes from the template it references |
 | Harness runtime (who may instruct an agent) | `kagent.api.v1alpha1.HarnessService/ListHarnesses`, on a turn by anyone but the Session's creator |
 | Starting a conversation | agent-manager's `start_session` MCP tool, called through muster as the person (see below); the gateway never calls `CreateSession` itself |
@@ -49,18 +49,41 @@ and it decides nothing about which Agents anyone sees or may use.
 ## Agents: the Agent roster
 
 An agent is an `Agent` (`api.kagent.dev/v1alpha3`) in any namespace the caller may list:
-`a2a.namespace` (default `kagent`) is the platform tenant, and an Organization's `org-<name>`
-namespace is that organization's tenant. It is the runnable pairing of an AgentTemplate (referenced by `templateRef`, or embedded as `template`)
+`a2a.namespace` (default `kagent`) is the platform tenant, an Organization's `org-<name>`
+parent namespace is that organization's tenant, and an Agent Platform organization's
+organization namespace (`agents-<name>-<random>`) is that organization's tenant, and so is its
+public namespace (`public-agents-<name>`), where the organization shares agents with every
+person on the installation. It is the runnable pairing of an AgentTemplate (referenced by `templateRef`, or embedded as `template`)
 and a Harness (`harnessRef`, or embedded). The roster a channel offers is derived from
 `ListAgents`, with `ListAgentTemplates` for what an Agent takes from the template it
 references:
 
-- technical name and namespace from the Agent's ref, and the tenant from the namespace
-  (`platform` for `a2a.namespace`, `organization <name>` for `org-<name>`), which the roster
-  and the picker show beside each agent; `a2a.defaultAgent` is a bare name in the platform
+- technical name and namespace from the Agent's ref, and the tenant from the namespace,
+  which the roster, the picker and the refusal of an agent show beside each agent: `platform`
+  for `a2a.namespace`, `organization <name>` for `org-<name>`, the organization's name alone
+  for an organization namespace (`Cluster Manager (bumblebee)`), and `namespace <namespace>`
+  for any other. An agent of an organization's public namespace shows the organization's name
+  followed by `· Public` in the roster and the picker (`Cluster Manager (bumblebee · Public)`),
+  so it never reads like the organization's own agent of the same name; the roster lists it
+  for every person the controller lists it to, with no agent-manager call. The refusal sends the person to an admin of `the organization <name>` for an
+  organization namespace, with `(<parent>)` after it when the text shows the parent.
+  `a2a.defaultAgent` is a bare name in the platform
   tenant's namespace (or `namespace/name`). An Agent of the platform tenant is referred to in
   the default agent's shape, so the refs live threads carry keep their spelling; an Agent of
   any other namespace is always `namespace/name`;
+- the organization of an organization namespace from its labels, which agent-platform-operator
+  writes: `<name>` is `agent-platform.giantswarm.io/organization`, `<parent>` is
+  `agent-platform.giantswarm.io/parent`, and a public namespace also carries
+  `agent-platform.giantswarm.io/space: public`. A public namespace is its organization's
+  second namespace, not a second organization of the same name. An organization's name is unique only in its parent
+  namespace: when two organizations the gateway knows have the same name, the parent follows
+  the name without its `org-` prefix (`Cluster Manager (bumblebee, giantswarm)`), and so it
+  does for an organization named `platform`, which would otherwise read like the platform
+  tenant. An organization without the parent label shows its name alone. The text of an
+  agent can change on the day a second organization of its name appears. The gateway
+  watches the namespaces that carry the organization label with its ServiceAccount (list and watch on namespaces, rendered with `a2a.enabled`) and never
+  parses a namespace's name. Until its first list completes, or without a Kubernetes client,
+  an organization namespace reads `namespace <namespace>`;
 - display name from the `ui.giantswarm.io/display-name` annotation, icon from
   `ui.giantswarm.io/icon-url`, read on the Agent first and on its AgentTemplate when the Agent
   carries none (falling back to `a2a.fallbackIconUrlTemplate` with `{agent}` replaced by the
@@ -102,10 +125,12 @@ thread to exactly one session:
    same way the gateway calls every muster tool as a linked person. agent-manager runs the
    checks every surface shares — a workspace grant must name its caller — and creates the
    session at the controller as that person, so the gateway has one way to start a session and
-   no surface can skip those checks. The call names the Agent (`namespace`, `name`), the
+   no surface can skip those checks. The call names the Agent (`namespace`, `name`; for an
+   organization's Agent, `organization`, `name`, see below), the
    `requestId` = the gateway's synthesized context id (a SHA-256 hex over `channel,
    channelID, "", threadID, agentRef`, followed by the workspace's namespace and name when the
-   thread chose one) and the `sessionName`, for a thread that chose a workspace the
+   thread chose one; after a start an older agent-manager spent, or after the thread's Session
+   was deleted, a later generation of it, below) and the `sessionName`, for a thread that chose a workspace the
    `workspaceGrant` `authorize_workspace` answered the initiator (a Session keyed to a
    workspace is never started without it), `noWorkspace: true` for every other (agent-manager
    would otherwise start it in the Agent's default workspace, which the gateway chooses itself,
@@ -127,23 +152,98 @@ thread to exactly one session:
    first (the server is pinned to a GitHub App, so muster runs its tools for a person only
    after their one-time consent) comes as an `input_required` result with a URL elicitation:
    `ConnectRequiredError`, carrying muster's message, the link and the state to retry with.
-   The person is signed in, so the channel answers with its Connect prompt, never the sign-in
-   prompt; once the person agreed to open the link it accepts the sign-in, which muster runs
-   the start for once the sign-in completed, and runs the turn again.
+   A muster session on 2025-11-25 sends the same elicitation as the JSON-RPC error `-32042`;
+   the client reads both, and a `-32042` retry is the plain call. A tool approval (an `Ask`
+   setting) comes the same way. The person is signed in, so the channel answers with its
+   Connect prompt, never the sign-in prompt; *Done* (or muster's return) accepts the
+   elicitation and the turn runs again.
+   A muster that refuses 2026-07-28 and lists 2025-11-25 among its versions is called on
+   2025-11-25 through the `initialize` handshake.
+
+   **An organization's Agent.** agent-manager's `start_session` (4.0.0 and later) takes an
+   organization's Agent by the organization's name (`organization`) and refuses its namespace
+   given as `namespace`; `namespace` is for the installation's platform namespaces only. For an
+   Agent outside `a2a.namespace`, except one of a public namespace (below), the gateway asks agent-manager's `list_organizations`, as the
+   person, which organization's namespace the Agent is in, and the entry whose `namespace` is
+   the Agent's names the organization. A lookup that does not answer (no organizations on the
+   installation, the tool not behind muster, an answer that is no listing), or whose answer
+   has no entry with the Agent's namespace (the person is in no organization there, or the
+   organization is not listed), fails the start before anything is started: the thread gets
+   "The conversation did not start: <reason>. Nothing was sent to the agent." The gateway never
+   starts an Agent outside `a2a.namespace` by `namespace`, so an Agent in a namespace that
+   agent-manager manages besides it (its `kagent.additionalNamespaces`) does not start from
+   the gateway. The lookup runs once for each start, and the start's unnamed retry (below)
+   names the Agent by its answer; nothing of it is kept between starts, so a first turn costs
+   one more muster call for an organization's Agent, and none more for an Agent of
+   `a2a.namespace`. A refused token (muster's, or agent-manager's `unauthenticated` or
+   `auth_required`) or a sign-in muster asks for on the lookup is answered as on the start. A
+   start by `organization` whose answer does not name that organization (an
+   agent-manager older than 4.0.0 answered it, which drops the argument) is refused: nothing is
+   sent to that Session. agent-manager's refusal of the organization (not found, its Agent
+   Platform not enabled, or not ready yet) and of an Agent it cannot run is shown to the person
+   in agent-manager's own words. So is its refusal of a start for a cause of its own that no
+   other error names (`StartRefusedError`): a caller it cannot act as, such as muster refusing
+   to bind the Session's sandbox to the person (agent-manager then deletes the Session it had
+   created), a start it cannot make or takes as invalid. That refusal stays a caller without
+   an identity for the callers that ask (`unauthenticated`), and a Slack turn fails with it as
+   `session_start` ([channels-slack.md](channels-slack.md)). A `backend_error` (a backend
+   agent-manager could not reach) is a failure classified by its text.
+
+   **An organization's public Agent.** An Agent of an organization's public namespace
+   (`agent-platform.giantswarm.io/space: public`; Slack and the A2A server offer it) is
+   started by the organization's name and
+   `public: true` (`organization`, `public`, `name`), which agent-manager v4.2.0-rc.2 and later
+   take. `list_organizations` names no public namespace and lists only the person's own
+   organizations, so the gateway does not ask it: the organization is the one the gateway's
+   directory of organization namespaces reads from the namespace's labels (the same directory
+   that names the roster's tenants), and a person who is no member of the organization starts
+   the Agent as every other person does. A first turn costs no muster call besides the start.
+   Without the directory (no Kubernetes client, or before its first list) the public namespace
+   is not known as one, and the start fails as the lookup above does. An agent-manager older
+   than v4.2.0-rc.2 does not take `public`: it drops it and starts the Agent of that name in the
+   organization's own namespace, answering without `public: true`, or it refuses the person
+   who is no member as not found. An answer without `public: true`, or a refusal of the
+   argument itself (`invalid_request: start_session does not take public…`), fails the start
+   with "The conversation did not start: starting a public agent needs agent-manager
+   v4.2.0-rc.2 or later, and this installation runs an older one. Nothing was sent to the
+   agent.", and nothing is sent to a Session it started. Such a Session stays until the
+   controller's idle sweep deletes it (`KAGENT_SESSION_IDLE_TTL`; agent-platform sets
+   `kagent.controller.sessionIdleTTL` to 336h), and until then the controller keeps the
+   start's request id for it and refuses it for the public Agent (agent-manager's `conflict`,
+   "request_id was already used for a different Session"; the sweep releases the request id
+   with the Session). So the gateway records in the
+   thread's row that the request id is spent (`store.Entry.RequestGenerations`, JSON
+   `request_generations`: by the start's base request id, the generation the next start takes),
+   and the thread's next start of that Agent and workspace takes the next generation: the
+   SHA-256 hex over the base request id and the generation, both length-prefixed. After
+   agent-manager's upgrade the same thread starts the public Agent. Each try before the upgrade
+   spends one more request id, and leaves one more such Session for the sweep. A Session
+   deleted from under the thread's binding spends its request id the same way ("Starting fresh
+   and resets", below). Every other start keeps the base request id, so no thread without such
+   a refusal or a deleted Session changes its Session.
+   The record survives a gateway restart on the bolt and Valkey stores, a rebind, a reset and
+   the end of the conversation, and goes when the store drops the row (twice the thread's
+   lifetime). A refusal by gateway 4.21.0, which kept
+   no record, holds the thread's request id until the sweep has deleted that Session. An older
+   agent-manager's not-found refusal is shown in agent-manager's own words, as above.
 
    The start also carries `sessionName`, the conversation's display name: the message that opened the
    thread, rendered on one line and cut at the controller's 200-character limit on a word
    boundary: the line Slack titles its own session with, the mention and the command
    stripped. A message with nothing to name a conversation after — an upload with no caption —
    starts it unnamed, and a name agent-manager refuses (`invalid_request`) is dropped and the
-   start retried unnamed, with the same request id, rather than failing the turn.
+   start retried unnamed, with the same request id and the Agent named as the refused start
+   named it, rather than failing the turn. agent-manager refuses a bind muster takes as invalid
+   as `invalid_request` too, after it deleted the Session the start created: the unnamed retry
+   then meets that Session's deleted request id, and the start ends with the first refusal,
+   whose cause the thread shows (`session_start`), and with its request id recorded as spent.
 2. The session id and the agent it belongs to are persisted as fields of the thread's row in
    the routing store (`store.Entry.AgentInstanceID` and `.AgentRef`, the field keeping the
    name it is stored under; key
    `slack|<channelID>|<threadID>`, one row for the thread, which its participants share) — the
    same row a channel's own facts about the thread live in, so the binding is written through
-   the store's `Update`, which serialises a read-modify-write per key against
-   every other writer of the row. It survives a gateway restart on the bolt and Valkey stores and
+   the store's `Update`, an atomic read-modify-write per key against every other writer of
+   the row, other gateway processes included. It survives a gateway restart on the bolt and Valkey stores and
    slides with the thread's lifetime (`--thread-ttl`, 90 days by default): every turn refreshes
    the row, and after that long of silence the conversation has ended and the binding reads as
    absent. The row itself is kept for twice the lifetime, so a reply in a thread that ended gets
@@ -181,6 +281,31 @@ same way, and so is the corrupt-session recovery (`ResetSession`, which also cal
 and any channel-owned facts on the row survive (a Slack thread's initiator and grants), so the
 next turn creates a fresh session.
 
+The controller keeps the request id of a Session deleted on request, and refuses a start under
+it (kagent's `request_id belongs to a deleted Session`, agent-manager's `conflict`), and
+nothing releases it: kagent's sweeps release only the request ids of the Sessions they delete
+themselves. So the write that clears
+the binding also records the deleted Session's request id as spent, as for a start an older
+agent-manager spent (`request_generations`, above): the base request id of the binding's own
+agent and workspace moves to its next generation, and the thread's next start of that agent
+takes it and gets a fresh Session, also after a gateway restart on the bolt and Valkey stores.
+Another agent of the thread keeps its request id and its session.
+
+A Session can also be deleted where the thread keeps no record of it: agent-manager deletes
+the Session of a start it refuses after kagent created it (muster refused to bind its sandbox
+to the person, the controller mounted no toolchains), a gateway before the record reset the
+thread's Session or found it deleted (`UPGRADE.md`), the store dropped the thread's row with
+its record (twice the thread's lifetime), or the Session was deleted on another surface while
+no resume check saw it. The thread's next start then goes out under that Session's request
+id, and agent-manager refuses it (`conflict: requestId … belongs to a session that no longer
+exists`; kagent's `request_id belongs to a deleted Session` through an agent-manager older
+than 4.1.0). The gateway records that request id as spent too and starts once more under the
+next generation, in the same turn, so the turn runs on a fresh Session; the message a
+workspace prompt held, replayed after the person's choice, is such a turn. It starts once
+more only: a start whose next generation is refused the same way fails, its request id is
+recorded as spent as well, and the person's next message starts under the generation after
+it (`failure_class` `session_deleted`, [channels-slack.md](channels-slack.md)).
+
 **Shares.** A granted collaborator's turn reaches the initiator's session through a read-write
 `SessionShare` the gateway mints under the creator's token (`CreateSessionShare`, with `ttl` =
 the thread lifetime) and presents as `x-share-token` next to the collaborator's own bearer on
@@ -193,8 +318,9 @@ is in [channels-slack.md](channels-slack.md).
 A tool bound with `requireApproval: true` (and the agent's built-in `ask_user` question tool)
 pauses the task at `input-required`. The pause only carries a decidable request when the
 client asked for kagent's HITL extension, so the gateway requests
-`https://kagent.dev/extensions/hitl/v1` on every A2A call (the `A2A-Extensions` service
-parameter, gRPC metadata `a2a-extensions`). The paused task's status message then carries a
+`https://kagent.dev/extensions/hitl/v1` on every A2A call of a channel (the `A2A-Extensions`
+service parameter, gRPC metadata `a2a-extensions`). A call of the A2A server requests the
+extensions its client requests instead ([a2a-server.md](a2a-server.md), "Extensions"). The paused task's status message then carries a
 typed payload under the extension URI in its metadata:
 
 - `tool_approval_request` — `hint`, `tools[]` (`id`, `call_id`, `name`, `args`), optionally
@@ -202,17 +328,23 @@ typed payload under the extension URI in its metadata:
 - `ask_user_request` — `id`, `questions[]` (`question`, `choices`, `multiple`);
 - `url_elicitation_request` — `id`, `server`, `message`, `url`, `elicitation_id`: an MCP
   server's URL elicitation, such as muster's sign-in link for a server the person has not
-  connected.
+  connected or muster's approval page for a tool call that asks (kagent relays muster's
+  `-32042`). The gateway keeps `elicitation_id` to check it against muster's return
+  (`docs/slack-hitl-surface.md` section 7).
 
 `pkg/channels` parses that payload into the `HitlPrompt` the channels render (Approve/Deny,
 a choice widget, a form), and the message's text part is the agent's hint. The channel's
 answer is a `HitlDecision`; the gateway turns it into the matching response — one approval per
 requested tool (all approved or all rejected together, the reason on a rejection), or the
 positional `ask_user_response` under the request's correlation id, or a
-`url_elicitation_response` with `accept` (the person signed in) or `decline` — by reading the paused task
+`url_elicitation_response` with `accept` (the person consents to the interaction) or `decline`, by reading the paused task
 (`GetTask`) and building the payload against the request it is paused on. The decision travels
 as the HITL payload of a message that **carries the paused task's id**, so the task resumes in
 place and nothing is left waiting at `input-required` or `auth-required`.
+
+For URL elicitation, `accept` does not prove that the browser interaction completed. The
+MCP server checks its own state when the original request is retried and may request input
+again, as defined by [MCP URL mode elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#url-mode-elicitation-requests).
 
 Another client can answer the same task first (Backstage shows the same request). The decision
 therefore names the request it answers (`HitlDecision.RequestID`, taken from the prompt: the
@@ -222,12 +354,62 @@ reaches a task no longer paused, or paused again on another request, is refused 
 saw. The Slack turn then ends as `prompt_answered`, and the thread reads "This was already
 answered elsewhere, so this answer was not sent to the agent."
 
+Slack controls carry both the task ID and the HITL request ID. Task IDs remain unchanged
+across repeated interruptions. The request ID is checked before accepting a control and
+again when taking its prompt from the thread row. Legacy public controls use the recorded
+Slack message timestamp; URL elicitation continuations also check the elicitation ID when
+the server supplied one.
+
+## A stream that breaks
+
+A turn's stream can break while its task runs on at the controller: a connection reset, an
+agentgateway or controller rollout, an HTTP/2 stream reset. The message is never sent again: a
+second message would start a second task beside the first. When the stream fails, or closes
+before the task came to rest, and the turn was not stopped, the gateway is not shutting down and
+the turn's deadline has not passed, the gateway picks the task up again, as the person the turn
+ran as (a collaborator through the thread's share):
+
+1. `GetTask` reads the task. A task still working is resubscribed to (`SubscribeToTask`). A task
+   that came to rest meanwhile is rendered from the read: a completed task delivers what the
+   channel has not received of its answer, a paused one its prompt, a failed or canceled one its
+   failure, with the note of that failure. A subscription to a task that reached a terminal state
+   between the read and the subscription is refused (`UnsupportedOperation`), so the task is read
+   once more.
+2. A resubscription joins the task's stream midway, so its answer text is not streamed: the
+   answer is read back when the task completes, and only the text after what the channel already
+   received is delivered. Tool activity and narration stream live. The reply goes on in the same
+   message.
+3. The first attempt runs at once. A failed attempt, a stream that breaks again, or a read of
+   the answer that fails, is tried again after 10 s, doubling up to 2 min, for as long as the turn
+   may run (30 min); each read is bounded by 10 s. A read that cannot succeed ends the turn: a
+   task the controller no longer has, the person's token or access refused, a task larger than a
+   gRPC message may be. Before the pick-up the turn ends with the stream's failure, as before; at
+   the answer's read, with that read's failure, rather than as a reply that lacks its end.
+
+Each attempt to pick the task up logs `record=turn_retry` with `reason=stream_lost` and the
+`task_id`, and counts in `turn_complete`'s `retries`. The thread's record of the task in flight stays meanwhile, so a
+restart during the pick-up still delivers the turn. A turn a restarted gateway resubscribed to
+is picked up the same way when its stream breaks; only its `turn_retry` records show the
+attempts, as the timeline of such a delivery begins after the resubscription.
+
 ## Stop
 
-`/stop` cancels the gateway-side turn and then calls
-`CancelTask` on the running task, so the agent stops working server-side; `GetTask` reports the
-task canceled. A task paused on a prompt is not canceled by a stop — it is resolved by a
-decision (the Slack `/stop` on a paused thread is routed as a rejection).
+`stop` cancels the gateway-side turn and requests server-side cancellation with
+[`CancelTask`](https://a2a-protocol.org/latest/specification/#315-cancel-task).
+A stop on another gateway process makes that call as the person the turn runs for and
+reports success only when the returned Task is `canceled`. Cancellation can be refused.
+kagent's Session-creator and Session-share rules determine who may access the task;
+those are kagent policy, while [A2A authorization scoping](https://a2a-protocol.org/latest/specification/#131-data-access-and-authorization-scoping)
+requires each call to respect the authenticated caller's permissions.
+A task paused on a prompt is resolved by a rejection rather than canceled.
+
+Losing the local turn lock closes this process's subscription and preserves its delivery
+record. It does not cancel the A2A task: [task and stream lifetimes are independent](https://a2a-protocol.org/latest/specification/#352-streaming-event-delivery).
+Recovery uses `GetTask` for finished or waiting tasks and `SubscribeToTask` for active work;
+a task that finishes between those calls is read again after the subscription refusal.
+`AcknowledgeDelivery` retires the local delivery record after rendering, persisted prompt handoff,
+explicit cancellation or a permanent channel refusal. Transient rendering failures retain the record.
+Acknowledgment does not change A2A task state. The [glossary](../GLOSSARY.md) defines these local delivery terms.
 
 ## Configuration
 

@@ -7,13 +7,19 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"path"
 	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
@@ -73,6 +79,134 @@ type A2AConfig struct {
 	// x_agent-manager_start_session). Every Session a thread runs on is started
 	// through that tool, as the person behind the turn, so it needs OBO.
 	AgentManagerToolsPrefix string
+}
+
+// A2AServerConfig holds the A2A server (pkg/a2aserver).
+type A2AServerConfig struct {
+	// Enabled serves the channel at /a2a and its Agent Card.
+	Enabled bool
+	// PublicURL is the gateway's public base URL the Agent Card names.
+	PublicURL string
+	// IssuersFile names the YAML list of card issuers Load reads into
+	// Issuers.
+	IssuersFile string
+	// Issuers are the identity providers the Agent Card declares; agentgateway
+	// checks their tokens.
+	Issuers []CardIssuer
+	// Token is the platform token agentgateway sends after its exchange.
+	Token PlatformToken
+	// CAFile optionally names a PEM bundle trusted next to the system roots
+	// for the platform token issuer's key set.
+	CAFile string
+	// MaxBodyBytes caps an /a2a request body; a larger one is refused with
+	// 413 before it is decoded.
+	MaxBodyBytes int64
+	// MinTokenLifetime is the least lifetime the platform token must have
+	// left when a request runs with it: the agent runtime keeps it for the
+	// whole turn.
+	MinTokenLifetime time.Duration
+}
+
+// PlatformToken describes the token the A2A server accepts: an ID token of
+// the installation's identity provider that agentgateway's exchange issued.
+type PlatformToken struct {
+	// Issuer is the token's iss, exactly.
+	Issuer string
+	// JWKSURL is the issuer's key set.
+	JWKSURL string
+	// Audience is the client the token must be issued for.
+	Audience string
+	// AllowedClients are the only clients whose tokens are accepted (the
+	// token's azp, or its only aud): agentgateway's exchange client.
+	AllowedClients []string
+	// AllowPrivateIPJWKSHosts lists the hostnames whose key set URL may
+	// resolve to a private (RFC 1918, RFC 4193) address, such as an
+	// in-cluster identity provider. Every other host, and loopback and
+	// link-local addresses always, are refused (mcp-oauth's SSRF guard).
+	AllowPrivateIPJWKSHosts []string
+}
+
+// DefaultA2AServerMaxBodyBytes is the default /a2a request body cap, 2 MiB.
+const DefaultA2AServerMaxBodyBytes = 2 << 20
+
+// DefaultA2AServerMinTokenLifetime is the default least lifetime of the
+// platform token, the same as a Slack turn's (--obo-min-token-lifetime).
+const DefaultA2AServerMinTokenLifetime = 25 * time.Minute
+
+// CardIssuer is one identity provider the Agent Card declares as a security
+// scheme. agentgateway checks its tokens; the A2A server only names it.
+type CardIssuer struct {
+	// Name names the issuer's security scheme in the Agent Card.
+	Name string `yaml:"name"`
+	// Issuer is the issuer's identifier.
+	Issuer string `yaml:"issuer"`
+	// TokenURL is the issuer's token endpoint. Set, the Agent Card declares
+	// the issuer as an OAuth 2.0 client credentials scheme at it.
+	TokenURL string `yaml:"tokenUrl"`
+	// MetadataURL is the issuer's RFC 8414 authorization server metadata
+	// the OAuth 2.0 scheme names. It needs TokenURL.
+	MetadataURL string `yaml:"metadataUrl"`
+	// OpenIDConnectURL is the issuer's OpenID Connect discovery document.
+	// Without TokenURL the Agent Card declares the issuer as an OpenID
+	// Connect scheme at it; empty means Issuer +
+	// /.well-known/openid-configuration. It excludes TokenURL.
+	OpenIDConnectURL string `yaml:"openIdConnectUrl"`
+	// Audience is the client a token must be issued for.
+	Audience string `yaml:"audience"`
+}
+
+// ReadCardIssuers reads the YAML list of card issuers at path. Unknown fields
+// are refused.
+func ReadCardIssuers(path string) ([]CardIssuer, error) {
+	raw, err := os.ReadFile(path) //nolint:gosec // G304: the issuers file is operator configuration (a chart ConfigMap)
+	if err != nil {
+		return nil, fmt.Errorf("read the card issuers file: %w", err)
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(raw))
+	decoder.KnownFields(true)
+	var issuers []CardIssuer
+	if err := decoder.Decode(&issuers); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse the card issuers file %s: %w", path, err)
+	}
+	return issuers, nil
+}
+
+func (c A2AServerConfig) validate() error {
+	switch {
+	case c.PublicURL == "":
+		return fmt.Errorf("--a2a-server-enabled requires --a2a-server-public-url")
+	case c.MaxBodyBytes <= 0:
+		return fmt.Errorf("--a2a-server-max-body-bytes must be positive")
+	case c.MinTokenLifetime < time.Minute:
+		return fmt.Errorf("--a2a-server-min-token-lifetime must be at least 1m")
+	case len(c.Issuers) == 0:
+		return fmt.Errorf("--a2a-server-enabled requires --a2a-server-issuers-file with at least one issuer")
+	case c.Token.Issuer == "", c.Token.JWKSURL == "", c.Token.Audience == "", len(c.Token.AllowedClients) == 0:
+		return fmt.Errorf("--a2a-server-enabled requires --a2a-server-token-issuer, --a2a-server-token-jwks-url, --a2a-server-token-audience and --a2a-server-token-allowed-clients")
+	}
+	keySet, err := url.Parse(c.Token.JWKSURL)
+	if err != nil || keySet.Scheme != "https" || keySet.Host == "" || keySet.User != nil || keySet.Fragment != "" {
+		return fmt.Errorf("--a2a-server-token-jwks-url must be an absolute HTTPS URL without userinfo or fragment")
+	}
+	names := map[string]bool{}
+	issuers := map[string]bool{}
+	for i, issuer := range c.Issuers {
+		switch {
+		case issuer.Name == "", issuer.Issuer == "", issuer.Audience == "":
+			return fmt.Errorf("issuer %d: name, issuer and audience are required", i)
+		case names[issuer.Name]:
+			return fmt.Errorf("issuer %d: name %q is not unique", i, issuer.Name)
+		case issuers[issuer.Issuer]:
+			return fmt.Errorf("issuer %d: issuer %q is not unique", i, issuer.Issuer)
+		case issuer.MetadataURL != "" && issuer.TokenURL == "":
+			return fmt.Errorf("issuer %q: metadataUrl needs tokenUrl: the OAuth 2.0 scheme it belongs to is a client credentials flow", issuer.Name)
+		case issuer.OpenIDConnectURL != "" && issuer.TokenURL != "":
+			return fmt.Errorf("issuer %q: openIdConnectUrl and tokenUrl are exclusive: the card declares the issuer either as OpenID Connect or as OAuth 2.0", issuer.Name)
+		}
+		names[issuer.Name] = true
+		issuers[issuer.Issuer] = true
+	}
+	return nil
 }
 
 // DefaultSlashCommand is the slash command deploy/slack/manifest.yaml
@@ -327,6 +461,7 @@ type Config struct {
 	Slack      SlackConfig
 	A2A        A2AConfig
 	OBO        OBOConfig
+	A2AServer  A2AServerConfig
 	Reviews    ReviewsConfig
 	Refusals   RefusalsConfig
 	Workspaces WorkspacesConfig
@@ -368,6 +503,7 @@ func Defaults() Config {
 		BoltPath:      "/var/lib/klaus-gateway/routes.bolt",
 		Valkey:        ValkeyConfig{Timeout: 2 * time.Second},
 		ThreadTTL:     channels.DefaultThreadTTL,
+		A2AServer:     A2AServerConfig{MaxBodyBytes: DefaultA2AServerMaxBodyBytes, MinTokenLifetime: DefaultA2AServerMinTokenLifetime},
 		Slack: SlackConfig{
 			Enabled:             false,
 			Mode:                "events",
@@ -461,6 +597,23 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&cfg.OBO.StateKeyFile, "obo-state-key-file", cfg.OBO.StateKeyFile, "Path to the HMAC key file used to sign link state (required with --obo-enabled).")
 	fs.DurationVar(&cfg.OBO.MinTokenLifetime, "obo-min-token-lifetime", cfg.OBO.MinTokenLifetime, "Least remaining lifetime of the human token a turn is dispatched with; a cached token with less left is refreshed first, since the agent keeps it for the whole turn. Set it above the longest turn. 0 means 25m; values below 1m are raised to 1m.")
 	fs.BoolVar(&cfg.OBO.ConnectorsEnabled, "obo-connectors-enabled", cfg.OBO.ConnectorsEnabled, "Offer muster's grants in the Slack authorize modal (and Authorize all on Connect prompts). Requires --obo-enabled.")
+	fs.BoolVar(&cfg.A2AServer.Enabled, "a2a-server-enabled", cfg.A2AServer.Enabled, "Serve the A2A server at /a2a and its Agent Card. Requires --a2a-enabled and --obo-muster-url.")
+	fs.StringVar(&cfg.A2AServer.PublicURL, "a2a-server-public-url", cfg.A2AServer.PublicURL, "Public base URL of the gateway the Agent Card names.")
+	fs.StringVar(&cfg.A2AServer.IssuersFile, "a2a-server-issuers-file", cfg.A2AServer.IssuersFile, "YAML list of the issuers the Agent Card declares, each with its name, issuer, audience and optional tokenUrl, metadataUrl and openIdConnectUrl (docs/a2a-server.md). agentgateway checks their tokens.")
+	fs.StringVar(&cfg.A2AServer.Token.Issuer, "a2a-server-token-issuer", cfg.A2AServer.Token.Issuer, "Issuer of the platform token agentgateway sends after its exchange: the installation's identity provider.")
+	fs.StringVar(&cfg.A2AServer.Token.JWKSURL, "a2a-server-token-jwks-url", cfg.A2AServer.Token.JWKSURL, "HTTPS key set URL of the platform token's issuer.")
+	fs.StringVar(&cfg.A2AServer.Token.Audience, "a2a-server-token-audience", cfg.A2AServer.Token.Audience, "Client the platform token must be issued for.")
+	fs.Func("a2a-server-token-allowed-clients", "Comma-separated clients whose platform tokens are accepted (azp, or the only aud): agentgateway's exchange client.", func(v string) error {
+		cfg.A2AServer.Token.AllowedClients = splitCommaList(v)
+		return nil
+	})
+	fs.Func("a2a-server-token-allow-private-ip-jwks-hosts", "Comma-separated hostnames whose key set URL may resolve to a private address, such as an in-cluster identity provider.", func(v string) error {
+		cfg.A2AServer.Token.AllowPrivateIPJWKSHosts = splitCommaList(v)
+		return nil
+	})
+	fs.Int64Var(&cfg.A2AServer.MaxBodyBytes, "a2a-server-max-body-bytes", cfg.A2AServer.MaxBodyBytes, "Largest /a2a request body in bytes; a larger one is refused with 413 before it is decoded.")
+	fs.DurationVar(&cfg.A2AServer.MinTokenLifetime, "a2a-server-min-token-lifetime", cfg.A2AServer.MinTokenLifetime, "Least lifetime the platform token must have left when a request runs with it; the agent keeps it for the whole turn. The identity provider's token lifetime must be longer. At least 1m.")
+	fs.StringVar(&cfg.A2AServer.CAFile, "a2a-server-ca-file", cfg.A2AServer.CAFile, "PEM bundle trusted next to the system roots for the platform token issuer's key set.")
 	fs.BoolVar(&cfg.Reviews.Enabled, "reviews-enabled", cfg.Reviews.Enabled, "Enable the team-review endpoint (POST /reviews, POST /notices) for managers authenticated as a Kubernetes ServiceAccount. Requires --slack-enabled and --obo-enabled.")
 	fs.StringVar(&cfg.Reviews.Audience, "reviews-audience", cfg.Reviews.Audience, "Token audience the API server checks for the team-review endpoint (default klaus-gateway).")
 	fs.Func("reviews-allowed-callers", "Comma-separated ServiceAccounts (system:serviceaccount:<namespace>:<name>) that may post team reviews.", func(v string) error {
@@ -486,6 +639,13 @@ func Load(args []string) (Config, error) {
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
+	}
+	if cfg.A2AServer.IssuersFile != "" {
+		issuers, err := ReadCardIssuers(cfg.A2AServer.IssuersFile)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.A2AServer.Issuers = issuers
 	}
 
 	return cfg, nil
@@ -807,6 +967,17 @@ func (c Config) Validate() error {
 			}
 		default:
 			return fmt.Errorf("invalid --obo-store %q: must be one of memory, bolt, secret", c.OBO.Store)
+		}
+	}
+	if c.A2AServer.Enabled {
+		switch {
+		case !c.A2A.Enabled:
+			return fmt.Errorf("--a2a-server-enabled requires --a2a-enabled")
+		case c.OBO.MusterURL == "":
+			return fmt.Errorf("--a2a-server-enabled requires --obo-muster-url: Sessions are started through agent-manager")
+		}
+		if err := c.A2AServer.validate(); err != nil {
+			return err
 		}
 	}
 	if c.Reviews.Enabled {

@@ -368,7 +368,7 @@ func TestPostApprovalPrompt_EscapesMrkdwn(t *testing.T) {
 	defer srv.Close()
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
-	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", approvalCard(nil, "run <!channel> now?"), "U1")
+	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", "", approvalCard(nil, "run <!channel> now?"), "U1")
 	require.NoError(t, err)
 	raw, _ := body.Load().(string)
 	var payload struct {
@@ -474,7 +474,7 @@ func TestPostChoiceWidgetPrompt_EscapesQuestion(t *testing.T) {
 	defer srv.Close()
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
-	_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "notify <!here>?", []string{"yes", "no"}, false)
+	_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "", "notify <!here>?", []string{"yes", "no"}, false)
 	require.NoError(t, err)
 	raw, _ := body.Load().(string)
 	var payload struct {
@@ -534,7 +534,7 @@ func TestPostChoiceWidgetPrompt_SingleUsesRadioMultiUsesCheckbox(t *testing.T) {
 
 			client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
 			choices := []string{"alpha", "beta", "gamma"}
-			_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "pick", choices, tc.multiple)
+			_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "", "pick", choices, tc.multiple)
 			require.NoError(t, err)
 
 			p := decodeChoicePayload(t, body.Load().(string))
@@ -582,7 +582,7 @@ func TestPostChoiceFormPrompt_PerQuestionBlocks(t *testing.T) {
 		{Question: "Database?", Choices: []string{"PostgreSQL", "MySQL"}},
 		{Question: "Features?", Multiple: true, Choices: []string{"Auth", "Logging", "Caching"}},
 	}
-	_, err := client.postChoiceFormPrompt(t.Context(), "C1", "T1", "task-1", questions)
+	_, err := client.postChoiceFormPrompt(t.Context(), "C1", "T1", "task-1", "", questions)
 	require.NoError(t, err)
 
 	p := decodeChoicePayload(t, body.Load().(string))
@@ -634,7 +634,7 @@ func TestPostChoiceFormPrompt_FreeTextQuestionIsTextInput(t *testing.T) {
 		{Question: "Which do you like best?", Choices: []string{"Option A", "Option B"}},
 		{Question: "Anything else?"},
 	}
-	_, err := client.postChoiceFormPrompt(t.Context(), "C1", "T1", "task-1", questions)
+	_, err := client.postChoiceFormPrompt(t.Context(), "C1", "T1", "task-1", "", questions)
 	require.NoError(t, err)
 
 	var p struct {
@@ -679,7 +679,7 @@ func TestPostChoiceWidgetPrompt_TruncatesOversizedQuestion(t *testing.T) {
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
 	oversized := strings.Repeat("q", 5000)
-	_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", oversized, []string{"yes"}, false)
+	_, err := client.postChoiceWidgetPrompt(t.Context(), "C1", "T1", "task-1", "", oversized, []string{"yes"}, false)
 	require.NoError(t, err)
 
 	raw, _ := body.Load().(string)
@@ -705,7 +705,7 @@ func TestPostChoiceSectionPrompt_DoesNotTruncateLongChoice(t *testing.T) {
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
 	long := strings.Repeat("a", choiceLabelWidgetMax+50) // > 75 runes, < 3000
-	_, err := client.postChoiceSectionPrompt(t.Context(), "C1", "T1", "task-1", "pick", []string{long, "short"}, false)
+	_, err := client.postChoiceSectionPrompt(t.Context(), "C1", "T1", "task-1", "", "pick", []string{long, "short"}, false)
 	require.NoError(t, err)
 
 	p := decodeChoicePayload(t, body.Load().(string))
@@ -746,7 +746,7 @@ func TestPostApprovalPrompt_TruncatesOversizedSection(t *testing.T) {
 
 	client := &slackAPIClient{botToken: "t", baseURL: srv.URL}
 	oversized := strings.Repeat("日", 5000)
-	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", approvalCard(nil, oversized), "U1")
+	_, err := client.postApprovalPrompt(t.Context(), "C1", "T1", "task-1", "", approvalCard(nil, oversized), "U1")
 	require.NoError(t, err)
 
 	raw, _ := body.Load().(string)
@@ -822,7 +822,7 @@ func TestPostJSON_IdentityDoesNotMutateCallerBody(t *testing.T) {
 		"the caller's body map must stay unmodified")
 }
 
-// musterCallToolResult is a call_tool result as muster (≥ 5.36.0) returns it:
+// musterCallToolResult is a call_tool result as muster returns it:
 // the envelope, serialized into the result's leading text item, ending with
 // the tool muster dispatched.
 func musterCallToolResult(t *testing.T, dispatched map[string]any, innerText string) map[string]any {
@@ -856,6 +856,19 @@ func TestEffectiveToolName(t *testing.T) {
 				"isError": false, "content": []any{}, "tool": map[string]any{"name": "x_kubernetes_get", "server": "kubernetes"},
 			})},
 		}, "x_kubernetes_get"},
+		{"legacy result metadata ignored", &channels.ToolActivity{
+			Name: musterCallToolMetaTool, Response: map[string]any{
+				"_meta": map[string]any{"muster.giantswarm.io/tool": map[string]any{"name": "x_legacy_read"}},
+			},
+		}, musterCallToolMetaTool},
+		{"canonical metadata takes precedence", &channels.ToolActivity{
+			Name: musterCallToolMetaTool, Response: map[string]any{
+				"_meta": map[string]any{
+					musterDispatchedToolMetaKey: map[string]any{"name": "x_current_read"},
+					"muster.giantswarm.io/tool": map[string]any{"name": "x_legacy_read"},
+				},
+			},
+		}, "x_current_read"},
 		{"result _meta", &channels.ToolActivity{
 			Name: musterCallToolMetaTool, Response: map[string]any{
 				"content": []any{map[string]any{"type": "text", "text": "not json"}},
@@ -1385,7 +1398,7 @@ func captureToolLog(t *testing.T, deltas ...channels.OutboundDelta) []string {
 	close(ch)
 	require.NoError(t, w.run(t.Context(), ch))
 
-	entries, _ := a.toolLogSnapshot("T1")
+	entries, _ := a.toolLogSnapshot("C1", "T1")
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, callSectionText(e))
@@ -1517,12 +1530,12 @@ func TestNarration_AdvancesTheMessageNotTheAnswerLength(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	w := newBatchedWriterWithClient(&slackAPIClient{botToken: "t", baseURL: srv.URL}, "C1", "1.0", slog.Default())
-	var records []store.Delivered
-	w.onDelivered = func(_ context.Context, d store.Delivered) { records = append(records, d) }
+	var records []store.DeliveryProgress
+	w.onDeliveryProgress = func(_ context.Context, d store.DeliveryProgress) { records = append(records, d) }
 
 	w.renderNarration(narration)
 	require.NoError(t, w.flush(t.Context()))
-	require.Equal(t, store.Delivered{StreamTS: "msg-1", StreamLen: len(narration) + len(passageBreak)}, records[len(records)-1],
+	require.Equal(t, store.DeliveryProgress{StreamTS: "msg-1", StreamLen: len(narration) + len(passageBreak)}, records[len(records)-1],
 		"the narration and the break that ends it advance the open message, not the answer length")
 
 	w.queueAnswer(answer + " ")
@@ -1976,12 +1989,12 @@ func TestSessionTitle_SentOnTheOpeningTurn(t *testing.T) {
 // normalises to no title parks nothing, so Slack names that session itself.
 func TestSessionTitle_StoreAndTake(t *testing.T) {
 	a := &Adapter{}
-	a.storeSessionTitle("1.0", "")
-	require.Empty(t, a.takeSessionTitle("1.0"))
+	a.storeSessionTitle("", "1.0", "")
+	require.Empty(t, a.takeSessionTitle("", "1.0"))
 
-	a.storeSessionTitle("1.0", "why is the node down")
-	require.Equal(t, "why is the node down", a.takeSessionTitle("1.0"))
-	require.Empty(t, a.takeSessionTitle("1.0"), "a later turn in the thread takes nothing")
+	a.storeSessionTitle("", "1.0", "why is the node down")
+	require.Equal(t, "why is the node down", a.takeSessionTitle("", "1.0"))
+	require.Empty(t, a.takeSessionTitle("", "1.0"), "a later turn in the thread takes nothing")
 }
 
 // A title Slack will not take must not cost the turn its working indicator:
@@ -2403,7 +2416,7 @@ func TestStream_RecoversOnceThenReportsTheReplyCutShort(t *testing.T) {
 	ft.haltStream("msg-2")
 	w.queueAnswer("third ")
 	require.ErrorIs(t, w.flush(t.Context()), errStreamLost)
-	require.True(t, w.streamFailed)
+	require.ErrorIs(t, w.streamFailed, errStreamLost)
 	require.False(t, w.streamStopped, "the turn does not end quietly; the thread is told")
 
 	var rerr *renderError
@@ -2491,16 +2504,23 @@ func TestStream_CancelledDuringAnAppendSendsTheTextOnce(t *testing.T) {
 }
 
 // Slack refusing the stop costs the reply its last words, never the working
-// indicator: the session's exit status is a call of its own.
+// indicator: the session's exit status is a call of its own. A refusal another
+// attempt may fix is sent again; a permanent one is not.
 func TestStream_FailedFinalStopStillClearsTheIndicator(t *testing.T) {
-	ft := &fakeThread{failStop: "fatal_error"}
-	_, _, err := runSurfaceWriter(t, ft, "D1",
-		channels.OutboundDelta{Kind: channels.DeltaText, Content: "the answer "},
-		doneDelta(),
-	)
-	var rerr *renderError
-	require.ErrorAs(t, err, &rerr, "a stop Slack keeps refusing is a rendering failure")
-	require.Equal(t, []string{"processing", "active"}, ft.statuses(), "the indicator is cleared anyway")
+	for code, retried := range map[string]bool{"fatal_error": true, "channel_not_found": false} {
+		t.Run(code, func(t *testing.T) {
+			ft := &fakeThread{failStop: code}
+			_, _, err := runSurfaceWriter(t, ft, "D1",
+				channels.OutboundDelta{Kind: channels.DeltaText, Content: "the answer "},
+				doneDelta(),
+			)
+			var rerr *renderError
+			require.ErrorAs(t, err, &rerr, "a stop Slack keeps refusing is a rendering failure")
+			require.Equal(t, code, apiErrorCode(err), "the failure note names Slack's code")
+			require.Equal(t, retried, len(ft.stopStatuses()) > 1, "stops sent: %d", len(ft.stopStatuses()))
+			require.Equal(t, []string{"processing", "active"}, ft.statuses(), "the indicator is cleared anyway")
+		})
+	}
 }
 
 // A prompt the user approves resumes the turn over the same writer. The first
@@ -2606,8 +2626,8 @@ func TestCutPiece(t *testing.T) {
 func TestStream_OversizeAppendIsCutOnRawBytes(t *testing.T) {
 	ft := &fakeThread{}
 	w := streamWriter(t, ft, "D1")
-	var records []store.Delivered
-	w.onDelivered = func(_ context.Context, d store.Delivered) { records = append(records, d) }
+	var records []store.DeliveryProgress
+	w.onDeliveryProgress = func(_ context.Context, d store.DeliveryProgress) { records = append(records, d) }
 
 	// A fenced block spanning the cut: splitMarkdown would close and reopen it.
 	answer := "```yaml\n" + strings.Repeat("key: value\n", 1600) + "```\n"

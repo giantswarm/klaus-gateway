@@ -31,6 +31,7 @@ POST /channels/slack/commands      slash commands
 GET  /auth/slack/link
 GET  /auth/slack/callback
 GET  /auth/slack/client.json       the CIMD document the OAuth client_id points at
+GET  /auth/slack/return            muster's browser return after a URL elicitation (?prompt=<id>.<key>[&elicitationId=|&server=])
 
 # Team reviews (enabled by --reviews-enabled)
 POST /reviews
@@ -42,6 +43,15 @@ GET  /healthz
 GET  /readyz
 GET  /metrics
 ```
+
+The muster client preserves MCP's `requestState` unchanged and stores the server-assigned
+input-request identifier so the retry answers the same `inputRequests` entry. Persisted
+arguments retain JSON number precision. A URL elicitation's `accept` permits interaction;
+the retried call determines the outcome.
+
+| SDK integration | Upstream mechanism | Exit condition |
+| --- | --- | --- |
+| Distinct JSON-RPC IDs across calls and process restarts | `transport.StreamableHTTP.SendRequest` decorator assigning random IDs | Replace the decorator with a configurable SDK allocator after [mcp-go#1450](https://github.com/mark3labs/mcp-go/issues/1450) is released. |
 
 See [docs/api.md](api.md) for the team-review and admin surfaces, and
 [docs/channels-slack.md](channels-slack.md) for the Slack one.

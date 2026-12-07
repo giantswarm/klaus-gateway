@@ -7,6 +7,7 @@ import (
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 // sessionConnectSurfaces is where a Session start's Connect prompt put its
@@ -14,129 +15,116 @@ import (
 // waiting line everyone sees and the card in the person's DM, in a DM
 // conversation the latest card, a message of the conversation. A re-issued
 // prompt refreshes the line and the DM card in place, and the settled
-// consent rewrites them. Kept for pendingTTL, the lifetime of a parked
-// message: the link's own expiry only ends its click's continuation.
+// prompt outcome rewrites them. Kept in the thread's row for heldTTL, the lifetime
+// of a parked message, so whichever replica settles the prompt finds them:
+// the link's own expiry only ends its click's continuation.
 type sessionConnectSurfaces struct {
-	channel  string // the thread's channel
-	threadTS string
-	lineTS   string // the waiting line in the thread; "" when none was posted
-	dmed     bool   // the line says the DM holds the card
-	// cardChannel and cardTS address the card: the DM card of a channel
+	Channel  string `json:"channel"` // the thread's channel
+	ThreadTS string `json:"thread_ts"`
+	LineTS   string `json:"line_ts,omitempty"` // the waiting line in the thread; "" when none was posted
+	DMed     bool   `json:"dmed,omitempty"`    // the line says the DM holds the card
+	// CardChannel and CardTS address the card: the DM card of a channel
 	// prompt, or the latest message of a DM conversation; "" when none was
 	// posted.
-	cardChannel string
-	cardTS      string
-	// states are the completion states the prompts minted, each holding the
-	// message of its turn: dropped once the consent is settled, so a stale
-	// button runs no message twice.
-	states []string
-	// tool is the muster tool whose call the latest prompt's sign-in was
-	// asked for: a sign-in completed for the person on one thread's call of
-	// it is the one every other thread waiting on that tool waits for.
-	tool string
+	CardChannel string `json:"card_channel,omitempty"`
+	CardTS      string `json:"card_ts,omitempty"`
+	// PromptIDs are the prompts' IDs, each prompt holding the message of its
+	// turn: marked answered once the prompt is settled, so a stale button
+	// runs no message twice.
+	PromptIDs []string  `json:"prompt_ids,omitempty"`
+	StoredAt  time.Time `json:"stored_at"`
 }
 
-// lastState is the completion state of the latest prompt, "" when none was
+func (a *Adapter) lockSessionConnect(ctx context.Context, channelID, threadID string) (context.Context, context.CancelFunc, error) {
+	return a.lockPromptPresentation(ctx, "session-connect:"+slackThreadKey(channelID, threadID).String())
+}
+
+// latestPromptID is the id of the latest prompt, "" when none was
 // minted: every surface's link button carries it, so the person's click on any
 // of them continues the start.
-func (s sessionConnectSurfaces) lastState() string {
-	if len(s.states) == 0 {
+func (s sessionConnectSurfaces) latestPromptID() string {
+	if len(s.PromptIDs) == 0 {
 		return ""
 	}
-	return s.states[len(s.states)-1]
+	return s.PromptIDs[len(s.PromptIDs)-1]
 }
 
-func sessionConnectKey(slackUser, threadID string) string { return slackUser + "\x00" + threadID }
+// live reports whether s is younger than heldTTL.
+func (s sessionConnectSurfaces) live(now time.Time) bool {
+	return now.Sub(s.StoredAt) <= heldTTL
+}
 
-// sessionConnectFor returns the live surfaces of (slackUser, threadID).
-func (a *Adapter) sessionConnectFor(slackUser, threadID string) (sessionConnectSurfaces, bool) {
-	a.sessionConnectMu.Lock()
-	defer a.sessionConnectMu.Unlock()
-	entry, ok := a.sessionConnects[sessionConnectKey(slackUser, threadID)]
-	if !ok || !time.Now().Before(entry.expires) {
+// sessionConnectFor returns the live surfaces of (slackUser, threadID). A row
+// that cannot be read has none: the prompt then posts afresh.
+func (a *Adapter) sessionConnectFor(ctx context.Context, slackChannel, slackUser, threadID string) (sessionConnectSurfaces, bool) {
+	h, err := a.readHeld(ctx, slackChannel, threadID)
+	if err != nil {
+		a.Logger.Warn("slack: session connect surfaces unavailable", "thread", threadID, "error", err)
 		return sessionConnectSurfaces{}, false
 	}
-	return entry.value, true
+	s, ok := h.SessionConnects[slackUser]
+	if !ok || !s.live(time.Now()) {
+		return sessionConnectSurfaces{}, false
+	}
+	return s, true
 }
 
-// recordSessionConnect keeps the surfaces of (slackUser, threadID).
-func (a *Adapter) recordSessionConnect(slackUser, threadID string, s sessionConnectSurfaces) {
-	now := time.Now()
-	a.sessionConnectMu.Lock()
-	defer a.sessionConnectMu.Unlock()
-	if a.sessionConnects == nil {
-		a.sessionConnects = make(map[string]ttlEntry[sessionConnectSurfaces])
+// recordSessionConnect keeps the surfaces of (slackUser, threadID) in the
+// thread's row.
+func (a *Adapter) recordSessionConnect(ctx context.Context, slackChannel, slackUser, threadID string, s sessionConnectSurfaces) {
+	s.StoredAt = time.Now()
+	err := a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		if h.SessionConnects == nil {
+			h.SessionConnects = make(map[string]sessionConnectSurfaces)
+		}
+		h.SessionConnects[slackUser] = s
+		return true
+	})
+	if err != nil {
+		// The prompt is posted and its continuation stored: Done and the
+		// return still work. Only a later settlement cannot rewrite these
+		// surfaces, so the person is not asked to try again.
+		a.Logger.Warn("slack: session connect surfaces not kept", "thread", threadID, "error", err)
 	}
-	sweepExpired(a.sessionConnects, now)
-	a.sessionConnects[sessionConnectKey(slackUser, threadID)] = ttlEntry[sessionConnectSurfaces]{value: s, expires: now.Add(pendingTTL)}
 }
 
 // takeSessionConnect returns and forgets the surfaces of (slackUser,
-// threadID), so the settled consent rewrites them once and a later prompt in
-// the thread starts afresh.
-func (a *Adapter) takeSessionConnect(slackUser, threadID string) (sessionConnectSurfaces, bool) {
-	a.sessionConnectMu.Lock()
-	defer a.sessionConnectMu.Unlock()
-	entry, ok := a.sessionConnects[sessionConnectKey(slackUser, threadID)]
-	delete(a.sessionConnects, sessionConnectKey(slackUser, threadID))
-	if !ok || !time.Now().Before(entry.expires) {
+// threadID) in one write, so the settled prompt rewrites them once, on
+// whichever replica settles it, and a later prompt in the thread starts
+// afresh.
+func (a *Adapter) takeSessionConnect(ctx context.Context, slackChannel, slackUser, threadID string) (sessionConnectSurfaces, bool) {
+	var taken sessionConnectSurfaces
+	var ok bool
+	err := a.updateHeld(ctx, slackChannel, threadID, func(_ store.Entry, _ bool, h *heldState) bool {
+		taken, ok = sessionConnectSurfaces{}, false
+		s, found := h.SessionConnects[slackUser]
+		if !found {
+			return false
+		}
+		delete(h.SessionConnects, slackUser)
+		taken, ok = s, s.live(time.Now())
+		return true
+	})
+	if err != nil {
+		a.Logger.Warn("slack: session connect surfaces not taken", "thread", threadID, "error", err)
 		return sessionConnectSurfaces{}, false
 	}
-	return entry.value, true
+	return taken, ok
 }
 
-// takeOtherSessionConnects returns and forgets the live surfaces of every
-// thread but threadID where slackUser waits for a sign-in to tool.
-func (a *Adapter) takeOtherSessionConnects(slackUser, tool, threadID string) []sessionConnectSurfaces {
-	if tool == "" {
-		return nil
-	}
-	now := time.Now()
-	a.sessionConnectMu.Lock()
-	defer a.sessionConnectMu.Unlock()
-	var taken []sessionConnectSurfaces
-	for key, entry := range a.sessionConnects {
-		surfaces := entry.value
-		if surfaces.threadTS == threadID || surfaces.tool != tool || key != sessionConnectKey(slackUser, surfaces.threadTS) || !now.Before(entry.expires) {
-			continue
-		}
-		taken = append(taken, surfaces)
-		delete(a.sessionConnects, key)
-	}
-	return taken
-}
-
-// promptSessionConnect answers a Session start muster asked a sign-in for:
-// the person the start ran as is signed in, but a server the start goes
-// through waits for their one-time consent.
+// promptSessionConnect holds msg behind a URL elicitation for a Session start.
+// Open only navigates to the server's page; Done or the browser return requests
+// a retry. The saved SenderID is the raw Slack user, so replay can admit it again.
 //
-// msg is the message as admitted (the raw Slack user as Subject), the one a
-// replay admits again. When the start ran as the sender, the Connect prompt
-// goes to them with the message held behind it: their click on its link is
-// their consent, which accepts the sign-in (muster waits for it, then starts
-// the Session) and runs the held message as the thread's first turn. The hold
-// is the process's own, like every connector completion: after a restart the
-// click continues nothing and the person sends the message again.
+// The URL belongs to one person. Channel threads get a private ephemeral and
+// DM card plus a shared waiting line without the URL. DM conversations use
+// ordinary messages, which also render in Slack's assistant pane. Presentation
+// updates share a lock with settlement across replicas.
 //
-// Where the prompt goes follows the sign-in prompt (klaus-gateway#406). In a
-// DM conversation the card is a message of the conversation: one reader, and
-// only real messages render in the assistant pane; a later message gets a
-// card of its own under it, and the earlier card loses its button. In a
-// channel thread the link is the person's alone, so the card is ephemeral; an
-// ephemeral reaches only a Slack client that is open when it goes out and
-// shows nothing from the channel, so the same card also goes to the person's
-// DM, and a line everyone in the thread sees says whom it waits for and where
-// the button is. A re-issued prompt refreshes the DM card in place; the line
-// stays. Every surface's link button carries the latest completion state; the
-// ephemeral is rewritten through its click's response_url, the cards, real
-// messages, in place by settleSessionConnect.
-//
-// When the start ran as the thread's owner (asOwner: a collaborator's turn
-// that starts the owner's Session), the sign-in and its link are the owner's,
-// so the sender gets no link: a private note that names the owner, whose own
-// next message gets the prompt.
+// asOwner keeps an owner's URL from a collaborator whose turn needs that
+// owner's Session; the collaborator receives a note naming the owner instead.
 func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.InboundMessage, slackChannel, slackUser, owner string, asOwner bool, challenge *pkga2a.ConnectRequiredError) {
-	a.Logger.Info("slack: session start waits for the person's sign-in",
+	a.Logger.Info("slack: session start waits for the person at muster's link",
 		"record", "session_connect_required",
 		"agent", msg.AgentRef,
 		"slack_user", slackUser,
@@ -153,37 +141,49 @@ func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.Inbound
 		return
 	}
 	signIn := challenge.SignIn
-	surfaces, _ := a.sessionConnectFor(slackUser, msg.ThreadID)
-	surfaces.channel, surfaces.threadTS = slackChannel, msg.ThreadID
+	lockedCtx, release, err := a.lockSessionConnect(ctx, msg.ChannelID, msg.ThreadID)
+	if err != nil {
+		a.Logger.Warn("slack: session connect presentation unavailable", "thread", msg.ThreadID, "error", err)
+		a.tellPromptUnavailable(ctx, slackChannel, slackUser, msg.ThreadID)
+		return
+	}
+	defer release()
+	ctx = lockedCtx
+	surfaces, _ := a.sessionConnectFor(ctx, msg.ChannelID, slackUser, msg.ThreadID)
+	surfaces.Channel, surfaces.ThreadTS = slackChannel, msg.ThreadID
 	held := heldMessageOf(msg, slackChannel, time.Now())
-	stateID := a.mintConnectorCompletion(connectorCompletion{slackUser: slackUser, channel: slackChannel, threadTS: msg.ThreadID, signIn: signIn, held: &held})
-	surfaces.states = append(surfaces.states, stateID)
-	surfaces.tool = signIn.Tool()
-	text := signInPromptText(sessionConnectNote, signIn.Message, signIn.URL, sessionConnectTail)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: slackUser, channel: slackChannel, threadTS: msg.ThreadID, signIn: signIn, held: &held}, signIn.URL)
+	if err != nil {
+		a.Logger.Warn("slack: post session connect prompt failed", "thread", msg.ThreadID, "error", err)
+		a.tellPromptUnavailable(ctx, slackChannel, slackUser, msg.ThreadID)
+		return
+	}
+	surfaces.PromptIDs = append(surfaces.PromptIDs, promptID)
+	text := elicitationPromptText(signIn.Message, fmt.Sprintf(sessionConnectNote, elicitationAskedLead), link, sessionConnectTail)
 
 	if isDMChannelID(slackChannel) {
-		ts, err := client.postConnectPromptMessage(ctx, slackChannel, msg.ThreadID, text, signIn.URL, stateID)
+		ts, err := client.postConnectPromptMessage(ctx, slackChannel, msg.ThreadID, text, link, promptID)
 		if err != nil {
 			a.Logger.Warn("slack: post session connect prompt failed", "thread", msg.ThreadID, "error", err)
-			a.recordSessionConnect(slackUser, msg.ThreadID, surfaces)
+			a.recordSessionConnect(ctx, msg.ChannelID, slackUser, msg.ThreadID, surfaces)
 			return
 		}
 		// The earlier card loses its button only once the new one is there.
-		if surfaces.cardTS != "" {
-			if err := client.chatUpdate(ctx, surfaces.cardChannel, surfaces.cardTS, sessionConnectSupersededNote, []any{sectionBlock(sessionConnectSupersededNote)}); err != nil {
+		if surfaces.CardTS != "" {
+			if err := client.chatUpdate(ctx, surfaces.CardChannel, surfaces.CardTS, sessionConnectSupersededNote, []any{sectionBlock(sessionConnectSupersededNote)}); err != nil {
 				a.Logger.Warn("slack: retire earlier session connect card failed", "thread", msg.ThreadID, "error", err)
 			}
 		}
-		surfaces.cardChannel, surfaces.cardTS = slackChannel, ts
-		a.recordSessionConnect(slackUser, msg.ThreadID, surfaces)
+		surfaces.CardChannel, surfaces.CardTS = slackChannel, ts
+		a.recordSessionConnect(ctx, msg.ChannelID, slackUser, msg.ThreadID, surfaces)
 		return
 	}
 
 	origin := a.signInOrigin(ctx, client, slackChannel, msg.ThreadID)
-	dmed := a.sendSessionConnectDM(ctx, client, &surfaces, slackUser, origin, text, signIn.URL)
+	dmed := a.sendSessionConnectDM(ctx, client, &surfaces, slackUser, origin, text, link)
 	a.ensureSessionConnectLine(ctx, client, &surfaces, slackUser, dmed)
-	a.recordSessionConnect(slackUser, msg.ThreadID, surfaces)
-	if err := client.postConnectPrompt(ctx, slackChannel, msg.ThreadID, slackUser, text, signIn.URL, stateID); err != nil {
+	a.recordSessionConnect(ctx, msg.ChannelID, slackUser, msg.ThreadID, surfaces)
+	if err := client.postConnectPrompt(ctx, slackChannel, msg.ThreadID, slackUser, text, link, promptID); err != nil {
 		a.Logger.Warn("slack: post session connect prompt failed", "thread", msg.ThreadID, "error", err)
 	}
 }
@@ -195,20 +195,20 @@ func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.Inbound
 // refreshed is replaced. A failure costs only the DM: the ephemeral still
 // goes out, and the line does not point at a DM that is not there.
 func (a *Adapter) sendSessionConnectDM(ctx context.Context, client *slackAPIClient, s *sessionConnectSurfaces, slackUser, origin, text, link string) bool {
-	if s.cardTS != "" {
-		err := client.updateConnectPrompt(ctx, s.cardChannel, s.cardTS, origin, text, link, s.lastState())
+	if s.CardTS != "" {
+		err := client.updateConnectPrompt(ctx, s.CardChannel, s.CardTS, origin, text, link, s.latestPromptID())
 		if err == nil {
 			return true
 		}
-		a.Logger.Warn("slack: refresh session connect DM failed, posting a new one", "user", slackUser, "thread", s.threadTS, "error", err)
+		a.Logger.Warn("slack: refresh session connect DM failed, posting a new one", "user", slackUser, "thread", s.ThreadTS, "error", err)
 	}
-	channel, ts, err := client.postConnectPromptDM(ctx, slackUser, origin, text, link, s.lastState())
+	channel, ts, err := client.postConnectPromptDM(ctx, slackUser, origin, text, link, s.latestPromptID())
 	if err != nil {
-		a.Logger.Warn("slack: post session connect DM failed", "user", slackUser, "thread", s.threadTS, "error", err)
-		s.cardChannel, s.cardTS = "", ""
+		a.Logger.Warn("slack: post session connect DM failed", "user", slackUser, "thread", s.ThreadTS, "error", err)
+		s.CardChannel, s.CardTS = "", ""
 		return false
 	}
-	s.cardChannel, s.cardTS = channel, ts
+	s.CardChannel, s.CardTS = channel, ts
 	return true
 }
 
@@ -216,27 +216,27 @@ func (a *Adapter) sendSessionConnectDM(ctx context.Context, client *slackAPIClie
 // one there when whether the DM holds the card changed. The line carries no
 // link: that is the person's alone.
 func (a *Adapter) ensureSessionConnectLine(ctx context.Context, client *slackAPIClient, s *sessionConnectSurfaces, slackUser string, dmed bool) {
-	if s.lineTS != "" && s.dmed == dmed {
+	if s.LineTS != "" && s.DMed == dmed {
 		return
 	}
 	text := fmt.Sprintf(sessionConnectWaitingFormat, slackUser)
 	if dmed {
 		text += sessionConnectWaitingDMHint
 	}
-	if s.lineTS == "" {
-		ts, err := client.postContextMessage(ctx, s.channel, s.threadTS, text)
+	if s.LineTS == "" {
+		ts, err := client.postContextMessage(ctx, s.Channel, s.ThreadTS, text)
 		if err != nil {
-			a.Logger.Warn("slack: post session connect line failed", "thread", s.threadTS, "error", err)
+			a.Logger.Warn("slack: post session connect line failed", "thread", s.ThreadTS, "error", err)
 			return
 		}
-		s.lineTS, s.dmed = ts, dmed
+		s.LineTS, s.DMed = ts, dmed
 		return
 	}
-	if err := client.chatUpdate(ctx, s.channel, s.lineTS, text, []any{contextBlock(text)}); err != nil {
-		a.Logger.Warn("slack: rewrite session connect line failed", "thread", s.threadTS, "error", err)
+	if err := client.chatUpdate(ctx, s.Channel, s.LineTS, text, []any{contextBlock(text)}); err != nil {
+		a.Logger.Warn("slack: rewrite session connect line failed", "thread", s.ThreadTS, "error", err)
 		return
 	}
-	s.dmed = dmed
+	s.DMed = dmed
 }
 
 // sessionConnectOutcome is how a Session start's sign-in prompt settled.
@@ -259,44 +259,12 @@ const (
 // not, the card to the outcome. Called by the continuation of the prompt's
 // own click, which then runs the held message, by its Not now, and by the
 // person's next turn in the thread that starts its Session, however they
-// signed in (another muster client, another thread's prompt for another
-// tool), when the held message stays unsent and the card must not say
-// otherwise. The prompts' completion states go with the
-// surfaces, so a stale button runs no held message after the fact. The
-// ephemeral is replaced through its click's response_url by the continuation.
-func (a *Adapter) settleSessionConnect(ctx context.Context, slackUser, threadID string, outcome sessionConnectOutcome) {
-	s, ok := a.takeSessionConnect(slackUser, threadID)
-	if !ok {
-		return
-	}
-	a.dropConnectorCompletions(s.states)
-	a.rewriteSessionConnect(ctx, slackUser, s, outcome)
-}
-
-// settleOtherSessionConnects settles, once slackUser signed in through the
-// prompt of threadID, every other thread where they wait for a sign-in to the
-// same tool: the sign-in is the person's, not the thread's. A thread's held
-// message, the one of its latest prompt, runs as the person in that thread;
-// a thread whose held message expired gets the confirmation alone, and one
-// whose own click already continues it is only rewritten.
-func (a *Adapter) settleOtherSessionConnects(ctx context.Context, slackUser, tool, threadID string) {
-	for _, s := range a.takeOtherSessionConnects(slackUser, tool, threadID) {
-		held, continuing := a.takeHeldStart(s.states)
-		outcome := sessionConnectSignedIn
-		if held != nil || continuing {
-			outcome = sessionConnectDelivered
-		}
-		a.rewriteSessionConnect(ctx, slackUser, s, outcome)
-		if held != nil {
-			threadTS := s.threadTS
-			a.background(func(ctx context.Context) { a.runHeldMessage(ctx, slackUser, threadTS, held) })
-		}
-	}
-}
-
-// rewriteSessionConnect rewrites the line and the card of s to outcome.
-func (a *Adapter) rewriteSessionConnect(ctx context.Context, slackUser string, s sessionConnectSurfaces, outcome sessionConnectOutcome) {
-	client := a.apiClient()
+// signed in (another thread's prompt, another muster client), when the held
+// message stays unsent and the card must not say otherwise. The prompts'
+// prompts are marked answered with the surfaces, so a stale button runs no held
+// message after the fact. The ephemeral is replaced through its click's
+// response_url by the continuation.
+func (a *Adapter) settleSessionConnect(ctx context.Context, slackChannel, slackUser, threadID string, outcome sessionConnectOutcome) {
 	line, card := sessionConnectConnectedFormat, sessionConnectCardConnected
 	switch outcome {
 	case sessionConnectDelivered:
@@ -304,16 +272,34 @@ func (a *Adapter) rewriteSessionConnect(ctx context.Context, slackUser string, s
 	case sessionConnectDeclined:
 		line, card = sessionConnectDeclinedFormat, connectorDeclinedNotice
 	}
-	if s.lineTS != "" {
-		text := fmt.Sprintf(line, slackUser)
-		if err := client.chatUpdate(ctx, s.channel, s.lineTS, text, []any{contextBlock(text)}); err != nil {
-			a.Logger.Warn("slack: rewrite session connect line after sign-in failed", "thread", s.threadTS, "error", err)
+	a.settleSessionConnectAs(ctx, slackChannel, slackUser, threadID, fmt.Sprintf(line, slackUser), card)
+}
+
+// settleSessionConnectAs is settleSessionConnect with the line and the card
+// rewritten to line and card.
+func (a *Adapter) settleSessionConnectAs(ctx context.Context, slackChannel, slackUser, threadID, line, card string) {
+	ctx, release, err := a.lockSessionConnect(ctx, slackChannel, threadID)
+	if err != nil {
+		a.Logger.Warn("slack: session connect settlement unavailable", "thread", threadID, "error", err)
+		return
+	}
+	defer release()
+	s, ok := a.takeSessionConnect(ctx, slackChannel, slackUser, threadID)
+	if !ok {
+		return
+	}
+	a.invalidatePrompts(ctx, s.PromptIDs)
+	client := a.apiClient()
+	if s.LineTS != "" {
+		text := line
+		if err := client.chatUpdate(ctx, s.Channel, s.LineTS, text, []any{contextBlock(text)}); err != nil {
+			a.Logger.Warn("slack: rewrite session connect line failed", "thread", s.ThreadTS, "error", err)
 		}
 	}
-	if s.cardTS != "" {
+	if s.CardTS != "" {
 		text := card
-		if err := client.chatUpdate(ctx, s.cardChannel, s.cardTS, text, []any{sectionBlock(text)}); err != nil {
-			a.Logger.Warn("slack: rewrite session connect card after sign-in failed", "thread", s.threadTS, "error", err)
+		if err := client.chatUpdate(ctx, s.CardChannel, s.CardTS, text, []any{sectionBlock(text)}); err != nil {
+			a.Logger.Warn("slack: rewrite session connect card failed", "thread", s.ThreadTS, "error", err)
 		}
 	}
 }
@@ -321,7 +307,7 @@ func (a *Adapter) rewriteSessionConnect(ctx context.Context, slackUser string, s
 // postConnectPromptMessage posts a Connect prompt as a message of the
 // conversation, in threadID when set, and returns its ts.
 func (c *slackAPIClient) postConnectPromptMessage(ctx context.Context, channel, threadID, text, link, connectValue string) (string, error) {
-	return c.postBlocks(ctx, channel, threadID, text, connectPromptBlocks(text, signInButtonLabel, link, connectValue, true, c.authorizeAll))
+	return c.postBlocks(ctx, channel, threadID, text, connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, connectValue, true, c.authorizeAll))
 }
 
 // postConnectPromptDM posts a Connect prompt's card to user's DM, led by
@@ -329,7 +315,7 @@ func (c *slackAPIClient) postConnectPromptMessage(ctx context.Context, channel, 
 // ephemeral went out. The DM is addressed by user ID, so the D… conversation
 // Slack put it in comes back with its ts for the rewrites.
 func (c *slackAPIClient) postConnectPromptDM(ctx context.Context, user, origin, text, link, connectValue string) (channel, ts string, err error) {
-	blocks := append([]any{contextBlock(origin)}, connectPromptBlocks(text, signInButtonLabel, link, connectValue, true, c.authorizeAll)...)
+	blocks := append([]any{contextBlock(origin)}, connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, connectValue, true, c.authorizeAll)...)
 	resp, err := c.postJSONResponse(ctx, methodChatPostMessage, map[string]any{paramChannel: user, paramText: text, paramBlocks: blocks})
 	if err != nil {
 		return "", "", err
@@ -343,7 +329,7 @@ func (c *slackAPIClient) postConnectPromptDM(ctx context.Context, user, origin, 
 // updateConnectPrompt rewrites the Connect card at (channel, ts) to a fresh
 // button, led by origin when there is one.
 func (c *slackAPIClient) updateConnectPrompt(ctx context.Context, channel, ts, origin, text, link, connectValue string) error {
-	blocks := connectPromptBlocks(text, signInButtonLabel, link, connectValue, true, c.authorizeAll)
+	blocks := connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, connectValue, true, c.authorizeAll)
 	if origin != "" {
 		blocks = append([]any{contextBlock(origin)}, blocks...)
 	}

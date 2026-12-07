@@ -39,9 +39,17 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{/* obo.boltVolume renders "true" when the bolt link store lives on a
      PersistentVolumeClaim mounted into the pod: the bolt backend on a durable
      volume, or the Secret backend still reading that volume for the import.
-     A mounted ReadWriteOnce claim is what forces the Recreate strategy. */}}
+     A mounted ReadWriteOnce claim needs the Recreate strategy. */}}
 {{- define "obo.boltVolume" -}}
 {{- if and .Values.obo.enabled .Values.obo.storePath .Values.obo.persistence.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{/* slack.sharedState renders "true" when every pod reads and writes the same
+     Slack state: the routing store is Valkey and the OBO link store is the
+     Secret backend. A pod may then act on a turn another pod started, which
+     several Slack replicas and a rolling update both need. */}}
+{{- define "slack.sharedState" -}}
+{{- if and (eq .Values.routing.store "valkey") (include "obo.secretStore" .) -}}true{{- end -}}
 {{- end -}}
 
 {{/* obo.storeVolume renders "true" when a volume is mounted at the bolt path at

@@ -1,16 +1,22 @@
 package slack_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"iter"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
 // Usage recorded across a human-approval pause covers the whole turn: the
@@ -41,6 +47,7 @@ func TestUsage_CarriesAcrossApprovalPause(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.streamedText(), "deleted")
 	}, flowWait, 50*time.Millisecond, "approved turn completes")
+	waitThreadIdle(t, a, "800.000")
 
 	sendEvent(t, srv, dmThreadEvent("U1", "usage", "802.000", "800.000"))
 	require.Eventually(t, func() bool {
@@ -55,7 +62,7 @@ func TestUsage_CarriesAcrossApprovalPause(t *testing.T) {
 
 // A resume that fails before its stream starts re-stores the pending task, so
 // the paused A2A task is not stranded and a retry still resumes it.
-func TestTypedResume_FailureKeepsPendingTask(t *testing.T) {
+func TestTypedResume_FailureKeepsInterruptedTask(t *testing.T) {
 	fake := newFakeSlackAPI()
 	var mu sync.Mutex
 	var dispatched []channels.InboundMessage
@@ -125,7 +132,7 @@ func TestTypedResume_FailureKeepsPendingTask(t *testing.T) {
 // task: the buffered prose may be gone, but a later typed reply still resumes
 // the task instead of starting a fresh one (which would leave the paused task
 // dangling with an open tool call).
-func TestPromptFlushFailure_KeepsPendingTask(t *testing.T) {
+func TestPromptFlushFailure_KeepsInterruptedTask(t *testing.T) {
 	fake := newFakeSlackAPI()
 	fake.setFail("reactions.add", "missing_scope") // no reaction to clear at the handoff
 	fake.setFail(pathStartStream, "fatal_error")
@@ -244,7 +251,7 @@ func TestStop_CancelClearsWorkingReactionSilently(t *testing.T) {
 // become a decision (empty text would silently reject a generic prompt or
 // blank-approve an ask_user one): the task stays pending, the user is asked
 // for a text reply, and a later typed approval still resumes the original task.
-func TestAttachmentOnlyReply_LeavesPendingTaskAndAsksForText(t *testing.T) {
+func TestAttachmentOnlyReply_LeavesInterruptedTaskAndAsksForText(t *testing.T) {
 	fake := newFakeSlackAPI()
 	var mu sync.Mutex
 	var dispatched []channels.InboundMessage
@@ -345,28 +352,93 @@ func TestDecisionReplyWithAttachment_PostsNotForwardedNote(t *testing.T) {
 
 // A bare "stop" while a turn runs is the natural reply in a thread the bot
 // answers in without a mention; it interrupts the turn like /stop instead of
-// being bounced with the busy notice.
+// waiting behind it, and the message queued behind the turn runs next.
 func TestStop_BareWordDuringTurnInterrupts(t *testing.T) {
 	fake := newFakeSlackAPI()
 	hold := make(chan struct{})
 	defer close(hold)
-	gw := &stubGateway{hold: hold}
+	gw, dispatched := capturingGateway()
+	gw.deltas, gw.hold = nil, hold
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL)
 
 	gw.openConversation(t, "D1", "700.000", "U1", "test-agent")
 	sendEvent(t, srv, dmEvent("U1", "long task", "700.000"))
 	fake.waitForPath(t, "reactions.add", 1)
 	waitTurnStreaming(t, fake)
+	sendEvent(t, srv, dmThreadEvent("U1", "and the nodes?", "701.000", "700.000"))
 
-	sendEvent(t, srv, dmThreadEvent("U1", "Stop.", "701.000", "700.000"))
+	sendEvent(t, srv, dmThreadEvent("U1", "Stop.", "702.000", "700.000"))
 	require.Eventually(t, func() bool {
 		return strings.Contains(allText(fake.pathCalls("chat.postMessage")), "Stopped")
 	}, flowWait, 50*time.Millisecond, "a bare stop replies like /stop")
 	fake.waitForPath(t, "reactions.remove", 1)
+	require.Eventually(t, func() bool { return gw.dispatchCount() == 2 }, flowWait, 20*time.Millisecond,
+		"the queued message runs once the stopped turn ends")
 
 	require.NotContains(t, allText(fake.pathCalls("chat.postMessage")), "Still answering",
 		"a bare stop is not bounced as busy")
-	require.Equal(t, 1, gw.dispatchCount(), "a bare stop never reaches the agent as a turn")
+	require.Eventually(t, func() bool { return len(gw.sendCauseList()) > 0 }, flowWait, 20*time.Millisecond)
+	require.ErrorIs(t, gw.sendCauseList()[0], context.Canceled, "the stop cancelled the running turn")
+	require.Equal(t, "and the nodes?", dispatched()[1].Text, "a bare stop never reaches the agent as a turn")
+}
+
+// queueBehindPrompt opens DM thread 900.000 on a turn that writes, waits while
+// n messages are queued behind it, then pauses on an approval card.
+func queueBehindPrompt(t *testing.T, n int) (*fakeSlackAPI, *stubGateway, func() []channels.InboundMessage, *httptest.Server) {
+	t.Helper()
+	fake := newFakeSlackAPI()
+	hold := make(chan struct{})
+	gw, dispatched := capturingGateway()
+	gw.deltas, gw.hold, gw.afterHold = []channels.OutboundDelta{{Content: "checking"}}, hold, []channels.OutboundDelta{approvalDelta()}
+	a, srv := newEventsAdapter(t, gw, fake.server(t).URL)
+	gw.openConversation(t, "D1", "900.000", "U1", "test-agent")
+	sendEvent(t, srv, dmEvent("U1", "clean up", "900.000"))
+	require.Eventually(t, func() bool { return gw.dispatchCount() == 1 }, flowWait, 20*time.Millisecond)
+	for i := 1; i <= n; i++ {
+		sendEvent(t, srv, dmThreadEvent("U1", fmt.Sprintf("q%d", i), fmt.Sprintf("900.%03d", i), "900.000"))
+	}
+	close(hold)
+	require.Eventually(t, func() bool {
+		return strings.Contains(allText(fake.pathCalls("chat.postMessage")), "Approval required")
+	}, flowWait, 20*time.Millisecond, "the turn pauses on its approval card")
+	waitThreadIdle(t, a, "900.000")
+	require.Never(t, func() bool { return gw.dispatchCount() > 1 }, 300*time.Millisecond, 20*time.Millisecond,
+		"a message written before the card is not its answer")
+	return fake, gw, dispatched, srv
+}
+
+// A message written while a turn runs does not answer the approval card the
+// turn then pauses on: its sender never saw the card. It waits until the card
+// is answered, here by a click, and runs after the turn the click resumes.
+func TestQueue_MessageWaitsBehindAPromptItPredates(t *testing.T) {
+	fake, gw, dispatched, srv := queueBehindPrompt(t, 1)
+
+	clickPosted(t, srv, fake, "hitl_approve", "900.000")
+	require.Eventually(t, func() bool { return gw.dispatchCount() == 3 }, flowWait, 20*time.Millisecond,
+		"the queued message runs after the resumed turn")
+	got := dispatched()
+	require.Equal(t, "task-1", got[1].TaskID, "the click resumes the paused task")
+	require.Equal(t, "q1", got[2].Text)
+	require.Nil(t, got[2].Decision, "the queued message runs as a message of its own")
+}
+
+// A typed answer to the card runs first, also with the queue full: the
+// messages written before the card wait for the turn the answer resumes, then
+// run in order.
+func TestQueue_TypedAnswerRunsFirstWithTheQueueFull(t *testing.T) {
+	fake, gw, dispatched, srv := queueBehindPrompt(t, 5)
+
+	sendEvent(t, srv, dmThreadEvent("U1", "approve", "900.010", "900.000"))
+	require.Eventually(t, func() bool { return gw.dispatchCount() == 7 }, flowWait, 20*time.Millisecond)
+	got := dispatched()
+	require.Equal(t, "task-1", got[1].TaskID, "the typed answer resumes the paused task")
+	require.NotNil(t, got[1].Decision)
+	var texts []string
+	for _, m := range got[2:] {
+		texts = append(texts, m.Text)
+	}
+	require.Equal(t, []string{"q1", "q2", "q3", "q4", "q5"}, texts)
+	require.False(t, ephemeralTo(fake, "U1", "was not queued"), "the answer is not refused")
 }
 
 // A bare "stop" in a thread with no running turn keeps today's behaviour: it
@@ -518,4 +590,111 @@ func TestStreamedReply_StreamLostTwiceReportsTheReplyCutShort(t *testing.T) {
 	}
 	require.Equal(t, []string{"processing", "active"}, statuses,
 		"no stop carried the exit status, so the turn's own call clears the indicator")
+}
+
+// The answer cutKagent's task writes, and the task: its stream breaks after
+// the opening.
+const cutOpening, cutRest = "The cluster has ", "7 nodes, all Ready."
+
+var cutTask = a2apkg.TaskInfo{TaskID: "task-1", ContextID: "ctx-1"}
+
+// cutKagent is a kagent controller whose turn stream breaks after the opening
+// of the answer while the task goes on: a read finds the task working until a
+// resubscription has played the rest of it, which ends the task as ended.
+type cutKagent struct {
+	*ownedKagent
+	ended *a2apkg.Task
+	over  bool // under mu
+}
+
+func newCutKagent(ended *a2apkg.Task) *cutKagent {
+	return &cutKagent{ownedKagent: &ownedKagent{owners: map[string]string{}, shares: map[string]string{}}, ended: ended}
+}
+
+func cutWorking() *a2apkg.Task {
+	return &a2apkg.Task{ID: cutTask.TaskID, ContextID: cutTask.ContextID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateWorking}}
+}
+
+func (k *cutKagent) Stream(context.Context, string, *a2apkg.Message) iter.Seq2[a2apkg.Event, error] {
+	return func(yield func(a2apkg.Event, error) bool) {
+		submitted := &a2apkg.Task{ID: cutTask.TaskID, ContextID: cutTask.ContextID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateSubmitted}}
+		if yield(submitted, nil) && yield(a2apkg.NewArtifactUpdateEvent(cutTask, "a1", a2apkg.NewTextPart(cutOpening)), nil) {
+			yield(nil, errors.New("rpc error: code = Unavailable desc = read: connection reset by peer"))
+		}
+	}
+}
+
+func (k *cutKagent) GetTask(context.Context, a2apkg.TaskID) (*a2apkg.Task, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.over {
+		return k.ended, nil
+	}
+	return cutWorking(), nil
+}
+
+func (k *cutKagent) Subscribe(context.Context, a2apkg.TaskID) iter.Seq2[a2apkg.Event, error] {
+	return func(yield func(a2apkg.Event, error) bool) {
+		if !yield(cutWorking(), nil) || !yield(a2apkg.NewArtifactUpdateEvent(cutTask, "a1", a2apkg.NewTextPart(cutRest)), nil) {
+			return
+		}
+		k.mu.Lock()
+		k.over = true
+		k.mu.Unlock()
+		yield(a2apkg.NewStatusUpdateEvent(cutTask, k.ended.Status.State, k.ended.Status.Message), nil)
+	}
+}
+
+// A turn whose A2A stream breaks after the opening of the answer, while its
+// task goes on at kagent, is not cut short: the task is picked up again and
+// the rest of the answer lands in the same streamed message, once, with no
+// failure note. A task that then fails gets the failure note, once.
+func TestStreamedReply_BrokenA2AStreamFinishesTheReply(t *testing.T) {
+	cases := map[string]struct {
+		ended    *a2apkg.Task
+		reaction string
+		answer   string
+		note     string // the failure note, "" for none
+	}{
+		"the task completes": {
+			ended: &a2apkg.Task{
+				ID: cutTask.TaskID, ContextID: cutTask.ContextID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
+				Artifacts: []*a2apkg.Artifact{{ID: "a1", Parts: a2apkg.ContentParts{a2apkg.NewTextPart(cutOpening + cutRest)}}},
+			},
+			reaction: "white_check_mark", answer: cutOpening + cutRest,
+		},
+		"the task fails": {
+			ended: &a2apkg.Task{ID: cutTask.TaskID, ContextID: cutTask.ContextID, Status: a2apkg.TaskStatus{
+				State:   a2apkg.TaskStateFailed,
+				Message: a2apkg.NewMessage(a2apkg.MessageRoleAgent, a2apkg.NewTextPart(`anthropic API error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)),
+			}},
+			reaction: "x", answer: cutOpening, note: "The turn ended with a model error before the agent finished.",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeSlackAPI()
+			routes := memory.New()
+			t.Cleanup(func() { _ = routes.Close() })
+			facade := &channels.Facade{Agent: newCutKagent(tc.ended), Routes: routes, ThreadTTL: channels.DefaultThreadTTL}
+			a, srv := newEventsAdapter(t, facade, fake.server(t).URL)
+
+			openConversationIn(t, facade, "D1", "940.000", "U1", "test-agent")
+			sendEvent(t, srv, dmEvent("U1", "how many nodes?", "940.000"))
+			require.Eventually(t, func() bool {
+				return slices.Contains(fake.reactionNames("reactions.add"), tc.reaction)
+			}, flowWait, 20*time.Millisecond, "the turn ends")
+			waitThreadIdle(t, a, "940.000")
+
+			require.Equal(t, tc.answer, fake.streamedText(), "the answer lands once")
+			require.Len(t, fake.pathCalls(pathStartStream), 1, "in one streamed message")
+			posted := fake.pathCalls("chat.postMessage")
+			if tc.note == "" {
+				require.Zero(t, callsCarrying(posted, "The turn ended with"), "no failure note")
+				return
+			}
+			require.Equal(t, 1, callsCarrying(posted, "The turn ended with"), "one failure note")
+			require.Contains(t, allText(posted), tc.note)
+		})
+	}
 }

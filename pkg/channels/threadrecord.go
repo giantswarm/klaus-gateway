@@ -58,12 +58,15 @@ func (f *Facade) liveEntry(e store.Entry, ok bool) (store.Entry, bool) {
 
 // reopen empties a closed row in place and reports it to the writer as not
 // found, so a write starts the thread over — new initiator, no grants, no
-// binding — exactly as on a thread the store has forgotten.
+// binding — as on a thread the store has forgotten. Only the request
+// generations stay: the controller can keep the request ids they step past
+// for longer than a conversation lasts, so they go when the store drops the
+// row.
 func (f *Facade) reopen(e *store.Entry, found bool, now time.Time) bool {
 	if !found || !f.threadClosed(*e, now) {
 		return found
 	}
-	*e = store.Entry{}
+	*e = store.Entry{RequestGenerations: e.RequestGenerations}
 	return false
 }
 
@@ -115,7 +118,7 @@ func (f *Facade) ThreadRecord(ctx context.Context, channel, channelID, threadID 
 }
 
 // UpdateThreadRecord applies mutate to the thread's row through the store's
-// per-key serialisation and, when mutate reports a change, stamps LastSeen =
+// per-key update and, when mutate reports a change, stamps LastSeen =
 // now, CreatedAt when unset and the facade's storeTTL: every handled message
 // slides the thread's lifetime and brings the row to the configured one. A
 // row whose conversation has ended is handed to mutate empty and as not

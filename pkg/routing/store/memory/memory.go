@@ -17,10 +17,12 @@ const EvictionInterval = time.Minute
 
 // Store is a concurrency-safe in-memory routing store with TTL eviction.
 type Store struct {
-	mu      sync.RWMutex
-	data    map[string]store.Entry
-	reviews map[string]store.Review
-	now     func() time.Time
+	mu                 sync.RWMutex
+	data               map[string]store.Entry
+	reviews            map[string]store.Review
+	dedup              map[string]store.DedupRecord
+	elicitationPrompts map[string]store.ElicitationPromptRecord
+	now                func() time.Time
 
 	evictOnce sync.Once
 	stopEvict chan struct{}
@@ -30,11 +32,13 @@ type Store struct {
 // New returns an empty Store.
 func New() *Store {
 	return &Store{
-		data:      make(map[string]store.Entry),
-		reviews:   make(map[string]store.Review),
-		now:       time.Now,
-		stopEvict: make(chan struct{}),
-		evictDone: make(chan struct{}),
+		data:               make(map[string]store.Entry),
+		reviews:            make(map[string]store.Review),
+		dedup:              make(map[string]store.DedupRecord),
+		elicitationPrompts: make(map[string]store.ElicitationPromptRecord),
+		now:                time.Now,
+		stopEvict:          make(chan struct{}),
+		evictDone:          make(chan struct{}),
 	}
 }
 
@@ -136,6 +140,47 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 	return true, nil
 }
 
+// UpdateDedup atomically updates a delivery record, deleting expired records.
+func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	updateExpiring(s, s.dedup, key, mutate)
+	return nil
+}
+
+// UpdateElicitationPrompt atomically updates an elicitation prompt record, deleting expired records.
+func (s *Store) UpdateElicitationPrompt(_ context.Context, id string, mutate func(p *store.ElicitationPromptRecord, found bool) bool) error {
+	updateExpiring(s, s.elicitationPrompts, id, mutate)
+	return nil
+}
+
+// expiring is a record that ends at a time of its own.
+type expiring interface {
+	Expired(now time.Time) bool
+}
+
+// updateExpiring is UpdateDedup and UpdateElicitationPrompt on records, one of the
+// store's maps of records that expire.
+func updateExpiring[R expiring](s *Store, records map[string]R, key string, mutate func(r *R, found bool) bool) {
+	s.mu.Lock()
+	now := s.now()
+	r, found := records[key]
+	if found && r.Expired(now) {
+		var zero R
+		r, found = zero, false
+	}
+	changed := mutate(&r, found)
+	if changed {
+		if r.Expired(now) {
+			delete(records, key)
+		} else {
+			records[key] = r
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		s.evictOnce.Do(s.startEvict)
+	}
+}
+
 // Close stops the eviction goroutine and releases resources.
 func (s *Store) Close() error {
 	select {
@@ -181,6 +226,16 @@ func (s *Store) evict() {
 	for id, r := range s.reviews {
 		if r.Expired(now) {
 			delete(s.reviews, id)
+		}
+	}
+	evictExpired(s.dedup, now)
+	evictExpired(s.elicitationPrompts, now)
+}
+
+func evictExpired[R expiring](records map[string]R, now time.Time) {
+	for key, r := range records {
+		if r.Expired(now) {
+			delete(records, key)
 		}
 	}
 }

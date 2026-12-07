@@ -77,13 +77,13 @@ const (
 	decisionWithdrawnNotice  = "This decision was withdrawn."
 	decisionPendingNotice    = "<@%s>'s answer is being submitted right now."
 
-	decisionStatusConnecting      = "<@%s> is signing in to answer as themselves."
-	decisionStatusRefused         = "<@%s>'s answer was not accepted: %s"
-	decisionStatusFailed          = "<@%s>'s answer could not be submitted; try again in a moment."
-	decisionStatusStillChallenged = "<@%s> did not finish signing in in time; try again in a moment."
+	decisionStatusConnecting = "<@%s> is finishing a step at muster to answer as themselves."
+	decisionStatusRefused    = "<@%s>'s answer was not accepted: %s"
+	decisionStatusFailed     = "<@%s>'s answer could not be submitted; try again in a moment."
+	decisionStatusStillAsked = "<@%s> is not done at muster's link yet; their answer waits for it."
 
-	decisionConnectNotice = "To answer as yourself, *muster* asks you to sign in once:"
-	decisionConnectTail   = "Open it with *Sign in*: your answer is submitted once you're signed in."
+	decisionConnectNotice = "%s before your answer goes through."
+	decisionConnectTail   = "Open it, then choose *Done*: your answer is submitted."
 )
 
 // decisionAnswer is what a person answered: an option (1-based, 0 for none)
@@ -456,38 +456,40 @@ func (a *Adapter) handleDecisionAnswerSubmission(ctx context.Context, payload in
 
 // answerDecisionReply takes a reply in a decision's thread as the replier's
 // answer in their own words, relays a reply in a conversation's thread to its
-// agent, and reports whether it did either. Only a reply under a
+// agent, and reports whether it does either. The record is read now, before
+// Slack is answered; the answer or the relay is returned to run after (nil
+// when there is nothing to do). Only a reply under a
 // message of the bot's own is looked up, so every other message costs no
 // store read here; the app_mention twin of a reply that mentions the bot is
 // consumed with it.
-func (a *Adapter) answerDecisionReply(ctx context.Context, inner slackInnerEvent) bool {
+func (a *Adapter) answerDecisionReply(ctx context.Context, inner slackInnerEvent, dedup *inboundDedup) (func(context.Context), bool, error) {
 	if (inner.Type != evtMessage && inner.Type != evtAppMention) || inner.ThreadTS == "" || inner.ThreadTS == inner.TS ||
 		inner.BotID != "" || inner.User == "" || !routableSubtype(inner.SubType) ||
 		inner.ParentUserID == "" || inner.ParentUserID != a.botID(ctx) {
-		return false
+		return nil, false, nil
 	}
 	id := decisionID(inner.Channel, inner.ThreadTS)
 	rv, found, err := a.reviews().GetReview(ctx, id)
 	if err != nil {
 		a.Logger.Warn("slack: decision lookup failed", "record", "decision_store_failed", "decision", id, "slack_user", inner.User, "error", err)
-		return false
+		return nil, false, err
 	}
 	if !found || (rv.Decision == nil && rv.Conversation == nil) {
-		return false
+		return nil, false, nil
 	}
-	if a.seenMessage(inner.Channel, inner.TS) {
-		return true
+	if duplicate, err := dedup.reserve(ctx, messageDedupKey(inner.Channel, inner.TS)); duplicate || err != nil {
+		return nil, true, err
 	}
 	if rv.Conversation != nil {
-		a.relayConversationReply(ctx, rv, inner)
-		return true
+		return func(ctx context.Context) { a.relayConversationReply(ctx, rv, inner) }, true, nil
 	}
 	text := strings.TrimSpace(slackTextUnescaper.Replace(inner.Text))
 	if text == "" || a.Tools == nil {
-		return true
+		return nil, true, nil
 	}
-	a.answerDecision(ctx, rv, inner.User, decisionAnswer{text: truncateRunes(text, channels.DecisionAnswerMax)}, signInForReply, nil)
-	return true
+	return func(ctx context.Context) {
+		a.answerDecision(ctx, rv, inner.User, decisionAnswer{text: truncateRunes(text, channels.DecisionAnswerMax)}, signInForReply, nil)
+	}, true, nil
 }
 
 // slackTextUnescaper turns a message's text as Slack sends it back into what
@@ -551,12 +553,7 @@ func (a *Adapter) answerDecision(ctx context.Context, rv store.Review, user stri
 	}
 	if res.SignIn != nil {
 		a.releaseTeamReview(ctx, rv.ID)
-		if accepted != nil {
-			a.Logger.Warn("slack: decision answer still asks for a sign-in after the accepted one", "decision", rv.ID, "tool", rv.Tool, "user", user)
-			a.showDecisionStatus(ctx, rv, fmt.Sprintf(decisionStatusStillChallenged, user))
-			return
-		}
-		a.promptDecisionConnect(ctx, rv, user, ans, res.SignIn)
+		a.promptDecisionConnect(ctx, rv, user, ans, res.SignIn, accepted != nil)
 		return
 	}
 	if res.IsError {
@@ -582,17 +579,28 @@ func (a *Adapter) answerDecision(ctx context.Context, rv store.Review, user stri
 	}
 }
 
-// promptDecisionConnect answers the sign-in muster asked an answer for: the
-// decision stays open, its status line says who is signing in, and the person
-// gets a Connect prompt whose click submits the answer once they signed in.
-func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, user string, ans decisionAnswer, signIn *muster.SignIn) {
-	a.Logger.Info("slack: decision answer needs the person's sign-in", "record", "decision_connect",
-		"decision", rv.ID, "tool", rv.Tool, "slack_user", user)
-	a.showDecisionStatus(ctx, rv, fmt.Sprintf(decisionStatusConnecting, user))
+// promptDecisionConnect answers the URL elicitation muster asked an answer
+// for: the decision stays open, its status line says who is at muster's link,
+// and the person gets a prompt whose Done submits the answer. stillAsked is
+// set when muster asked again on the retry of an earlier prompt's Done (an
+// approval not decided yet): the prompt is posted again, saying so.
+func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, user string, ans decisionAnswer, signIn *muster.SignIn, stillAsked bool) {
+	a.Logger.Info("slack: decision answer waits for the person at muster's link", "record", "decision_connect",
+		"decision", rv.ID, "tool", rv.Tool, "slack_user", user, "still_asked", stillAsked)
+	status := decisionStatusConnecting
+	if stillAsked {
+		status = decisionStatusStillAsked
+	}
+	a.showDecisionStatus(ctx, rv, fmt.Sprintf(status, user))
 
-	stateID := a.mintConnectorCompletion(connectorCompletion{slackUser: user, channel: rv.Channel, signIn: signIn, review: rv.ID, answer: &ans})
-	text := signInPromptText(decisionConnectNotice, signIn.Message, signIn.URL, decisionConnectTail)
-	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", user, text, signIn.URL, stateID); err != nil {
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: user, channel: rv.Channel, signIn: signIn, review: rv.ID, answer: &ans}, signIn.URL)
+	if err != nil {
+		a.Logger.Warn("slack: decision connect prompt failed", "decision", rv.ID, "user", user, "error", err)
+		a.tellPromptUnavailable(ctx, rv.Channel, user, "")
+		return
+	}
+	text := elicitationPromptText(signIn.Message, fmt.Sprintf(decisionConnectNotice, elicitationLead(stillAsked)), link, decisionConnectTail)
+	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", user, text, link, promptID); err != nil {
 		a.Logger.Warn("slack: decision connect prompt failed", "decision", rv.ID, "user", user, "error", err)
 	}
 }
@@ -600,7 +608,7 @@ func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, us
 // resumeDecisionAnswer is the continuation of a Connect prompt posted for an
 // answer: the person agreed to open the link, so their answer is submitted
 // again, accepting the sign-in.
-func (a *Adapter) resumeDecisionAnswer(ctx context.Context, entry connectorCompletion) {
+func (a *Adapter) resumeDecisionAnswer(ctx context.Context, entry elicitationContinuation) {
 	rv, ok := a.decisionFor(ctx, entry.review, entry.slackUser)
 	if !ok {
 		return

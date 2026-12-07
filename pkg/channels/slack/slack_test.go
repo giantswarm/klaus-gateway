@@ -119,6 +119,13 @@ func channelMode(a *slackadapter.Adapter) {
 func newEventsAdapter(t *testing.T, gw channels.Gateway, fakeAPIBase string, opts ...func(*slackadapter.Adapter)) (*slackadapter.Adapter, *httptest.Server) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	return newEventsAdapterIn(t, ctx, cancel, gw, fakeAPIBase, opts...)
+}
+
+// newEventsAdapterIn is newEventsAdapter started with ctx, which cancel ends:
+// the process signal, for a test of what the adapter does once told to stop.
+func newEventsAdapterIn(t *testing.T, ctx context.Context, cancel context.CancelFunc, gw channels.Gateway, fakeAPIBase string, opts ...func(*slackadapter.Adapter)) (*slackadapter.Adapter, *httptest.Server) {
+	t.Helper()
 	secrets := slackadapter.Secrets{ //nolint:gosec // G101 dummy values used only in tests
 		BotToken:      "dummy-bot-token",
 		SigningSecret: "signing-secret",
@@ -242,7 +249,7 @@ func TestEventsHandler_AppMentionDispatch(t *testing.T) {
 	mu.Unlock()
 	require.Equal(t, "slack", got.Channel)
 	require.Equal(t, "C456", got.ChannelID)
-	require.Equal(t, "U123", got.Subject, "Subject carries the raw Slack user ID for access control")
+	require.Equal(t, "U123", got.SenderID, "SenderID carries the raw Slack user ID for access control")
 	require.Equal(t, helloText, got.Text)
 	require.Equal(t, "test-agent", got.AgentRef, "AgentRef is the thread's agent")
 }
@@ -1248,6 +1255,9 @@ type stubGateway struct {
 	// hold, when non-nil, keeps a turn in flight: SendCompletion streams deltas
 	// then blocks until hold is closed, so a test can hold the per-thread slot.
 	hold chan struct{}
+	// afterHold is streamed by the next turn once hold is closed, and taken by
+	// it: a turn that writes, waits, then pauses on a prompt.
+	afterHold []channels.OutboundDelta
 	// interDeltaDelay, when set, pauses between streamed deltas so the
 	// writer's batch ticker can flush mid-turn (e.g. content before an error).
 	interDeltaDelay time.Duration
@@ -1273,8 +1283,8 @@ type stubGateway struct {
 	// that needs the content to be in the writer (a shutdown flush, say)
 	// waits on this rather than on the dispatch.
 	delivered int
-	// resumes, when set, backs the restart-recovery capability (InFlightTurns,
-	// InFlightTurn, ResumeTurn); nil reports no turns left running.
+	// resumes, when set, backs the restart-recovery capability (TurnDeliveryRecords,
+	// TurnDeliveryRecord, RecoverTurnDelivery); nil reports no turns left running.
 	resumes *stubResumes
 	// records backs the thread-record capability. Two adapters sharing one
 	// recorder simulate a restart with a surviving routing store.
@@ -1344,25 +1354,25 @@ func (s *stubGateway) ThreadState(ctx context.Context, ch, cid, tid string) (cha
 }
 
 // stubResumes is the stubGateway's record of turns a previous process left
-// running: the turns InFlightTurns lists (and InFlightTurn finds by thread),
-// the deltas ResumeTurn streams for each task, and what was resumed.
+// running: the turns TurnDeliveryRecords lists (and TurnDeliveryRecord finds by thread),
+// the deltas RecoverTurnDelivery streams for each task, and what was resumed.
 type stubResumes struct {
-	turns        []channels.InFlightTurn
+	turns        []channels.TurnDeliveryRecord
 	deltas       map[string][]channels.OutboundDelta // task id -> deltas
 	resumeErr    error
-	listFailures int // InFlightTurns fails this many times before it answers
+	listFailures int // TurnDeliveryRecords fails this many times before it answers
 	durable      bool
 	resumed      []channels.InboundMessage
 	resumedTasks []string
 }
 
-func (s *stubGateway) ResumesTurns() bool {
+func (s *stubGateway) RecoversDeliveryAfterRestart() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.resumes != nil && s.resumes.durable
 }
 
-func (s *stubGateway) InFlightTurns(_ context.Context, channel string) ([]channels.InFlightTurn, error) {
+func (s *stubGateway) TurnDeliveryRecords(_ context.Context, channel string) ([]channels.TurnDeliveryRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.resumes == nil {
@@ -1372,7 +1382,7 @@ func (s *stubGateway) InFlightTurns(_ context.Context, channel string) ([]channe
 		s.resumes.listFailures--
 		return nil, errors.New("stub: routing store unreachable")
 	}
-	var out []channels.InFlightTurn
+	var out []channels.TurnDeliveryRecord
 	for _, t := range s.resumes.turns {
 		if t.Msg.Channel == channel {
 			out = append(out, t)
@@ -1381,21 +1391,29 @@ func (s *stubGateway) InFlightTurns(_ context.Context, channel string) ([]channe
 	return out, nil
 }
 
-func (s *stubGateway) InFlightTurn(_ context.Context, msg channels.InboundMessage) (channels.InFlightTurn, bool, error) {
+func (s *stubGateway) TurnDeliveryRecord(_ context.Context, msg channels.InboundMessage) (channels.TurnDeliveryRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.resumes == nil {
-		return channels.InFlightTurn{}, false, nil
+		return channels.TurnDeliveryRecord{}, false, nil
 	}
 	for _, t := range s.resumes.turns {
 		if t.Msg.Channel == msg.Channel && t.Msg.ChannelID == msg.ChannelID && t.Msg.ThreadID == msg.ThreadID {
 			return t, true, nil
 		}
 	}
-	return channels.InFlightTurn{}, false, nil
+	return channels.TurnDeliveryRecord{}, false, nil
 }
 
-func (s *stubGateway) ResumeTurn(ctx context.Context, msg channels.InboundMessage, taskID string) (<-chan channels.OutboundDelta, error) {
+func (s *stubGateway) CancelTurn(context.Context, channels.InboundMessage, string) error {
+	return errors.New("stub: no cancels configured")
+}
+
+func (s *stubGateway) AcknowledgeDelivery(context.Context, channels.InboundMessage, string) error {
+	return nil
+}
+
+func (s *stubGateway) RecoverTurnDelivery(ctx context.Context, msg channels.InboundMessage, taskID string) (<-chan channels.OutboundDelta, error) {
 	s.mu.Lock()
 	if s.resumes == nil {
 		s.mu.Unlock()
@@ -1421,6 +1439,9 @@ func (s *stubGateway) ResumeTurn(ctx context.Context, msg channels.InboundMessag
 	go func() {
 		defer close(ch)
 		for _, d := range deltas {
+			if d.TaskID == "" {
+				d.TaskID = taskID
+			}
 			select {
 			case ch <- d:
 			case <-ctx.Done():
@@ -1506,10 +1527,31 @@ func (s *stubGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 	} else {
 		deltas = s.deltas
 	}
-	hold := s.hold
+	hold, afterHold := s.hold, s.afterHold
+	s.afterHold = nil
 	s.mu.Unlock()
+	if msg.UpdateTaskRecord != nil {
+		var mutationErr error
+		err := s.UpdateThreadRecord(ctx, msg.Channel, msg.ChannelID, msg.ThreadID, func(entry *store.Entry, _ bool) bool {
+			mutationErr = msg.UpdateTaskRecord(entry)
+			if entry.TaskID == "" {
+				entry.TaskID, entry.Recovery = "test-task", msg.Recovery
+			}
+			return mutationErr == nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if mutationErr != nil {
+			return nil, mutationErr
+		}
+	}
 	if deltas == nil && hold == nil {
 		deltas = []channels.OutboundDelta{{Done: true}}
+	}
+	var recordedTaskID string
+	if entry, found, err := s.ThreadRecord(ctx, msg.Channel, msg.ChannelID, msg.ThreadID); err == nil && found {
+		recordedTaskID = entry.TaskID
 	}
 	ch := make(chan channels.OutboundDelta)
 	recordCause := func() {
@@ -1520,6 +1562,9 @@ func (s *stubGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 	go func() {
 		defer close(ch)
 		for i, d := range deltas {
+			if d.TaskID == "" {
+				d.TaskID = recordedTaskID
+			}
 			if i > 0 && s.interDeltaDelay > 0 {
 				select {
 				case <-time.After(s.interDeltaDelay):
@@ -1543,6 +1588,15 @@ func (s *stubGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 			case <-hold:
 			case <-ctx.Done():
 				recordCause()
+				return
+			}
+		}
+		for _, d := range afterHold {
+			select {
+			case ch <- d:
+			case <-ctx.Done():
+				recordCause()
+				return
 			}
 		}
 	}()
@@ -1581,6 +1635,7 @@ func TestBatchedWriter_CombinesDeltas(t *testing.T) {
 type recordedCall struct {
 	path   string
 	params map[string]any
+	ts     string // the ts the fake answered with
 }
 
 // fakeSlackAPI is a structured fake Slack Web API: it records every request by
@@ -1655,6 +1710,7 @@ func (f *fakeSlackAPI) server(t *testing.T) *httptest.Server {
 		}
 		f.seq++
 		ts := fmt.Sprintf("1700000000.%06d", f.seq)
+		f.calls[len(f.calls)-1].ts = ts
 		botID := f.botUserID
 		botName := f.botUsername
 		botTeam := f.botTeamID
@@ -1958,17 +2014,18 @@ func (f *fakeSlackAPI) reactionNames(path string) []string {
 	return out
 }
 
-func sendEvent(t *testing.T, srv *httptest.Server, eventJSON string) {
+func sendEvent(t *testing.T, srv *httptest.Server, eventJSON string) int {
 	t.Helper()
 	body := []byte(eventJSON)
 	stamp, sig := signBody(t, "signing-secret", body)
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/channels/slack/events", bytes.NewReader(body))
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/channels/slack/events", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Slack-Request-Timestamp", stamp)
 	req.Header.Set("X-Slack-Signature", sig)
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
+	return resp.StatusCode
 }
 
 // dmEvent builds a DM message event (sender always permitted) for thread ts.
@@ -2249,13 +2306,64 @@ func TestNoReaction_FailedTurnFlushesBufferedContentBeforeNote(t *testing.T) {
 // threadID (channel D1, user U1) to the interactions endpoint.
 func sendInteraction(t *testing.T, srv *httptest.Server, actionID, threadID string) {
 	t.Helper()
+	sendInteractionOn(t, srv, actionID, threadID, threadID, "prompt.000")
+}
+
+// clickPosted clicks the button actionID of the last message the gateway
+// posted with one, as Slack sends it: the button's own value and the
+// message's ts.
+func clickPosted(t *testing.T, srv *httptest.Server, fake *fakeSlackAPI, actionID, threadID string) {
+	t.Helper()
+	calls := fake.pathCalls("chat.postMessage")
+	for i := len(calls) - 1; i >= 0; i-- {
+		if value, ok := blockValue(calls[i].params["blocks"], actionID); ok {
+			sendInteractionOn(t, srv, actionID, threadID, value, calls[i].ts)
+			return
+		}
+	}
+	t.Fatalf("no posted message has a %s button", actionID)
+}
+
+// blockValue finds the value of the element actionID in blocks, decoded or
+// as the JSON string a form-encoded call carries.
+func blockValue(blocks any, actionID string) (string, bool) {
+	if raw, ok := blocks.(string); ok {
+		var decoded any
+		if json.Unmarshal([]byte(raw), &decoded) != nil {
+			return "", false
+		}
+		blocks = decoded
+	}
+	switch v := blocks.(type) {
+	case []any:
+		for _, e := range v {
+			if value, ok := blockValue(e, actionID); ok {
+				return value, true
+			}
+		}
+	case map[string]any:
+		if v["action_id"] == actionID {
+			value, _ := v["value"].(string)
+			return value, true
+		}
+		for _, e := range v {
+			if value, ok := blockValue(e, actionID); ok {
+				return value, true
+			}
+		}
+	}
+	return "", false
+}
+
+func sendInteractionOn(t *testing.T, srv *httptest.Server, actionID, threadID, value, messageTS string) {
+	t.Helper()
 	inner := map[string]any{
 		"type":      "block_actions",
 		"user":      map[string]any{"id": "U1"},
 		"channel":   map[string]any{"id": "D1"},
-		"container": map[string]any{"message_ts": "prompt.000"},
+		"container": map[string]any{"message_ts": messageTS},
 		"message":   map[string]any{"thread_ts": threadID},
-		"actions":   []any{map[string]any{"action_id": actionID, "value": threadID}},
+		"actions":   []any{map[string]any{"action_id": actionID, "value": value}},
 	}
 	data, err := json.Marshal(inner)
 	require.NoError(t, err)
@@ -2292,26 +2400,74 @@ func TestSerializeResumeWhileTurnInFlight(t *testing.T) {
 	close(hold)
 }
 
+// queuedNote is what the sender of a message that waits for the thread's
+// running turn is told, privately.
+const queuedNote = "Queued. It runs after the reply in progress."
+
+// Turns on a thread run one at a time. A message written while a turn runs
+// waits in the thread's inbox: its sender is told so, nobody is told the
+// thread is busy, and once the turn ends the waiting messages run in the order
+// they came, each as its own sender's turn.
 func TestSerializeTurnsPerThread(t *testing.T) {
 	fake := newFakeSlackAPI()
 	hold := make(chan struct{})
-	gw := &stubGateway{hold: hold}
-	_, srv := newEventsAdapter(t, gw, fake.server(t).URL)
+	gw, dispatched := capturingGateway()
+	gw.deltas, gw.hold = []channels.OutboundDelta{{Content: "working"}}, hold
+	_, srv := newEventsAdapter(t, gw, fake.server(t).URL, channelMode)
+	gw.openConversation(t, "C1", "666.000", "U1", "test-agent")
+	require.NoError(t, gw.rec().UpdateThreadRecord(t.Context(), "slack", "C1", "666.000", func(e *store.Entry, _ bool) bool {
+		e.Granted = []string{"U2"}
+		return true
+	}))
 
 	// Turn A holds the thread (blocks in SendCompletion until hold closes).
-	gw.openConversation(t, "D1", "666.000", "U1", "test-agent")
-	sendEvent(t, srv, dmEvent("U1", "first", "666.000"))
-	fake.waitForPath(t, "reactions.add", 1) // A acquired the thread and started
+	sendEvent(t, srv, mention("U1", "first", "666.000", ""))
+	require.Eventually(t, func() bool { return gw.dispatchCount() == 1 }, flowWait, 20*time.Millisecond)
 
-	// Turn B on the same thread while A is in flight -> rejected with a notice.
-	// A distinct ts: a real second message is never a redelivery of the first.
-	sendEvent(t, srv, dmThreadEvent("U1", "second", "667.000", "666.000"))
+	sendEvent(t, srv, threadReply("U2", "second", "667.000", "666.000"))
+	sendEvent(t, srv, threadReply("U1", "third", "668.000", "666.000"))
 	require.Eventually(t, func() bool {
-		return strings.Contains(allText(fake.pathCalls("chat.postMessage")), "Still answering")
-	}, flowWait, 20*time.Millisecond, "expected a busy notice for the second turn")
+		return ephemeralTo(fake, "U2", queuedNote) && ephemeralTo(fake, "U1", queuedNote)
+	}, flowWait, 20*time.Millisecond, "each sender is told the message waits")
+	require.Equal(t, 1, gw.dispatchCount(), "a queued message waits for the running turn")
 
-	require.Equal(t, 1, gw.dispatchCount(), "second turn is rejected before reaching the agent")
 	close(hold)
+	require.Eventually(t, func() bool { return gw.dispatchCount() == 3 }, flowWait, 20*time.Millisecond,
+		"the queued messages run once the turn ends")
+	got := dispatched()
+	require.Equal(t, []string{"second", "third"}, []string{got[1].Text, got[2].Text}, "in the order they came")
+	require.Equal(t, []string{"U2", "U1"}, []string{got[1].SenderID, got[2].SenderID}, "each turn is its sender's")
+	require.NotContains(t, allText(fake.pathCalls("chat.postMessage")), "Still answering", "nobody is told the thread is busy")
+}
+
+// Five messages wait behind a running turn at most. The sixth is not queued,
+// and its sender is told; the five run once the turn ends, in order.
+func TestSerializeTurnsPerThread_SixthQueuedMessageIsRefused(t *testing.T) {
+	fake := newFakeSlackAPI()
+	hold := make(chan struct{})
+	gw, dispatched := capturingGateway()
+	gw.deltas, gw.hold = []channels.OutboundDelta{{Content: "working"}}, hold
+	_, srv := newEventsAdapter(t, gw, fake.server(t).URL)
+	gw.openConversation(t, "D1", "666.000", "U1", "test-agent")
+
+	sendEvent(t, srv, dmEvent("U1", "first", "666.000"))
+	require.Eventually(t, func() bool { return gw.dispatchCount() == 1 }, flowWait, 20*time.Millisecond)
+	for i := 1; i <= 6; i++ {
+		sendEvent(t, srv, dmThreadEvent("U1", fmt.Sprintf("q%d", i), fmt.Sprintf("666.%03d", i), "666.000"))
+	}
+	require.Eventually(t, func() bool {
+		return ephemeralTo(fake, "U1", "5 messages already wait for the agent in this thread, so this one was not queued.")
+	}, flowWait, 20*time.Millisecond, "the sixth sender is told the message was not queued")
+
+	close(hold)
+	require.Eventually(t, func() bool { return gw.dispatchCount() == 6 }, flowWait, 20*time.Millisecond)
+	require.Never(t, func() bool { return gw.dispatchCount() > 6 }, 300*time.Millisecond, 20*time.Millisecond,
+		"the refused message never runs")
+	var texts []string
+	for _, m := range dispatched()[1:] {
+		texts = append(texts, m.Text)
+	}
+	require.Equal(t, []string{"q1", "q2", "q3", "q4", "q5"}, texts)
 }
 
 // A turn that dies before its stream starts (the agent lookup or the send fails) must
@@ -2664,7 +2820,9 @@ func TestUsage_InThreadStillWorks(t *testing.T) {
 // Slack refusing the reply's rendering does not fail a turn the agent
 // completed: the thread gets the failed reaction and a note that the reply is
 // incomplete, not the generic failure note, and the dispatch succeeds — so the
-// completed task is not cancelled server-side (klaus-gateway#242).
+// completed task is not cancelled server-side (klaus-gateway#242). A refusal
+// no retry fixes is sent once, not retried until the turn ends
+// (klaus-gateway#529).
 func TestTurn_RenderFailureAfterCompletionIsNotAFailedTurn(t *testing.T) {
 	fake := newFakeSlackAPI()
 	// Every rendering of the reply is refused; other posts (the note) land.
@@ -2687,6 +2845,7 @@ func TestTurn_RenderFailureAfterCompletionIsNotAFailedTurn(t *testing.T) {
 
 	require.Equal(t, []string{"eyes", "x"}, fake.reactionNames("reactions.add"), "the failed reaction marks the incomplete reply")
 	require.NotContains(t, allText(fake.pathCalls("chat.postMessage")), "turn failed", "a completed turn is not reported as failed")
+	require.Len(t, fake.pathCalls(pathStartStream), 1, "msg_too_long on a message that holds nothing yet is permanent")
 }
 
 // errTaskGone is the controller's answer for a task it no longer has, as the

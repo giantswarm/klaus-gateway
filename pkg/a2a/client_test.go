@@ -1,12 +1,17 @@
 package a2a_test
 
 import (
+	"context"
+	"maps"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aext"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -338,6 +343,91 @@ func TestClient_GetAndCancelTask(t *testing.T) {
 	require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
 }
 
+func TestClient_AgentCard_IsTheAgentsOwnAsTheCaller(t *testing.T) {
+	f := readyFake(t)
+	extension := a2apkg.AgentExtension{URI: pkga2a.HITLExtensionURI, Params: map[string]any{"kinds": []any{"tool_approval"}}}
+	f.cards = map[string]*a2apkg.AgentCard{sreTenant: {
+		Name:               "sre-agent",
+		Description:        "Runs the platform.",
+		Version:            "1",
+		DefaultInputModes:  []string{"text/plain"},
+		DefaultOutputModes: []string{"text/plain"},
+		Skills:             []a2apkg.AgentSkill{{ID: "sre", Name: "SRE", Description: "Operates clusters.", Tags: []string{"sre"}}},
+		Capabilities:       a2apkg.AgentCapabilities{Streaming: true, Extensions: []a2apkg.AgentExtension{extension}},
+		SupportedInterfaces: []*a2apkg.AgentInterface{
+			{URL: "http://kagent-controller.kagent:8083/agents/kagent/sre-agent", ProtocolBinding: a2apkg.TransportProtocolJSONRPC, ProtocolVersion: a2apkg.Version},
+		},
+	}}
+	f.permitted = map[string][]string{"Bearer " + userToken: {"kagent"}}
+	client := f.serve(t, pkga2a.Config{})
+
+	card, err := client.AgentCard(asUser(t.Context(), userToken))
+	require.NoError(t, err)
+	require.Equal(t, "sre-agent", card.Name)
+	require.Len(t, card.Skills, 1)
+	require.Equal(t, "sre", card.Skills[0].ID, "an Agent's own skills are kept")
+	require.Equal(t, []a2apkg.AgentExtension{extension}, card.Capabilities.Extensions)
+	require.Equal(t, []string{sreTenant}, f.tenants, "the card is read for the Agent's tenant")
+	require.Equal(t, []string{"Bearer " + userToken}, f.lastMD("GetExtendedAgentCard").Get("authorization"))
+
+	_, err = client.AgentCard(asUser(t.Context(), "stranger"))
+	require.ErrorIs(t, err, pkga2a.ErrAgentNotPermitted, "a caller who may not use the Agent gets no card")
+}
+
+// kagent gives an Agent without A2A skills a card with an empty skill list,
+// which a2a-go's conversion refuses; the card then carries one skill named
+// after the Agent, and a card with skills keeps them.
+func TestClient_AgentCard_WithoutSkillsGetsOneNamedAfterTheAgent(t *testing.T) {
+	f := readyFake(t)
+	f.cards = map[string]*a2apkg.AgentCard{sreTenant: {
+		Name:               "sre-agent",
+		Description:        "Runs the platform.",
+		Version:            "1",
+		DefaultInputModes:  []string{"text/plain"},
+		DefaultOutputModes: []string{"text/plain"},
+		Skills:             []a2apkg.AgentSkill{},
+		SupportedInterfaces: []*a2apkg.AgentInterface{
+			{URL: "http://kagent-controller.kagent:8083/agents/kagent/sre-agent", ProtocolBinding: a2apkg.TransportProtocolJSONRPC, ProtocolVersion: a2apkg.Version},
+		},
+	}}
+	f.permitted = map[string][]string{"Bearer " + userToken: {"kagent"}}
+	client := f.serve(t, pkga2a.Config{})
+
+	card, err := client.AgentCard(asUser(t.Context(), userToken))
+	require.NoError(t, err)
+	require.Len(t, card.Skills, 1)
+	skill := card.Skills[0]
+	require.Equal(t, "agent", skill.ID)
+	require.NotContains(t, skill.ID, "kagent")
+	require.Equal(t, "sre-agent", skill.Name)
+	require.Equal(t, "Runs the platform.", skill.Description)
+	require.Equal(t, []string{"agent"}, skill.Tags)
+}
+
+// A task over gRPC's message size, on the controller's send side or this
+// client's receive side, is ErrTaskTooLarge: reading it again does not help.
+func TestClient_GetTask_OverTheMessageSizeIsErrTaskTooLarge(t *testing.T) {
+	cases := map[string]func(f *fakeKagent){
+		"controller send limit": func(f *fakeKagent) { f.serverOpts = []grpc.ServerOption{grpc.MaxSendMsgSize(1 << 10)} },
+		"client receive limit": func(f *fakeKagent) {
+			f.clientOpts = []grpc.DialOption{grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(1 << 10))}
+		},
+	}
+	for name, limit := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := readyFake(t)
+			answer := &a2apkg.Artifact{ID: "a1", Parts: a2apkg.ContentParts{a2apkg.NewTextPart(strings.Repeat("x", 4<<10))}}
+			f.tasks["task-1"] = &a2apkg.Task{ID: "task-1", ContextID: sessionID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted}, Artifacts: []*a2apkg.Artifact{answer}}
+			limit(f)
+			client := f.serve(t, pkga2a.Config{})
+
+			_, err := client.GetTask(asUser(t.Context(), userToken), "task-1")
+			require.ErrorIs(t, err, pkga2a.ErrTaskTooLarge)
+			require.ErrorContains(t, err, "larger than max")
+		})
+	}
+}
+
 // An Agent's default workspace is the name its annotation gives in the
 // Agent's own namespace; one of another namespace is none.
 func TestClient_ListAgents_DefaultWorkspace(t *testing.T) {
@@ -471,6 +561,7 @@ func tenantsFake(t *testing.T) *fakeKagent {
 		"Bearer alice": {"kagent", "org-acme"},
 		"Bearer bob":   {"kagent", "org-beta"},
 	}
+	f.organizations = map[string]string{"acme": "org-acme", "beta": "org-beta"}
 	return f
 }
 
@@ -513,7 +604,7 @@ func TestClient_StartSession_RefusesAnotherTenantsAgent(t *testing.T) {
 	_, err = client.StartSession(asUser(t.Context(), "bob"), "org-acme/billing", "req-1", "", workspaces.Grant{})
 	var refused *pkga2a.AgentNotPermittedError
 	require.ErrorAs(t, err, &refused)
-	require.Equal(t, pkga2a.AgentNotPermittedError{Ref: "org-acme/billing", Name: "billing", Tenant: "organization acme"}, *refused,
+	require.Equal(t, pkga2a.AgentNotPermittedError{Ref: "org-acme/billing", Name: "billing", Tenant: "organization acme", Admin: "the organization acme"}, *refused,
 		"no display name another caller's roster listed: the refusal does not say the Agent exists")
 	require.Empty(t, f.muster.Calls(), "nothing is started")
 
@@ -534,7 +625,173 @@ func TestClient_StartSession_MapsTheControllersRefusal(t *testing.T) {
 	require.Equal(t, "organization acme", refused.Tenant)
 	require.Equal(t, "Billing", refused.DisplayName)
 	require.ErrorContains(t, err, "not authorized", "the controller's reason is kept for the log")
-	require.Len(t, f.muster.Calls(), 1, "agent-manager was asked once")
+	var starts int
+	for _, call := range f.muster.Calls() {
+		if call.Tool == startSessionTool {
+			starts++
+		}
+	}
+	require.Equal(t, 1, starts, "agent-manager was asked to start once")
+}
+
+// organizationNames is a fixed OrganizationNames: organization namespace to
+// the organization's name, its parent namespace and, for the organization's
+// public namespace, "public".
+type organizationNames map[string][3]string
+
+func (o organizationNames) Organization(namespace string) (string, string, bool) {
+	org, ok := o[namespace]
+	return org[0], org[1], ok
+}
+
+func (o organizationNames) Public(namespace string) bool { return o[namespace][2] == "public" }
+
+func (o organizationNames) Shared(name string) bool {
+	parents := map[string]bool{}
+	for _, org := range o {
+		if org[0] == name && org[2] != "public" {
+			parents[org[1]] = true
+		}
+	}
+	return len(parents) > 1
+}
+
+// knownOrganizations names the organization namespaces of organizationsFake:
+// payments in org-acme and payments in org-beta, two organizations of one
+// name, and acme, named like its parent's Giant Swarm organization.
+var knownOrganizations = organizationNames{
+	"agents-payments-x7k2p": {"payments", "org-acme"},
+	"agents-payments-b3c4d": {"payments", "org-beta"},
+	"agents-acme-q9w8e":     {"acme", "org-acme"},
+}
+
+// organizationsFake is a fake controller with alice permitted an Agent of
+// the parent namespace org-acme, one of each of the organization namespaces
+// agents-payments-x7k2p, agents-payments-b3c4d and agents-acme-q9w8e, and
+// one of a plain namespace.
+func organizationsFake(t *testing.T) *fakeKagent {
+	t.Helper()
+	f := newFakeKagent()
+	f.agents = []*apiv1alpha1.Agent{
+		inNamespace(agent(t, "billing", nil, "acme-template", "kagent", readyCondition(true, "Ready", "")), "org-acme"),
+		inNamespace(agent(t, "ledger", nil, "payments-template", "kagent", readyCondition(true, "Ready", "")), "agents-payments-x7k2p"),
+		inNamespace(agent(t, "ledger", nil, "payments-template", "kagent", readyCondition(true, "Ready", "")), "agents-payments-b3c4d"),
+		inNamespace(agent(t, "billing", nil, "acme-template", "kagent", readyCondition(true, "Ready", "")), "agents-acme-q9w8e"),
+		inNamespace(agent(t, "helper", nil, "other-template", "kagent", readyCondition(true, "Ready", "")), "other"),
+	}
+	f.permitted = map[string][]string{"Bearer alice": {"org-acme", "agents-payments-x7k2p", "agents-payments-b3c4d", "agents-acme-q9w8e", "other"}}
+	return f
+}
+
+// An Agent of an organization namespace is labelled by its organization's
+// name alone, never by the namespace; two organizations of one name add
+// their parent without its org- prefix, so they never read the same. The
+// parent namespace org-<name> and any other namespace keep their labels, and
+// so does an organization namespace whose organization is not known. An
+// organization named like the platform tenant adds its parent too.
+func TestClient_ListAgents_NamesAnOrganizationNamespaceByItsOrganization(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		organizations pkga2a.OrganizationNames
+		want          []string
+	}{
+		{"organizations known", knownOrganizations, []string{
+			"org-acme/billing organization acme",
+			"agents-payments-x7k2p/ledger payments, acme",
+			"agents-payments-b3c4d/ledger payments, beta",
+			"agents-acme-q9w8e/billing acme",
+			"other/helper namespace other",
+		}},
+		{"name not shared", organizationNames{"agents-payments-x7k2p": {"payments", "org-acme"}, "agents-acme-q9w8e": {"acme", "org-acme"}}, []string{
+			"org-acme/billing organization acme",
+			"agents-payments-x7k2p/ledger payments",
+			"agents-payments-b3c4d/ledger namespace agents-payments-b3c4d",
+			"agents-acme-q9w8e/billing acme",
+			"other/helper namespace other",
+		}},
+		{"parent not known", organizationNames{"agents-payments-x7k2p": {"payments", ""}, "agents-payments-b3c4d": {"payments", "beta"}}, []string{
+			"org-acme/billing organization acme",
+			"agents-payments-x7k2p/ledger payments",
+			"agents-payments-b3c4d/ledger payments, beta",
+			"agents-acme-q9w8e/billing namespace agents-acme-q9w8e",
+			"other/helper namespace other",
+		}},
+		{"organization named like the platform", organizationNames{"agents-payments-x7k2p": {pkga2a.PlatformTenant, "org-acme"}}, []string{
+			"org-acme/billing organization acme",
+			"agents-payments-x7k2p/ledger platform, acme",
+			"agents-payments-b3c4d/ledger namespace agents-payments-b3c4d",
+			"agents-acme-q9w8e/billing namespace agents-acme-q9w8e",
+			"other/helper namespace other",
+		}},
+		{"organization not known", organizationNames{}, []string{
+			"org-acme/billing organization acme",
+			"agents-payments-x7k2p/ledger namespace agents-payments-x7k2p",
+			"agents-payments-b3c4d/ledger namespace agents-payments-b3c4d",
+			"agents-acme-q9w8e/billing namespace agents-acme-q9w8e",
+			"other/helper namespace other",
+		}},
+		{"no source", nil, []string{
+			"org-acme/billing organization acme",
+			"agents-payments-x7k2p/ledger namespace agents-payments-x7k2p",
+			"agents-payments-b3c4d/ledger namespace agents-payments-b3c4d",
+			"agents-acme-q9w8e/billing namespace agents-acme-q9w8e",
+			"other/helper namespace other",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := organizationsFake(t).serve(t, pkga2a.Config{Organizations: tc.organizations})
+			agents, err := client.ListAgents(asUser(t.Context(), "alice"))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, refsOf(agents))
+		})
+	}
+}
+
+// An Agent of an organization's public namespace is named by its
+// organization, as the organization's own Agent is, and is marked Public; the
+// organization's own Agent of the same name is not.
+func TestClient_ListAgents_MarksAPublicNamespacesAgentPublic(t *testing.T) {
+	f := organizationsFake(t)
+	f.agents = append(f.agents, inNamespace(agent(t, "billing", nil, "acme-template", "kagent", readyCondition(true, "Ready", "")), "public-agents-acme"))
+	f.permitted["Bearer alice"] = append(f.permitted["Bearer alice"], "public-agents-acme")
+	organizations := maps.Clone(knownOrganizations)
+	organizations["public-agents-acme"] = [3]string{"acme", "", "public"}
+	client := f.serve(t, pkga2a.Config{Organizations: organizations})
+
+	agents, err := client.ListAgents(asUser(t.Context(), "alice"))
+	require.NoError(t, err)
+	type row struct {
+		ref, tenant string
+		public      bool
+	}
+	var billing []row
+	for _, a := range agents {
+		if a.Name == "billing" {
+			billing = append(billing, row{a.Ref(), a.Tenant, a.Public})
+		}
+	}
+	require.Equal(t, []row{
+		{"org-acme/billing", "organization acme", false},
+		{"agents-acme-q9w8e/billing", "acme", false},
+		{"public-agents-acme/billing", "acme", true},
+	}, billing)
+}
+
+// The refusal of an organization's Agent names it as the roster does, and
+// sends the person to an admin of the organization.
+func TestClient_StartSession_RefusesAnOrganizationsAgentByItsName(t *testing.T) {
+	client := organizationsFake(t).serve(t, pkga2a.Config{Organizations: knownOrganizations})
+
+	for ref, want := range map[string]pkga2a.AgentNotPermittedError{
+		"agents-acme-q9w8e/billing":    {Ref: "agents-acme-q9w8e/billing", Name: "billing", Tenant: "acme", Admin: "the organization acme"},
+		"agents-payments-b3c4d/ledger": {Ref: "agents-payments-b3c4d/ledger", Name: "ledger", Tenant: "payments, beta", Admin: "the organization payments (beta)"},
+		"other/helper":                 {Ref: "other/helper", Name: "helper", Tenant: "namespace other", Admin: "the namespace other"},
+	} {
+		_, err := client.StartSession(asUser(t.Context(), "bob"), ref, "req-1", "", workspaces.Grant{})
+		var refused *pkga2a.AgentNotPermittedError
+		require.ErrorAs(t, err, &refused, ref)
+		require.Equal(t, want, *refused, ref)
+	}
 }
 
 // How an Agent looks is the one thing kept between calls: it labels a reply
@@ -626,21 +883,85 @@ func TestClient_StartSession_WaitsForReady(t *testing.T) {
 
 // A name agent-manager will not take costs the name, never the conversation:
 // the refused start reserved nothing, so the same request id goes again
-// unnamed.
+// unnamed, naming the Agent as the refused start did. The person's
+// organizations are asked for once for each start, not for each attempt, and
+// again for the next start: nothing of the lookup is kept between starts.
 func TestClient_StartSession_FallsBackWhenTheNameIsRefused(t *testing.T) {
-	f := readyFake(t)
-	client := f.serve(t, pkga2a.Config{})
-	tooLong := strings.Repeat("x", 201)
+	for name, tc := range map[string]struct {
+		fake   func(*testing.T) *fakeKagent
+		user   string
+		agent  string
+		target map[string]any // how start_session names the Agent
+		tools  []string       // the muster calls of a refused start, its retry and the next start
+	}{
+		"the platform's agent": {
+			fake: readyFake, user: userToken, agent: "sre-agent",
+			target: map[string]any{"namespace": "kagent", "name": "sre-agent"},
+			tools:  []string{startSessionTool, startSessionTool, startSessionTool},
+		},
+		"an organization's agent": {
+			fake: func(t *testing.T) *fakeKagent {
+				f := organizationsFake(t)
+				f.organizations = map[string]string{"acme": "agents-acme-q9w8e"}
+				return f
+			},
+			user: "alice", agent: "agents-acme-q9w8e/billing",
+			target: map[string]any{"organization": "acme", "name": "billing"},
+			tools:  []string{listOrganizationsTool, startSessionTool, startSessionTool, listOrganizationsTool, startSessionTool},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := tc.fake(t)
+			client := f.serve(t, pkga2a.Config{})
+			ctx := asUser(t.Context(), tc.user)
+			tooLong := strings.Repeat("x", 201)
 
-	session, err := client.StartSession(asUser(t.Context(), userToken), "sre-agent", "req-1", tooLong, workspaces.Grant{})
-	require.NoError(t, err)
-	require.True(t, session.Ready())
+			session, err := client.StartSession(ctx, tc.agent, "req-1", tooLong, workspaces.Grant{})
+			require.NoError(t, err)
+			require.True(t, session.Ready())
+			_, err = client.StartSession(ctx, tc.agent, "req-2", "", workspaces.Grant{})
+			require.NoError(t, err)
+
+			calls := f.muster.Calls()
+			tools := make([]string, len(calls))
+			for i, call := range calls {
+				tools[i] = call.Tool
+			}
+			require.Equal(t, tc.tools, tools)
+			first := slices.Index(tools, startSessionTool)
+			want := map[string]any{"requestId": "req-1", "noWorkspace": true}
+			maps.Copy(want, tc.target)
+			require.Equal(t, want, calls[first+1].Args, "the retry reuses the request id, so no second conversation, and names the Agent as the refused start did")
+			want["sessionName"] = tooLong
+			require.Equal(t, want, calls[first].Args)
+			require.Len(t, f.created, 2, "one Session for each start")
+		})
+	}
+}
+
+// agent-manager refuses a start as invalid when muster refuses the bind of the
+// Session's sandbox to the person as invalid, after it deleted the Session the
+// start created. The start's unnamed retry then meets that Session's request
+// id, so the start ends with the bind's refusal, which names the cause, and
+// with its request id spent: never as the request id of a deleted Session,
+// which would have the conversation start again into the same refusal.
+func TestClient_StartSession_ABindRefusedAsInvalidEndsWithItsCause(t *testing.T) {
+	const cause = "'s sandbox to you in muster failed, so the session was not started: muster: invalid request: the actor token is malformed"
+	f := readyFake(t)
+	f.bindRefusal = "invalid_request: binding session %s" + cause
+	client := f.serve(t, pkga2a.Config{})
+
+	_, err := client.StartSession(asUser(t.Context(), userToken), "sre-agent", "req-1", "what failed on prod?", workspaces.Grant{})
+	require.Len(t, f.deleted, 1, "agent-manager deleted the Session the start created")
+	var refused *pkga2a.StartRefusedError
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, "binding session "+f.deleted[0]+cause, refused.Reason)
+	require.NotErrorIs(t, err, pkga2a.ErrRequestOfDeletedSession)
+	require.ErrorIs(t, err, pkga2a.ErrRequestSpent, "the request id belongs to the deleted Session")
 	calls := f.muster.Calls()
-	require.Len(t, calls, 2)
-	require.Equal(t, tooLong, calls[0].Args["sessionName"])
-	require.Equal(t, "req-1", calls[1].Args["requestId"], "the retry reuses the request id, so no second conversation")
-	require.NotContains(t, calls[1].Args, "sessionName")
-	require.Len(t, f.created, 1)
+	require.Len(t, calls, 2, "the start and its unnamed retry")
+	_, named := calls[1].Args["sessionName"]
+	require.False(t, named)
 }
 
 func TestClient_StartSession_RefusesAnUnavailableAgent(t *testing.T) {
@@ -906,4 +1227,52 @@ func TestClient_Stream_RefusesACollaboratorWithoutTheAgent(t *testing.T) {
 		require.NoError(t, err, "a collaborator who may use the Agent is served")
 	}
 	require.Len(t, f.sent, 1)
+}
+
+func TestClientStreamPassesRequestMetadataAndRequestedExtensions(t *testing.T) {
+	const requested = "https://example.com/extensions/other/v1"
+	fake := readyFake(t)
+	client := fake.serve(t, pkga2a.Config{})
+	ctx, callContext := a2asrv.NewCallContext(asUser(t.Context(), userToken), a2asrv.NewServiceParams(map[string][]string{a2apkg.SvcParamExtensions: {requested}}))
+	values := map[string]any{"com.example/session": "ref-1", "plain": "y", "options": map[string]any{"any field": true}}
+	ctx, _, err := a2aext.NewServerPropagator(&a2aext.ServerPropagatorConfig{
+		MetadataPredicate: func(context.Context, string) bool { return true },
+		HeaderPredicate:   func(_ context.Context, key string) bool { return strings.EqualFold(key, a2apkg.SvcParamExtensions) },
+	}).Before(ctx, callContext, &a2asrv.Request{Payload: &a2apkg.SendMessageRequest{Message: a2apkg.NewMessage(a2apkg.MessageRoleUser), Metadata: values}})
+	require.NoError(t, err)
+	for _, err := range client.StreamWithConfig(ctx, sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
+		require.NoError(t, err)
+	}
+	require.Equal(t, values, fake.requestMetadata)
+	require.Equal(t, []string{pkga2a.HITLExtensionURI, requested}, fake.requestExtensions, "the caller's extensions are requested next to HITL")
+	for _, err := range client.StreamWithConfig(asUser(t.Context(), userToken), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
+		require.NoError(t, err)
+	}
+	require.Empty(t, fake.requestMetadata)
+	require.Equal(t, []string{pkga2a.HITLExtensionURI}, fake.requestExtensions, "a call without a caller requests HITL alone")
+	for _, err := range client.StreamWithConfig(pkga2a.WithClientExtensions(ctx), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{requested}, fake.requestExtensions, "an A2A client's call requests its own extensions only")
+}
+
+// ListTasks asks the controller as the caller, for the Agent the context
+// names, with the caller's filters and page.
+func TestClient_ListTasksAsksForTheAgentsTasksAsTheCaller(t *testing.T) {
+	f := readyFake(t)
+	f.tasks["task-1"] = &a2apkg.Task{ID: "task-1", ContextID: sessionID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted}}
+	client := f.serve(t, pkga2a.Config{})
+
+	listed, err := client.ListTasks(asUser(t.Context(), userToken), &a2apkg.ListTasksRequest{Tenant: "acme/sre-agent", ContextID: sessionID, PageSize: 10, PageToken: "next"})
+	require.NoError(t, err)
+	require.Len(t, listed.Tasks, 1)
+	require.Equal(t, a2apkg.TaskID("task-1"), listed.Tasks[0].ID)
+	require.Equal(t, sreTenant, f.listRequest.GetTenant(), "the Agent is the tenant, not the caller's address")
+	require.Equal(t, sessionID, f.listRequest.GetContextId())
+	require.EqualValues(t, 10, f.listRequest.GetPageSize())
+	require.Equal(t, "next", f.listRequest.GetPageToken())
+	require.Equal(t, []string{"Bearer " + userToken}, f.lastMD("ListTasks").Get("authorization"))
+
+	_, err = client.ListTasks(asUser(t.Context(), "stranger-jwt"), &a2apkg.ListTasksRequest{ContextID: sessionID})
+	require.Error(t, err, "another caller's context is refused by the controller")
 }

@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
@@ -104,8 +105,8 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		now := time.Now().UTC().Truncate(time.Second)
 		in := store.Entry{
 			AgentRef: "kagent/sre-agent", AgentInstanceID: "i-1", TaskID: "task-7",
-			Resume: map[string]string{"slack_user": "U1"},
-			Delivered: store.Delivered{
+			Recovery: map[string]string{"slack_user": "U1"},
+			DeliveryProgress: store.DeliveryProgress{
 				TextLen: 42, StreamTS: "1700000000.000200", StreamLen: 30,
 			},
 			Initiator: "U1", Granted: []string{"U2", "U3"},
@@ -118,8 +119,8 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.Equal(t, in.AgentRef, got.AgentRef)
 		require.Equal(t, in.AgentInstanceID, got.AgentInstanceID)
 		require.Equal(t, in.TaskID, got.TaskID)
-		require.Equal(t, in.Resume, got.Resume)
-		require.Equal(t, in.Delivered, got.Delivered)
+		require.Equal(t, in.Recovery, got.Recovery)
+		require.Equal(t, in.DeliveryProgress, got.DeliveryProgress)
 		require.Equal(t, in.Initiator, got.Initiator)
 		require.Equal(t, in.Granted, got.Granted)
 
@@ -231,15 +232,13 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		var wg sync.WaitGroup
 		errs := make([]error, writers)
 		for i := range writers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs[i] = s.Update(ctx, k, func(e *store.Entry, _ bool) bool {
 					e.Granted = append(e.Granted, fmt.Sprintf("U%02d", i))
 					e.LastSeen, e.TTL = time.Now(), time.Hour
 					return true
 				})
-			}()
+			})
 		}
 		wg.Wait()
 		for _, err := range errs {
@@ -337,9 +336,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		wins := make([]bool, clickers)
 		errs := make([]error, clickers)
 		for i := range clickers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				user := fmt.Sprintf("U%02d", i)
 				_, errs[i] = s.UpdateReview(ctx, "r1", func(r *store.Review) bool {
 					wins[i] = false
@@ -349,7 +346,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 					r.DecidedBy, wins[i] = user, true
 					return true
 				})
-			}()
+			})
 		}
 		wg.Wait()
 		var winners []int
@@ -364,6 +361,68 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, fmt.Sprintf("U%02d", winners[0]), got.DecidedBy)
+	})
+
+	t.Run("dedup-round-trip-and-expiry", func(t *testing.T) {
+		s := factory(t)
+		ctx := t.Context()
+		held := store.DedupRecord{Holder: "h1", ExpiresAt: time.Now().Add(time.Hour)}
+		require.NoError(t, s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, found bool) bool {
+			require.False(t, found)
+			require.Zero(t, *a)
+			*a = held
+			return true
+		}))
+		got, found := readDedup(t, s, "Ev1")
+		require.True(t, found)
+		require.Equal(t, held.Holder, got.Holder)
+		require.False(t, got.Accepted)
+		require.WithinDuration(t, held.ExpiresAt, got.ExpiresAt, time.Millisecond)
+
+		require.NoError(t, s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, _ bool) bool {
+			*a = store.DedupRecord{}
+			return true
+		}))
+		_, found = readDedup(t, s, "Ev1")
+		require.False(t, found, "an expired record is removed")
+
+		require.NoError(t, s.UpdateDedup(ctx, "Ev2", func(a *store.DedupRecord, _ bool) bool {
+			*a = store.DedupRecord{Accepted: true, ExpiresAt: time.Now().Add(-time.Second)}
+			return true
+		}))
+		_, found = readDedup(t, s, "Ev2")
+		require.False(t, found, "an expired record is absent")
+	})
+
+	t.Run("prompt-round-trip-and-expiry", func(t *testing.T) {
+		s := factory(t)
+		ctx := t.Context()
+		posted := store.ElicitationPromptRecord{
+			UserID:          "U1",
+			ReturnKeySHA256: []byte{1, 2, 3},
+			Continuation:    json.RawMessage(`{"thread":"T1"}`),
+			ExpiresAt:       time.Now().Add(time.Hour),
+		}
+		require.NoError(t, s.UpdateElicitationPrompt(ctx, "P1", func(p *store.ElicitationPromptRecord, found bool) bool {
+			require.False(t, found)
+			require.Zero(t, *p)
+			*p = posted
+			return true
+		}))
+		got, found := readPrompt(t, s, "P1")
+		require.True(t, found)
+		require.Equal(t, posted.UserID, got.UserID)
+		require.False(t, got.Answered)
+		require.Equal(t, posted.ReturnKeySHA256, got.ReturnKeySHA256)
+		require.JSONEq(t, string(posted.Continuation), string(got.Continuation))
+		require.WithinDuration(t, posted.ExpiresAt, got.ExpiresAt, time.Millisecond)
+
+		require.NoError(t, s.UpdateElicitationPrompt(ctx, "P1", func(p *store.ElicitationPromptRecord, _ bool) bool {
+			p.ExpiresAt = time.Now().Add(-time.Second)
+			return true
+		}))
+		_, found = readPrompt(t, s, "P1")
+		require.False(t, found, "an expired record is removed")
 	})
 
 	t.Run("ttl-expired-filtered", func(t *testing.T) {
@@ -389,9 +448,228 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 	})
 }
 
-// sampleReview is a posted team review as the Slack adapter records it. The
-// arguments carry a float64, the type JSON decodes a number to, so the record
-// compares equal whether or not a backend serialises it.
+// runSharedConformance exercises Update on two stores over one backend: two
+// gateway processes on one Valkey, or one store passed twice where the
+// backend cannot be shared between processes. Neither writer may lose the
+// other's fields.
+func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, second store.Store)) {
+	t.Helper()
+
+	t.Run("update-retries-on-a-concurrent-write", func(t *testing.T) {
+		first, second := factory(t)
+		if first == second {
+			t.Skip("requires independent clients of a shared backend")
+		}
+		ctx := t.Context()
+		key := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "retry"}
+		require.NoError(t, storetest.Put(ctx, first, key, store.Entry{Granted: []string{"initial"}}))
+		calls := 0
+		require.NoError(t, first.Update(ctx, key, func(entry *store.Entry, found bool) bool {
+			calls++
+			require.True(t, found)
+			if calls == 1 {
+				require.NoError(t, second.Update(ctx, key, func(other *store.Entry, _ bool) bool {
+					other.Granted = append(other.Granted, "second")
+					return true
+				}))
+			}
+			entry.Granted = append(entry.Granted, "first")
+			return true
+		}))
+		entry, found, err := second.Get(ctx, key)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, []string{"initial", "second", "first"}, entry.Granted)
+		require.Equal(t, 2, calls)
+	})
+
+	t.Run("stale-expiry-preserves-a-newer-row", func(t *testing.T) {
+		first, second := factory(t)
+		if first == second {
+			t.Skip("requires independent clients of a shared backend")
+		}
+		ctx := t.Context()
+		key := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "expiry"}
+		require.NoError(t, storetest.Put(ctx, first, key, store.Entry{Initiator: "initial"}))
+		calls := 0
+		require.NoError(t, first.Update(ctx, key, func(entry *store.Entry, found bool) bool {
+			calls++
+			require.True(t, found)
+			if calls > 1 {
+				return false
+			}
+			require.NoError(t, second.Update(ctx, key, func(other *store.Entry, _ bool) bool {
+				other.Initiator = "fresh"
+				return true
+			}))
+			entry.LastSeen, entry.TTL = time.Unix(1, 0), time.Nanosecond
+			return true
+		}))
+		entry, found, err := second.Get(ctx, key)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, "fresh", entry.Initiator)
+		require.Equal(t, 2, calls)
+	})
+
+	t.Run("update-keeps-both-writers-fields", func(t *testing.T) {
+		first, second := factory(t)
+		ctx := t.Context()
+		k := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "T1"}
+		require.NoError(t, storetest.Put(ctx, first, k, store.Entry{Initiator: "U0", LastSeen: time.Now(), TTL: time.Hour}))
+		granted := appendGrantsConcurrently(t, k, first, second)
+		got, ok, err := second.Get(ctx, k)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.ElementsMatch(t, granted, got.Granted, "no writer lost another's grant")
+		require.Equal(t, "U0", got.Initiator)
+	})
+
+	t.Run("dedup-reserved-once-under-contention", func(t *testing.T) {
+		// Every holder on either store tries to take one key at once; the
+		// stored holder is the arbiter and exactly one take lands.
+		first, second := factory(t)
+		ctx := t.Context()
+		const perStore = 16
+		stores := []store.Store{first, second}
+		var wg sync.WaitGroup
+		wins := make([]bool, perStore*len(stores))
+		errs := make([]error, len(wins))
+		for i := range wins {
+			s := stores[i%len(stores)]
+			holder := fmt.Sprintf("h%02d", i)
+			wg.Go(func() {
+				errs[i] = s.UpdateDedup(ctx, "Ev1", func(a *store.DedupRecord, found bool) bool {
+					wins[i] = !found
+					if found {
+						return false
+					}
+					*a = store.DedupRecord{Holder: holder, ExpiresAt: time.Now().Add(time.Hour)}
+					return true
+				})
+			})
+		}
+		wg.Wait()
+		var winners []int
+		for i := range wins {
+			require.NoError(t, errs[i])
+			if wins[i] {
+				winners = append(winners, i)
+			}
+		}
+		require.Len(t, winners, 1, "one holder takes the key, every other one finds it held")
+		got, found := readDedup(t, second, "Ev1")
+		require.True(t, found)
+		require.Equal(t, fmt.Sprintf("h%02d", winners[0]), got.Holder)
+	})
+
+	t.Run("prompt-answered-once-under-contention", func(t *testing.T) {
+		// Every answer on either store tries to mark one prompt answered at
+		// once; exactly one finds it unanswered.
+		first, second := factory(t)
+		ctx := t.Context()
+		require.NoError(t, first.UpdateElicitationPrompt(ctx, "P1", func(p *store.ElicitationPromptRecord, _ bool) bool {
+			*p = store.ElicitationPromptRecord{UserID: "U1", ExpiresAt: time.Now().Add(time.Hour)}
+			return true
+		}))
+		const perStore = 16
+		stores := []store.Store{first, second}
+		var wg sync.WaitGroup
+		wins := make([]bool, perStore*len(stores))
+		errs := make([]error, len(wins))
+		for i := range wins {
+			s := stores[i%len(stores)]
+			wg.Go(func() {
+				errs[i] = s.UpdateElicitationPrompt(ctx, "P1", func(p *store.ElicitationPromptRecord, found bool) bool {
+					wins[i] = found && !p.Answered
+					if !wins[i] {
+						return false
+					}
+					p.Answered = true
+					return true
+				})
+			})
+		}
+		wg.Wait()
+		answered := 0
+		for i := range wins {
+			require.NoError(t, errs[i])
+			if wins[i] {
+				answered++
+			}
+		}
+		require.Equal(t, 1, answered, "one answer counts, every other one finds the prompt answered")
+		got, found := readPrompt(t, second, "P1")
+		require.True(t, found)
+		require.True(t, got.Answered)
+	})
+
+	t.Run("update-of-an-expired-row-under-contention", func(t *testing.T) {
+		first, second := factory(t)
+		ctx := t.Context()
+		k := store.Key{Channel: channelSlack, ChannelID: "C1", ThreadID: "T2"}
+		require.NoError(t, storetest.Expire(ctx, first, k))
+		granted := appendGrantsConcurrently(t, k, first, second)
+		got, ok, err := first.Get(ctx, k)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.ElementsMatch(t, granted, got.Granted, "the writers that started the row over kept each other's grants")
+	})
+}
+
+func readDedup(t *testing.T, s store.Store, key string) (store.DedupRecord, bool) {
+	t.Helper()
+	var got store.DedupRecord
+	var found bool
+	require.NoError(t, s.UpdateDedup(t.Context(), key, func(a *store.DedupRecord, ok bool) bool {
+		got, found = *a, ok
+		return false
+	}))
+	return got, found
+}
+
+func readPrompt(t *testing.T, s store.Store, id string) (store.ElicitationPromptRecord, bool) {
+	t.Helper()
+	var got store.ElicitationPromptRecord
+	var found bool
+	require.NoError(t, s.UpdateElicitationPrompt(t.Context(), id, func(p *store.ElicitationPromptRecord, ok bool) bool {
+		got, found = *p, ok
+		return false
+	}))
+	return got, found
+}
+
+// appendGrantsConcurrently has 16 writers on each store append their own
+// grant to k at once, and returns every grant written.
+func appendGrantsConcurrently(t *testing.T, k store.Key, stores ...store.Store) []string {
+	t.Helper()
+	ctx := t.Context()
+	const perStore = 16
+	var wg sync.WaitGroup
+	var granted []string
+	errs := make(chan error, perStore*len(stores))
+	for si, s := range stores {
+		for i := range perStore {
+			user := fmt.Sprintf("S%dU%02d", si, i)
+			granted = append(granted, user)
+			wg.Go(func() {
+				errs <- s.Update(ctx, k, func(e *store.Entry, _ bool) bool {
+					e.Granted = append(e.Granted, user)
+					e.LastSeen, e.TTL = time.Now(), time.Hour
+					return true
+				})
+			})
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	return granted
+}
+
+// sampleReview uses JSON-compatible arguments so serialized backends round-trip it.
 func sampleReview(id string, postedAt time.Time) store.Review {
 	return store.Review{
 		ID: id, Channel: "C1", TS: "1700000000.000100",
@@ -407,6 +685,14 @@ func TestMemoryStore_Conformance(t *testing.T) {
 		s := memory.New()
 		t.Cleanup(func() { _ = s.Close() })
 		return s
+	})
+}
+
+func TestMemoryStore_SharedConformance(t *testing.T) {
+	runSharedConformance(t, func(t *testing.T) (store.Store, store.Store) {
+		s := memory.New()
+		t.Cleanup(func() { _ = s.Close() })
+		return s, s
 	})
 }
 
@@ -433,32 +719,78 @@ func TestValkeyStore_Conformance(t *testing.T) {
 	})
 }
 
+func TestBoltStore_SharedConformance(t *testing.T) {
+	runSharedConformance(t, func(t *testing.T) (store.Store, store.Store) {
+		s, err := boltstore.Open(t.TempDir() + "/routes.bolt")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s.Close() })
+		return s, s
+	})
+}
+
+// Two stores on one server are two gateway replicas.
+func TestValkeyStore_SharedConformance(t *testing.T) {
+	runSharedConformance(t, func(t *testing.T) (store.Store, store.Store) {
+		m := miniredis.RunT(t)
+		return newValkeyStore(t, m.Addr()), newValkeyStore(t, m.Addr())
+	})
+}
+
+func newValkeyStore(t *testing.T, url string) *valkeystore.Store {
+	t.Helper()
+	s, err := valkeystore.New(valkeystore.Options{URL: url, Timeout: time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
 // TestValkeyStore_ConformanceReal runs the same contract against a real Valkey
 // named by KLAUS_GATEWAY_TEST_VALKEY_URL (host:port; password in
 // KLAUS_GATEWAY_TEST_VALKEY_PASSWORD), for the cases where miniredis and the
 // server diverge. Every run uses its own key prefix and cleans up after itself.
 func TestValkeyStore_ConformanceReal(t *testing.T) {
+	url := realValkeyURL(t)
+	runConformance(t, func(t *testing.T) store.Store {
+		return realValkeyStore(t, url, realValkeyPrefix(t))
+	})
+	runSharedConformance(t, func(t *testing.T) (store.Store, store.Store) {
+		prefix := realValkeyPrefix(t)
+		return realValkeyStore(t, url, prefix), realValkeyStore(t, url, prefix)
+	})
+}
+
+func realValkeyURL(t *testing.T) string {
+	t.Helper()
 	url := os.Getenv("KLAUS_GATEWAY_TEST_VALKEY_URL")
 	if url == "" {
 		t.Skip("KLAUS_GATEWAY_TEST_VALKEY_URL not set")
 	}
-	runConformance(t, func(t *testing.T) store.Store {
-		s, err := valkeystore.New(valkeystore.Options{
-			URL:       url,
-			Password:  os.Getenv("KLAUS_GATEWAY_TEST_VALKEY_PASSWORD"),
-			KeyPrefix: "klaus-gateway-test:" + t.Name() + ":" + time.Now().Format("150405.000") + ":",
-			Timeout:   2 * time.Second,
-		})
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			ctx := context.Background()
-			entries, err := s.List(ctx)
-			require.NoError(t, err)
-			for _, ke := range entries {
-				require.NoError(t, storetest.Expire(ctx, s, ke.Key))
-			}
-			_ = s.Close()
-		})
-		return s
+	return url
+}
+
+func realValkeyPrefix(t *testing.T) string {
+	return "klaus-gateway-test:" + t.Name() + ":" + time.Now().Format("150405.000") + ":"
+}
+
+// realValkeyStore opens a store under prefix and expires every row under it
+// when the test ends.
+func realValkeyStore(t *testing.T, url, prefix string) *valkeystore.Store {
+	t.Helper()
+	s, err := valkeystore.New(valkeystore.Options{
+		URL:       url,
+		Password:  os.Getenv("KLAUS_GATEWAY_TEST_VALKEY_PASSWORD"),
+		KeyPrefix: prefix,
+		Timeout:   2 * time.Second,
 	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		entries, err := s.List(ctx)
+		require.NoError(t, err)
+		for _, ke := range entries {
+			require.NoError(t, storetest.Expire(ctx, s, ke.Key))
+		}
+		_ = s.Close()
+	})
+	return s
 }

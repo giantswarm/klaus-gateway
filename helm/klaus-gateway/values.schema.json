@@ -33,6 +33,92 @@
                 }
             }
         },
+        "a2aServer": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "caFile": {
+                    "type": "string"
+                },
+                "caSecret": {
+                    "type": "string"
+                },
+                "caSecretKey": {
+                    "type": "string"
+                },
+                "enabled": {
+                    "type": "boolean"
+                },
+                "issuers": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": [
+                            "name",
+                            "issuer",
+                            "audience"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                            "audience": {
+                                "type": "string"
+                            },
+                            "issuer": {
+                                "type": "string"
+                            },
+                            "metadataUrl": {
+                                "type": "string"
+                            },
+                            "name": {
+                                "type": "string"
+                            },
+                            "openIdConnectUrl": {
+                                "type": "string"
+                            },
+                            "tokenUrl": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                },
+                "maxBodyBytes": {
+                    "type": "integer"
+                },
+                "minTokenLifetime": {
+                    "type": "string"
+                },
+                "publicUrl": {
+                    "type": "string"
+                },
+                "token": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "allowPrivateIpJwksHosts": {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        },
+                        "allowedClients": {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        },
+                        "audience": {
+                            "type": "string"
+                        },
+                        "issuer": {
+                            "type": "string"
+                        },
+                        "jwksUrl": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
         "admin": {
             "type": "object",
             "additionalProperties": false,
@@ -232,7 +318,7 @@
                 },
                 "otlpHeaders": {
                     "type": "object",
-                    "description": "Headers sent with every trace export, e.g. the tenant of a multi-tenant",
+                    "description": "Headers sent with every trace export, e.g. the tenant of a multi-tenant gateway: `X-Scope-OrgID: giantswarm`. Rendered as --otel-otlp-headers.",
                     "additionalProperties": true
                 }
             }
@@ -355,7 +441,8 @@
             }
         },
         "replicaCount": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Gateway pods. With slack.enabled, more than 1 needs `routing.store: valkey` and `obo.store: secret`: the pods then share threads, turns, prompts and the people's links, and the Deployment rolls with RollingUpdate. On any other store it must stay 1 and the Deployment uses Recreate. Without Slack (the A2A server alone) the pods hold no thread state and may scale."
         },
         "resources": {
             "type": "object",

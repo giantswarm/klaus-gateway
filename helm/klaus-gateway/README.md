@@ -27,7 +27,7 @@ Slack channel gateway for the Agent Platform's kagent agents
 | image.name | string | `"giantswarm/klaus-gateway"` |  |
 | image.tag | string | `""` |  |
 | image.pullPolicy | string | `"IfNotPresent"` |  |
-| replicaCount | int | `1` |  |
+| replicaCount | int | `1` | Gateway pods. With slack.enabled, more than 1 needs `routing.store: valkey` and `obo.store: secret`: the pods then share threads, turns, prompts and the people's links, and the Deployment rolls with RollingUpdate. On any other store it must stay 1 and the Deployment uses Recreate. Without Slack (the A2A server alone) the pods hold no thread state and may scale. |
 | logLevel | string | `"info"` |  |
 | pod.user.id | int | `65532` |  |
 | pod.group.id | int | `65532` |  |
@@ -75,6 +75,19 @@ Slack channel gateway for the Agent Platform's kagent agents
 | a2a.caFile | string | `""` |  |
 | a2a.fallbackIconUrlTemplate | string | `""` |  |
 | a2a.agentManagerToolsPrefix | string | `""` |  |
+| a2aServer.enabled | bool | `false` |  |
+| a2aServer.publicUrl | string | `""` |  |
+| a2aServer.issuers | list | `[]` |  |
+| a2aServer.token.issuer | string | `""` |  |
+| a2aServer.token.jwksUrl | string | `""` |  |
+| a2aServer.token.audience | string | `""` |  |
+| a2aServer.token.allowedClients | list | `[]` |  |
+| a2aServer.token.allowPrivateIpJwksHosts | list | `[]` |  |
+| a2aServer.maxBodyBytes | int | `2097152` |  |
+| a2aServer.minTokenLifetime | string | `"25m"` |  |
+| a2aServer.caSecret | string | `""` |  |
+| a2aServer.caFile | string | `""` |  |
+| a2aServer.caSecretKey | string | `"ca.crt"` |  |
 | slack.enabled | bool | `false` |  |
 | slack.mode | string | `"events"` |  |
 | slack.secretName | string | `""` |  |

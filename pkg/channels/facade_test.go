@@ -42,11 +42,19 @@ type fakeAgent struct {
 	getErr    error
 	deleteErr error
 	tasks     map[a2apkg.TaskID]*a2apkg.Task
+	// reads, when set, script the GetTask calls one by one instead of tasks,
+	// the last one repeating. readAs and readShares are the bearer and the
+	// share token of each GetTask.
+	reads      []taskRead
+	readAs     []string
+	readShares []string
 
 	// subscribeEvents are played back by Subscribe; subscribeErr is yielded as
-	// its first item instead.
+	// its first item instead. subscribeHold, when set, keeps the subscription
+	// open after its events until it is closed.
 	subscribeEvents []a2apkg.Event
 	subscribeErr    error
+	subscribeHold   chan struct{}
 	subscribed      []a2apkg.TaskID
 	subscribedOn    []string
 
@@ -81,6 +89,12 @@ type fakeAgent struct {
 type streamAttempt struct {
 	events []a2apkg.Event
 	err    error
+}
+
+// taskRead is what one GetTask call of the fake answers.
+type taskRead struct {
+	task *a2apkg.Task
+	err  error
 }
 
 func newFakeAgent(events ...a2apkg.Event) *fakeAgent {
@@ -132,7 +146,7 @@ func (a *fakeAgent) Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Se
 		a.streamCtx = ctx
 		a.subscribed = append(a.subscribed, taskID)
 		a.subscribedOn = append(a.subscribedOn, pkga2a.AgentRefFromContext(ctx))
-		events, streamErr, hold := a.subscribeEvents, a.subscribeErr, a.hold
+		events, streamErr, hold := a.subscribeEvents, a.subscribeErr, a.subscribeHold
 		a.mu.Unlock()
 		if streamErr != nil {
 			yield(nil, streamErr)
@@ -153,10 +167,16 @@ func (a *fakeAgent) Subscribe(ctx context.Context, taskID a2apkg.TaskID) iter.Se
 	}
 }
 
-func (a *fakeAgent) GetTask(_ context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
+func (a *fakeAgent) GetTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.gotTasks = append(a.gotTasks, taskID)
+	a.readAs = append(a.readAs, pkga2a.ForwardedTokenFromContext(ctx))
+	a.readShares = append(a.readShares, pkga2a.ShareTokenFromContext(ctx))
+	if len(a.reads) > 0 {
+		read := a.reads[min(len(a.gotTasks), len(a.reads))-1]
+		return read.task, read.err
+	}
 	task, ok := a.tasks[taskID]
 	if !ok {
 		return nil, a2apkg.ErrTaskNotFound
@@ -267,11 +287,14 @@ func slackMsg(text string) channels.InboundMessage {
 	return channels.InboundMessage{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001", AgentRef: "kagent/worker", Text: text, BearerToken: "user-jwt"}
 }
 
-// drain collects every delta of a turn.
+// drain collects content deltas, retaining task identity on input prompts.
 func drain(t *testing.T, ch <-chan channels.OutboundDelta) []channels.OutboundDelta {
 	t.Helper()
 	var deltas []channels.OutboundDelta
 	for d := range ch {
+		if d.Kind != channels.DeltaPrompt {
+			d.TaskID = ""
+		}
 		deltas = append(deltas, d)
 	}
 	return deltas
@@ -285,7 +308,7 @@ func TestFacade_SendCompletionViaA2A_FirstTurnCreatesTheSession(t *testing.T) {
 	)
 	f, routes := newA2AFacade(agent)
 	msg := slackMsg("hi")
-	msg.SenderID, msg.Subject = "U1", "sub-1"
+	msg.SenderID = "U1"
 
 	ch, err := f.SendCompletion(t.Context(), msg)
 	require.NoError(t, err)
@@ -569,6 +592,29 @@ func TestFacade_SignInPauseEmitsASignInPrompt(t *testing.T) {
 	require.Equal(t, channels.DeltaPrompt, deltas[0].Kind)
 	require.Equal(t, &channels.HitlSignIn{ID: "sign-in-1", Server: "github", Message: "Sign in to github", URL: "https://gateway.example/oauth/proxy/start?s=1"}, deltas[0].Prompt.SignIn)
 	require.Empty(t, agent.canceled, "a paused task is left paused, not canceled")
+}
+
+// A tool approval muster asks for reaches the gateway as kagent relays every
+// MCP URL elicitation: a url_elicitation_request whose elicitation_id is
+// muster's, kept on the prompt so the generic return can find it.
+func TestFacade_ApprovalElicitationKeepsItsElicitationID(t *testing.T) {
+	msg := a2apkg.NewMessage(a2apkg.MessageRoleAgent, a2apkg.NewTextPart("Alert Review wants to acknowledge an incident in PagerDuty."))
+	require.NoError(t, pkga2a.AttachHITL(msg, pkga2a.URLElicitationRequest{
+		Type: pkga2a.HITLTypeURLElicitationRequest, ID: "elicit-1", Server: "muster",
+		Message: "Alert Review wants to acknowledge an incident in PagerDuty.",
+		URL:     "https://muster.example/approvals/0f3a9c", ElicitationID: "el-7d1e",
+	}))
+	agent := newFakeAgent(a2apkg.NewStatusUpdateEvent(taskInfo, a2apkg.TaskStateInputRequired, msg))
+	f, _ := newA2AFacade(agent)
+
+	ch, err := f.SendCompletion(t.Context(), slackMsg("hi"))
+	require.NoError(t, err)
+	deltas := drain(t, ch)
+	require.Len(t, deltas, 1)
+	require.Equal(t, &channels.HitlSignIn{
+		ID: "elicit-1", Server: "muster", Message: "Alert Review wants to acknowledge an incident in PagerDuty.",
+		URL: "https://muster.example/approvals/0f3a9c", ElicitationID: "el-7d1e",
+	}, deltas[0].Prompt.SignIn)
 }
 
 func TestFacade_SignInDecisionResumesThePausedTask(t *testing.T) {
@@ -920,7 +966,9 @@ func TestFacade_CompletedTurnIsNotCancelledWhenTheChannelLeavesLate(t *testing.T
 // A shutdown mid-turn (context cause channels.ErrShutdown) leaves the task
 // running at the controller and its record in the routing store, for the next
 // process to resubscribe to; a /stop (a plain cancellation) cancels the task
-// and drops the record.
+// and drops the record. Neither picks the task up again, although the stream
+// ends with an error under them, and either does the same while a broken
+// stream's task is being picked up again.
 func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 	key := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
 	// run starts a turn, waits for its record, ends the turn context with
@@ -935,7 +983,7 @@ func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 		ctx, cancel := context.WithCancelCause(t.Context())
 		defer cancel(nil)
 		msg := slackMsg("long task")
-		msg.Resume = map[string]string{"slack_user": "U1", "message_ts": "1700.0001"}
+		msg.Recovery = map[string]string{"slack_user": "U1", "message_ts": "1700.0001"}
 		ch, err := f.SendCompletion(ctx, msg)
 		require.NoError(t, err)
 		// The record is written once the controller has named the task.
@@ -945,8 +993,55 @@ func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 		}, 2*time.Second, 10*time.Millisecond, "the in-flight task is recorded on the thread's binding")
 		cancel(cause)
 		drain(t, ch)
+		agent.mu.Lock()
+		require.Empty(t, agent.gotTasks, "the task is not picked up again")
+		require.Empty(t, agent.subscribed)
+		agent.mu.Unlock()
 		return agent, routes
 	}
+
+	t.Run("lock lost", func(t *testing.T) {
+		agent, routes := run(t, channels.ErrTurnLockLost)
+
+		agent.mu.Lock()
+		defer agent.mu.Unlock()
+		require.Empty(t, agent.canceled, "the process that takes the lock delivers the task")
+		entry, ok, err := routes.Get(t.Context(), key)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "the record survives for the process that takes the lock")
+	})
+
+	t.Run("stop after another process took the thread", func(t *testing.T) {
+		agent := newFakeAgent(
+			&a2apkg.Task{ID: taskInfo.TaskID, ContextID: taskInfo.ContextID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateSubmitted}},
+			a2apkg.NewStatusUpdateEvent(taskInfo, a2apkg.TaskStateWorking, nil),
+		)
+		agent.hold = make(chan struct{})
+		f, routes := newA2AFacade(agent)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ch, err := f.SendCompletion(ctx, slackMsg("long task"))
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			entry, ok, err := routes.Get(t.Context(), key)
+			return err == nil && ok && entry.TaskID == string(taskInfo.TaskID)
+		}, 2*time.Second, 10*time.Millisecond)
+		require.NoError(t, routes.Update(t.Context(), key, func(e *store.Entry, _ bool) bool {
+			e.TaskID = "task-of-the-other-process"
+			return true
+		}))
+		cancel()
+		drain(t, ch)
+
+		agent.mu.Lock()
+		defer agent.mu.Unlock()
+		require.Equal(t, []a2apkg.TaskID{taskInfo.TaskID}, agent.canceled, "the stopped turn's own task is cancelled")
+		entry, ok, err := routes.Get(t.Context(), key)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, "task-of-the-other-process", entry.TaskID, "the record of the turn another process took is kept")
+	})
 
 	t.Run("shutdown", func(t *testing.T) {
 		agent, routes := run(t, channels.ErrShutdown)
@@ -958,7 +1053,7 @@ func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "the record survives for the next process")
-		require.Equal(t, "U1", entry.Resume["slack_user"], "with the channel's resume data")
+		require.Equal(t, "U1", entry.Recovery["slack_user"], "with the channel's resume data")
 	})
 
 	t.Run("stop", func(t *testing.T) {
@@ -971,8 +1066,44 @@ func TestFacade_ShutdownLeavesTheTaskRunningAndRecorded(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok, "the thread's binding stays")
 		require.Empty(t, entry.TaskID, "the in-flight record is dropped")
-		require.Nil(t, entry.Resume)
+		require.Nil(t, entry.Recovery)
 	})
+
+	for name, cause := range map[string]error{"shutdown": channels.ErrShutdown, "stop": nil} {
+		t.Run(name+" while the task is picked up again", func(t *testing.T) {
+			agent := newFakeAgent(submitted(), a2apkg.NewStatusUpdateEvent(taskInfo, a2apkg.TaskStateWorking, nil))
+			agent.tailErr = errors.New("rpc error: code = Unavailable desc = read: connection reset by peer")
+			agent.reads = []taskRead{{task: &a2apkg.Task{ID: taskInfo.TaskID, ContextID: taskInfo.ContextID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateWorking}}}}
+			agent.subscribeHold = make(chan struct{})
+			f, routes := newA2AFacade(agent)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			ch, err := f.SendCompletion(ctx, slackMsg("long task"))
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				agent.mu.Lock()
+				defer agent.mu.Unlock()
+				return len(agent.subscribed) == 1
+			}, 2*time.Second, 10*time.Millisecond, "the broken stream's task is resubscribed to")
+			entry, _, err := routes.Get(t.Context(), key)
+			require.NoError(t, err)
+			require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "the record stays while the task is picked up again")
+			cancel(cause)
+			drain(t, ch)
+
+			agent.mu.Lock()
+			defer agent.mu.Unlock()
+			entry, _, err = routes.Get(t.Context(), key)
+			require.NoError(t, err)
+			if cause == nil {
+				require.Equal(t, []a2apkg.TaskID{taskInfo.TaskID}, agent.canceled, "a stop cancels the task at the controller")
+				require.Empty(t, entry.TaskID, "the in-flight record is dropped")
+				return
+			}
+			require.Empty(t, agent.canceled, "a shutdown leaves the task running")
+			require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "the record survives for the next process")
+		})
+	}
 }
 
 // A fresh turn on a thread whose row still carries what an earlier turn
@@ -988,8 +1119,8 @@ func TestFacade_FreshTurnDropsTheStaleDeliveryRecord(t *testing.T) {
 	f, routes := newA2AFacade(agent)
 	require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{
 		AgentRef: "kagent/worker", AgentInstanceID: "inst-1",
-		Delivered: store.Delivered{TextLen: 99},
-		CreatedAt: time.Now(), LastSeen: time.Now(),
+		DeliveryProgress: store.DeliveryProgress{TextLen: 99},
+		CreatedAt:        time.Now(), LastSeen: time.Now(),
 	}))
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
@@ -1002,15 +1133,12 @@ func TestFacade_FreshTurnDropsTheStaleDeliveryRecord(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "the new task is recorded")
 	entry, _, err := routes.Get(t.Context(), key)
 	require.NoError(t, err)
-	require.True(t, entry.Delivered.IsZero(), "the stale delivery record went with the new task's record: %+v", entry.Delivered)
+	require.True(t, entry.DeliveryProgress.IsZero(), "the stale delivery record went with the new task's record: %+v", entry.DeliveryProgress)
 	cancel(channels.ErrShutdown)
 	drain(t, ch)
 }
 
-// A turn that ran to completion clears its record; a context cancelled after
-// the terminal delta (the channel tearing the turn down) does not cancel the
-// completed task.
-func TestFacade_CompletedTurnClearsTheRecordAndIsNotCanceled(t *testing.T) {
+func TestFacade_DeliveryAcknowledgementClearsTheRecord(t *testing.T) {
 	agent := newFakeAgent(
 		&a2apkg.Task{ID: taskInfo.TaskID, ContextID: taskInfo.ContextID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateSubmitted}},
 		a2apkg.NewArtifactEvent(taskInfo, a2apkg.NewTextPart("done")),
@@ -1023,6 +1151,7 @@ func TestFacade_CompletedTurnClearsTheRecordAndIsNotCanceled(t *testing.T) {
 	require.NoError(t, err)
 	var deltas []channels.OutboundDelta
 	for d := range ch {
+		require.Equal(t, string(taskInfo.TaskID), d.TaskID)
 		deltas = append(deltas, d)
 		if d.Done {
 			cancel() // the channel adapter's turn teardown
@@ -1037,82 +1166,85 @@ func TestFacade_CompletedTurnClearsTheRecordAndIsNotCanceled(t *testing.T) {
 	entry, ok, err := routes.Get(t.Context(), key)
 	require.NoError(t, err)
 	require.True(t, ok)
+	require.Equal(t, string(taskInfo.TaskID), entry.TaskID, "buffered output remains recoverable until delivery is acknowledged")
+	require.NoError(t, f.AcknowledgeDelivery(t.Context(), slackMsg("quick"), string(taskInfo.TaskID)))
+	entry, _, err = routes.Get(t.Context(), key)
+	require.NoError(t, err)
 	require.Empty(t, entry.TaskID)
 }
 
-// ResumeTurn resubscribes to a turn a previous process left running and
-// delivers its result: a task that finished meanwhile arrives whole and its
-// artifacts are rendered as the answer; the record is cleared afterwards.
-func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
+func TestFacade_RecoverTurnDeliveryDeliversAFinishedTask(t *testing.T) {
 	key := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
-	delivered := store.Delivered{TextLen: 11}
+	delivered := store.DeliveryProgress{TextLen: 11}
 	seed := func(t *testing.T, agent *fakeAgent) (*channels.Facade, store.Store) {
 		f, routes := newA2AFacade(agent)
 		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{
 			AgentRef: "kagent/worker", AgentInstanceID: "inst-1", TaskID: "task-7",
-			Resume:    map[string]string{"slack_user": "U1"},
-			Delivered: delivered,
-			CreatedAt: time.Now(), LastSeen: time.Now(),
+			Recovery:         map[string]string{"slack_user": "U1"},
+			DeliveryProgress: delivered,
+			CreatedAt:        time.Now(), LastSeen: time.Now(),
 		}))
 		return f, routes
 	}
 
 	t.Run("artifacts", func(t *testing.T) {
 		agent := newFakeAgent()
-		agent.subscribeEvents = []a2apkg.Event{&a2apkg.Task{
+		agent.tasks["task-7"] = &a2apkg.Task{
 			ID: "task-7", ContextID: "ctx-1",
 			Status:    a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 			Artifacts: []*a2apkg.Artifact{{ID: "a1", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("the answer")}}},
-		}}
+		}
 		f, routes := seed(t, agent)
 
-		turns, err := f.InFlightTurns(t.Context(), "slack")
+		turns, err := f.TurnDeliveryRecords(t.Context(), "slack")
 		require.NoError(t, err)
 		require.Len(t, turns, 1)
 		require.Equal(t, "task-7", turns[0].TaskID)
-		require.Equal(t, "U1", turns[0].Msg.Resume["slack_user"])
+		require.Equal(t, "U1", turns[0].Msg.Recovery["slack_user"])
 		require.Equal(t, "1700.0001", turns[0].Msg.ThreadID)
 		require.Equal(t, "kagent/worker", turns[0].Msg.AgentRef)
-		require.Equal(t, delivered, turns[0].Delivered, "what the previous process posted travels with the turn")
-		none, err := f.InFlightTurns(t.Context(), "other")
+		require.Equal(t, delivered, turns[0].DeliveryProgress, "what the previous process posted travels with the turn")
+		none, err := f.TurnDeliveryRecords(t.Context(), "other")
 		require.NoError(t, err)
 		require.Empty(t, none, "other channels' bindings are not listed")
 
-		turn, ok, err := f.InFlightTurn(t.Context(), slackMsg("and then?"))
+		turn, ok, err := f.TurnDeliveryRecord(t.Context(), slackMsg("and then?"))
 		require.NoError(t, err)
 		require.True(t, ok)
 		msg := turn.Msg
 		msg.BearerToken = "user-jwt"
-		ch, err := f.ResumeTurn(t.Context(), msg, turn.TaskID)
+		ch, err := f.RecoverTurnDelivery(t.Context(), msg, turn.TaskID)
 		require.NoError(t, err)
 		deltas := drain(t, ch)
 		require.Equal(t, []channels.OutboundDelta{{Content: "the answer"}, {Done: true}}, deltas)
+		require.NoError(t, f.AcknowledgeDelivery(t.Context(), msg, turn.TaskID))
 
 		agent.mu.Lock()
-		require.Equal(t, []a2apkg.TaskID{"task-7"}, agent.subscribed)
-		require.Equal(t, []string{"kagent/worker"}, agent.subscribedOn, "the resubscription is addressed to the thread's agent")
+		require.Empty(t, agent.subscribed, "terminal tasks are read rather than subscribed to")
+		require.Equal(t, []a2apkg.TaskID{"task-7"}, agent.gotTasks)
+		require.Equal(t, []string{msg.BearerToken}, agent.readAs)
 		agent.mu.Unlock()
 		entry, ok, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, "inst-1", entry.AgentInstanceID, "the binding stays")
-		require.True(t, entry.Delivered.IsZero(), "the delivery record goes with the task")
+		require.True(t, entry.DeliveryProgress.IsZero(), "the delivery record goes with the task")
 		require.Empty(t, entry.TaskID, "the delivered turn is no longer in flight")
-		_, ok, err = f.InFlightTurn(t.Context(), slackMsg("again?"))
+		_, ok, err = f.TurnDeliveryRecord(t.Context(), slackMsg("again?"))
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
 
 	t.Run("history fallback", func(t *testing.T) {
 		agent := newFakeAgent()
-		agent.subscribeEvents = []a2apkg.Event{&a2apkg.Task{
+		agent.tasks["task-7"] = &a2apkg.Task{
 			ID: "task-7", ContextID: "ctx-1",
 			Status:  a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 			History: []*a2apkg.Message{a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("q")), a2apkg.NewMessage(a2apkg.MessageRoleAgent, a2apkg.NewTextPart("from history"))},
-		}}
+		}
 		f, _ := seed(t, agent)
 		msg := slackMsg("")
-		ch, err := f.ResumeTurn(t.Context(), msg, "task-7")
+		ch, err := f.RecoverTurnDelivery(t.Context(), msg, "task-7")
 		require.NoError(t, err)
 		require.Equal(t, []channels.OutboundDelta{{Content: "from history"}, {Done: true}}, drain(t, ch))
 	})
@@ -1136,8 +1268,9 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 				{ID: "a2", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("Here's the full picture.")}},
 			},
 		}
+		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
-		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		ch, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
 		require.Equal(t, []channels.OutboundDelta{{Content: "Last page remaining: valkey, zot.\n\nHere's the full picture."}, {Done: true}}, drain(t, ch))
 	})
@@ -1161,8 +1294,9 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 			ID: "task-7", ContextID: "ctx-1", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 			Artifacts: []*a2apkg.Artifact{{ID: "a1", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("13 is considered unlucky by the superstitious.")}}},
 		}
+		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
-		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		ch, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
 		deltas := drain(t, ch)
 		var texts []string
@@ -1180,7 +1314,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		require.True(t, deltas[len(deltas)-1].Done)
 		agent.mu.Lock()
 		defer agent.mu.Unlock()
-		require.Equal(t, []a2apkg.TaskID{"task-7"}, agent.gotTasks, "the answer is read back once the task completed")
+		require.Equal(t, []a2apkg.TaskID{"task-7", "task-7"}, agent.gotTasks, "recovery reads the task before subscribing and after completion")
 	})
 
 	// The calls made before the resubscription are in the snapshot only; the
@@ -1205,8 +1339,9 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 			ID: "task-7", ContextID: "ctx-1", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 			Artifacts: []*a2apkg.Artifact{before, streamed},
 		}
+		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
-		ch, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		ch, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
 		deltas := drain(t, ch)
 		var usages []channels.TurnUsage
@@ -1226,7 +1361,7 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 		agent := newFakeAgent()
 		agent.subscribeErr = a2apkg.ErrTaskNotFound
 		f, routes := seed(t, agent)
-		_, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		_, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
 		entry, _, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
@@ -1236,9 +1371,10 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 
 	t.Run("transient failure keeps the record", func(t *testing.T) {
 		agent := newFakeAgent()
+		agent.tasks["task-7"] = &a2apkg.Task{ID: "task-7", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateWorking}}
 		agent.subscribeErr = errors.New("controller unavailable")
 		f, routes := seed(t, agent)
-		_, err := f.ResumeTurn(t.Context(), slackMsg(""), "task-7")
+		_, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.Error(t, err)
 		entry, _, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
@@ -1246,12 +1382,12 @@ func TestFacade_ResumeTurnDeliversAFinishedTask(t *testing.T) {
 	})
 }
 
-func TestFacade_ResumesTurns(t *testing.T) {
+func TestFacade_RecoversDeliveryAfterRestart(t *testing.T) {
 	f, _ := newA2AFacade(newFakeAgent())
-	require.False(t, f.ResumesTurns(), "a store that dies with the process cannot deliver after a restart")
+	require.False(t, f.RecoversDeliveryAfterRestart(), "a store that dies with the process cannot deliver after a restart")
 	f.Durable = true
-	require.True(t, f.ResumesTurns())
-	require.False(t, (&channels.Facade{Durable: true}).ResumesTurns(), "no kagent client, no resubscription")
+	require.True(t, f.RecoversDeliveryAfterRestart())
+	require.False(t, (&channels.Facade{Durable: true}).RecoversDeliveryAfterRestart(), "no kagent client, no resubscription")
 }
 
 // A thread has one row: the channel's own facts, the agent it is bound to and

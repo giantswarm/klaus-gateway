@@ -1,0 +1,123 @@
+package slack
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/giantswarm/klaus-gateway/pkg/channels"
+)
+
+func TestThreadIdentity_IndependentTurnsAndStops(t *testing.T) {
+	adapter, _ := newTestAdapter(t)
+	const thread = "100.000"
+	require.True(t, adapter.acquireThread(t.Context(), "C1", thread))
+	require.True(t, adapter.acquireThread(t.Context(), "C2", thread))
+	first, finishFirst := adapter.registerTurn(t.Context(), "C1", thread)
+	defer finishFirst()
+	second, finishSecond := adapter.registerTurn(t.Context(), "C2", thread)
+	defer finishSecond()
+	require.True(t, adapter.stopThread(t.Context(), "C1", thread))
+	require.Error(t, first.Err())
+	require.NoError(t, second.Err())
+	ready := make(chan struct{})
+	adapter.whenThreadIdle("C2", thread, func() { close(ready) })
+	adapter.releaseThread("C1", thread)
+	select {
+	case <-ready:
+		t.Fatal("releasing C1 released C2's turn")
+	default:
+	}
+	adapter.releaseThread("C2", thread)
+	select {
+	case <-ready:
+	case <-time.After(flowWait):
+		t.Fatal("C2's waiter did not run")
+	}
+}
+
+func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
+	adapter, _ := newTestAdapter(t)
+	const thread = "100.000"
+	for _, channel := range []string{"C1", "C2"} {
+		message := channels.InboundMessage{Channel: ChannelName, ChannelID: channel, ThreadID: thread, SenderID: "U1", Text: "input-" + channel}
+		storeTask(t, adapter, thread, &interruptedTask{TaskID: "task-" + channel, Channel: channel, ChannelID: channel})
+		require.NoError(t, adapter.openWorkspacePrompt(t.Context(), thread, &workspacePrompt{SlackChannel: channel, StoredAt: time.Now(), Messages: []heldMessage{heldMessageOf(message, channel, time.Now())}}))
+		_, err := adapter.parkForAccountLink(t.Context(), message, channel, "U1")
+		require.NoError(t, err)
+		_, err = adapter.parkUntilAllowed(t.Context(), message, channel, "U2")
+		require.NoError(t, err)
+		_, err = adapter.parkForWorkspaceAccess(t.Context(), message, channel, "U1")
+		require.NoError(t, err)
+	}
+	for _, channel := range []string{"C1", "C2"} {
+		entry, found, err := adapter.gw.ThreadRecord(t.Context(), ChannelName, channel, thread)
+		require.NoError(t, err)
+		require.True(t, found)
+		var held heldState
+		require.NoError(t, json.Unmarshal(entry.Held, &held))
+		require.Equal(t, "task-"+channel, held.Interrupted.Task.TaskID)
+		require.Equal(t, "input-"+channel, held.AwaitingLink["U1"][0].Msg.Text)
+		require.Equal(t, "input-"+channel, held.AwaitingAccess["U2"][0].Msg.Text)
+		require.Equal(t, channel, held.AwaitingWorkspace.SlackChannel)
+		require.Equal(t, channel, held.AwaitingWorkspaceAccess["U1"][0].SlackChannel)
+	}
+	require.Equal(t, "task-C1", takeTask(t, adapter, "C1", thread).TaskID)
+	require.True(t, adapter.hasInterruptedTask(t.Context(), "C2", thread))
+	for _, channel := range []string{"C1", "C2"} {
+		access, err := adapter.takeMessagesAwaitingThreadAccess(t.Context(), channel, thread, "U2", "")
+		require.NoError(t, err)
+		require.Len(t, access, 1)
+		held, err := adapter.takeWorkspaceAccessMessages(t.Context(), channel, thread, "U1")
+		require.NoError(t, err)
+		require.Len(t, held, 1)
+	}
+	first, err := adapter.peekWorkspacePrompt(t.Context(), "C1", thread)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	_, taken, err := adapter.takeWorkspacePrompt(t.Context(), thread, first)
+	require.NoError(t, err)
+	require.True(t, taken)
+	second, err := adapter.peekWorkspacePrompt(t.Context(), "C2", thread)
+	require.NoError(t, err)
+	require.NotNil(t, second)
+}
+
+func TestThreadIdentity_PromptAnchorsAndSessionConnectsAreIndependent(t *testing.T) {
+	adapter, _ := newTestAdapter(t)
+	const thread = "100.000"
+	for _, channel := range []string{"C1", "C2"} {
+		adapter.recordSessionConnect(t.Context(), channel, "U1", thread, sessionConnectSurfaces{Channel: channel, LineTS: channel})
+	}
+	first, found := adapter.takeSessionConnect(t.Context(), "C1", "U1", thread)
+	require.True(t, found)
+	require.Equal(t, "C1", first.Channel)
+	second, found := adapter.takeSessionConnect(t.Context(), "C2", "U1", thread)
+	require.True(t, found)
+	require.Equal(t, "C2", second.Channel)
+}
+
+func TestThreadIdentity_UsageTitlesAndToolLogsAreIndependent(t *testing.T) {
+	adapter := &Adapter{}
+	const thread = "100.000"
+	for index, channel := range []string{"C1", "C2"} {
+		adapter.recordTurnUsage(thread, channel, channels.TurnUsage{TotalTokens: index + 1})
+		adapter.storeSessionTitle(channel, thread, "title-"+channel)
+		require.Equal(t, 1, adapter.beginToolLogTurn(channel, thread))
+		adapter.appendToolLog(channel, thread, toolLogEntry{name: channel, turn: 1})
+		require.True(t, markOnce(&adapter.seenThreadsMu, &adapter.seenThreads, slackThreadKey(channel, thread), threadStateTTL))
+	}
+	for index, channel := range []string{"C1", "C2"} {
+		require.Equal(t, index+1, adapter.threadUsage[slackThreadKey(channel, thread)].value.session.TotalTokens)
+		require.Equal(t, "title-"+channel, adapter.takeSessionTitle(channel, thread))
+		entries, _ := adapter.toolLogSnapshot(channel, thread)
+		require.Len(t, entries, 1)
+		require.Equal(t, channel, entries[0].name)
+	}
+	view := inspectionView("C2", thread, nil, nil)
+	var state inspectViewState
+	require.NoError(t, json.Unmarshal([]byte(view[bkPrivateMetadata].(string)), &state))
+	require.Equal(t, "C2", state.Channel)
+}

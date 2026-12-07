@@ -129,29 +129,12 @@ creates one, which a turn that switches agents does mid-thread.
   called through muster as the person behind the turn, with the agent, the
   thread's request id and the conversation's name; agent-manager creates it at
   the controller as that person, and the session id it answers is what the
-  thread binds. A start muster asks a sign-in for (the server is pinned to a GitHub App and
-  waits for the person's one-time consent) gets the Connect prompt, to the person alone, with
-  muster's message, the whole link and the message held behind it. The person's click on the
-  link button is their consent: the gateway accepts the sign-in (it retries the start with
-  muster's `requestState` and the `accept`, and muster waits for the sign-in before it runs the
-  start), then runs the held message as the thread's first turn. The hold is the process's own;
-  after a restart the click continues nothing. Where the prompt goes follows the sign-in
-  prompt: in a DM the card is a message of the conversation, and a later message of the
-  person's gets a card of its own while the earlier one loses its button; in a channel thread
-  the card is ephemeral, so it also goes to the person's DM with the app, led by a line that
-  links the thread, and a line everyone in the thread sees says whom it waits for and where
-  the button is ("Waiting for @Jose to sign in (the Sign in button is in a direct message from
-  the app)"). A later message of the person's before they sign in posts the ephemeral again
-  and refreshes the DM card in place; the line stays. Once the person has signed in, the line
-  reads "@Jose signed in." and the card is a confirmation: the click's continuation does it and
-  runs the held message ("Signed in. Your message is on its way to the agent."). The same
-  click settles every other thread where the person waits for a sign-in to the same muster
-  tool and runs that thread's held message there; a thread whose held message expired gets
-  "Signed in." alone. So does the person's next turn in the thread that starts its Session,
-  however they signed in, when the held message stays unsent ("Signed in.") and the prompts' stale buttons continue nothing.
-  Every surface's button carries the completion state; the ephemeral is replaced at the click
-  through its `response_url` ("Opened the sign-in link. ..."), the cards are rewritten in place. A
-  collaborator whose turn would start the
+  thread binds. A start muster answers with a URL elicitation for (a sign-in, or an approval of
+  the start) gets the generic prompt (`docs/slack-hitl-surface.md` section 7), to the person
+  alone, with the message held behind it; *Done*, or muster's return, retries the start and the
+  held message then runs as the first turn. A retry muster refuses drops the held message. The
+  hold is an elicitation prompt record in the routing store for 30 minutes, so a click or muster's return
+  reaching any process continues it. A collaborator whose turn would start the
   owner's Session (nothing bound yet) meets the owner's challenge: they get a private note
   naming the owner and no link, and the owner's own next message gets the prompt. The start
   is idempotent per person and
@@ -221,9 +204,10 @@ creates one, which a turn that switches agents does mid-thread.
   fields keep their stored names (`agent_instance_id`, `instance_creator`,
   the share's `instance_id`): they hold the Session's id and creator.
 - A collaborator's turn that finds the session's history corrupt deletes the
-  session through the share, the same recovery an initiator's turn runs;
-  without the share or the creator's token the reset is refused and the
-  thread is told to start a new one.
+  session through the share, the same recovery an initiator's turn runs, and
+  the thread's next turn starts a fresh session (below); without the share or
+  the creator's token the reset is refused and the thread is told to start a
+  new one.
 - **A Session the controller will not share takes its owner's turns only.** kagent's
   `CreateSessionShare` (1.11.1 and later) refuses a share of a Session whose Agent's Harness
   may run code a turn leaves behind (every runtime but `kagent`), or whose Agent is gone,
@@ -240,13 +224,20 @@ creates one, which a turn that switches agents does mid-thread.
   the initiator.
 - **When the session is gone.** Two cases clear only the binding fields of the row;
   the thread keeps its agent, its initiator and its grants, and the next turn creates
-  a fresh session. A session the controller no longer has is found by the resume
-  check that runs on the first reply this process sees in a thread: that reply gets
-  the starting-fresh notice ("The earlier conversation in this thread was not found, so the
+  a fresh session under a new request id: the controller keeps a deleted session's
+  request id and refuses a start under it, so the same write records it as spent
+  (`request_generations`, [kagent-a2a.md](kagent-a2a.md)). A session the controller
+  no longer has is found by the resume check that runs on the first reply this process
+  sees in a thread: that reply gets the starting-fresh notice ("The earlier conversation in this thread was not found, so the
   agent starts fresh."), and a loss found in the middle of a conversation posts no
   notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
   instead — "An earlier interrupted turn corrupted this conversation's history … I've
   reset the session: please resend your message …" — so the person knows to resend.
+  A session deleted where the row keeps no record of it — agent-manager deletes the
+  session of a start it refused, such as one muster would not bind to the person — is
+  found by the next start: agent-manager refuses its request id, and the start goes
+  again once under a new one, so the turn, or the message a workspace prompt held and
+  replays after the choice, runs without a resend.
 - **The thread's earlier messages go to the agent.** When a conversation opens inside a thread that
   already has messages — the **Ask an agent here** shortcut, a roster row's Select, both of which
   open the picker on that thread — the adapter reads that thread once, on the opening turn, and hands
@@ -341,7 +332,8 @@ creates one, which a turn that switches agents does mid-thread.
   and replies without a mention reach it again after that. A newcomer's mention goes through the
   access prompt first: Deny keeps the thread muted, Allow ends the mute. `mute` drops the messages
   parked in the thread — a newcomer's waiting for the initiator's Allow, a signed-out sender's
-  waiting for their sign-in — in the process and in the thread's row, and tells each sender
+  waiting for their sign-in, every message queued behind the running turn — in the process and in
+  the thread's row, and tells each sender
   privately: "The thread was muted; mention the agent to ask again." A sign-in that completes
   later, on this process or after a restart, replays nothing; an access prompt left open stays,
   and its Allow grants the newcomer and runs nothing, so the thread stays muted. A replay already
@@ -444,7 +436,11 @@ repositories as read-only mirrors beside it.
   *platform*, chosen by @…", or "Working without a workspace…"). The choice is written to
   the thread's row with its Session (`store.Entry.Workspace`), so the later turns of the
   thread run on that Session without asking. Messages written while the prompt was open are
-  held with it and follow the first message in order.
+  held with it and follow the first message in order. Selection uses the thread's turn lock
+  and atomically moves every held message into the inbox. The first carries the workspace
+  name, never its grant; dispatch authorizes it again as the initiator and obtains the grant
+  for `start_session`. A process can stop between selection and dispatch without losing
+  the messages or storing credentials.
 - **Collaborators.** A collaborator's turn runs on the initiator's Session, whose directory
   holds clones of repositories the initiator may read. Their first turn on a thread with a
   workspace asks `authorize_workspace` as them on the thread's workspace. A pass is
@@ -457,8 +453,8 @@ repositories as read-only mirrors beside it.
 - **A collaborator connecting.** Behind the connect prompt the collaborator's messages are
   held for a day, their last five, in the thread's row (`held.workspace_connect`, by person),
   and the prompt says so; past five they are told the oldest went. Their first turn that
-  passes the check, typically their mention once connected, runs the held messages in order
-  and then itself, logging `record=workspace_collaborator_held_run`. Any other answer drops
+  passes the check, typically their mention once connected, moves the held messages and
+  itself into the inbox in one compare-and-set. They run in that order. Any other answer drops
   what is held and says so; a collaborator who never connects has no turn run. The initiator's "allowed" on such a thread says
   the person still needs access to the workspace. Each refusal logs
   `record=workspace_collaborator_refused` beside the outcome's own record. The initiator and
@@ -500,7 +496,7 @@ opens from:
 - `/<command> connect` (or `authorize`), anywhere;
 - *Authorize all* beside every muster server's Connect prompt's button (a workspace
   provider's Connect prompt offers the provider's sign-in alone). A grant given from the modal
-  continues nothing the prompt held: the prompt's own *Sign in* does, and muster finds the
+  continues nothing the prompt held: the prompt's own *Done* does, and muster finds the
   grant there.
 
 The modal opens on the click's `trigger_id` with a loading view and is filled by
@@ -509,11 +505,11 @@ a muster with `core_auth_status` (giantswarm/muster#1507); a muster that refuses
 unknown withdraws the offer until the gateway restarts.
 
 The gateway learns which tool a `call_tool` result belongs to from the result itself: muster
-5.36.0 and later end the `call_tool` envelope with the dispatched tool (`tool`: `name`, and
-for a backend's tool `server` and `serverTool`) and carry it in the result's `_meta` under
-`muster.giantswarm.io/tool`. The Inspect agent steps log relies on it, so it needs muster
-5.36.0 or later; against an older muster a `call_tool` result names no tool, and its call still
-pairs with it by call id. The Connect prompt that answers a Session start reads muster's
+ends the `call_tool` envelope with the dispatched tool (`tool`: `name`, and
+for a backend's tool `server` and `serverTool`) and carries it in the result's `_meta` under
+`io.giantswarm.muster/tool`. The Inspect agent steps log relies on it, so it needs muster
+5.68.1 or later. A result that names no tool still pairs with its call by call id.
+The Connect prompt that answers a Session start reads muster's
 challenge from the `start_session` answer itself (its structured content, or its text), so it
 needs no tool name.
 
@@ -551,7 +547,11 @@ the default agent (`a2a.defaultAgent`); the picker is reached through one of the
   there are and which one the picker preselects, then one row per agent, the default first
   and the rest A–Z: the display name, its tenant, the first sentence of its description, and a
   **Select** button. The roster is the person's own: it is listed as them, across the platform
-  tenant and their organizations, each time. At most 8 rows; the rest are named in the footer. Select opens the same picker as the
+  tenant, their organizations and every organization's public agents, each time, with no
+  agent-manager call. A public agent's tenant is its organization followed by `· Public`
+  (`acme · Public`), in the rows, the text list and the picker alike; any person may start it,
+  member of that organization or not ([kagent-a2a.md](kagent-a2a.md), "An organization's public
+  Agent"). At most 8 rows; the rest are named in the footer. Select opens the same picker as the
   shortcut below, for the thread the
   roster was posted in, with that agent preselected (the default, when that agent has left the
   roster since); a thread that belongs to someone else is refused privately. In a thread that
@@ -597,15 +597,31 @@ A thread's agent binding is not re-derived after a restart — it does not need 
 in the thread's row in the routing store (see [Threads and conversations](#threads-and-conversations)),
 so on a persistent store (`routing.store: valkey` or `bolt`) a restart changes nothing: same
 agent, same initiator, same grants, and the same messages held for the thread — those parked
-while their sender signs in or while the initiator decides on a newcomer, and the prompt a
-paused task waits on. The adapter keeps that held state in the row's `held` field, rewrites it
-after every change and reads it back at start, so a sign-in, an Allow or an Approve after a
-restart replays or resumes as it would have before it, and a sign-in completed while the
-gateway was down replays at start; a `mute` drops the thread's parked messages from the row,
-and a replay of a message written before the thread's mute runs nothing (see the muted-thread
-entry under [Threads and conversations](#threads-and-conversations)). Parked messages and a paused prompt still expire after 24
-hours. A parked message is stored without its sender's token and without attachment bytes it
-can download again. The gateway never reads Slack history — no
+while their sender signs in or while the initiator decides on a newcomer, those queued in the
+thread's inbox, and the prompt a paused task waits on. The adapter keeps that held state in the
+row's `held` field, and only there: every part of it is read and changed in the row through
+compare-and-set, by whichever gateway process a message, a click or a sign-in reaches. A
+sign-in or an Allow moves the person's parked messages into the thread's inbox in one write,
+so of two processes serving it one does; the inbox runs them in order under the thread's turn
+lock. A sign-in, an Allow or an Approve after a restart replays or resumes as it would have
+before it, a sign-in completed while no process moved the messages (during a shutdown) replays
+at start, and the queued messages run at start, in order (see [Message flow](#message-flow));
+a `mute` drops the thread's parked and queued messages from the row in the write that mutes it,
+and a replay of a message written before the thread's mute runs nothing
+(see the muted-thread entry under [Threads and conversations](#threads-and-conversations)).
+Parked and queued messages and a paused prompt still expire after 24 hours. A parked or queued
+message is stored without its sender's token and without attachment bytes it can download again.
+Link callbacks retry transient store failures within the adapter's recovery window. The
+10-minute held-state pass also releases input from linked senders and restarts queued inboxes,
+so work left by a stopped process does not require another message or a restart.
+
+Account linking connects a Slack user to their sign-in identity. **Allow** grants that user
+permission to instruct the agent in one thread. These are application controls, separate from
+an OAuth authorization grant and from MCP URL elicitation. The internal `ReleaseReason`
+records `account_link` or `thread_access` for replay failure reporting; it is not a protocol
+field. A2A tasks waiting for input retain their task ID when resumed; the kagent HITL extension
+also retains the prompt request ID to identify the particular interruption being answered.
+The gateway never reads Slack history — no
 `conversations.replies`, no re-parsing the opening message or the slash command's root — to
 recover any of it; the routing-store row is the only carrier. On `routing.store: memory` a
 restart loses this state: every conversation is gone, a plain reply in one gets no answer, a
@@ -797,10 +813,13 @@ any string that begins with `Slack bot`, `Slack app-level`, or `Slack user`.
    rendering never fails the turn: flushes keep retrying until the agent finishes, a message
    Slack closed under the app gets one replacement stream, and only a final flush that still
    fails is reported in the thread (the reply is incomplete, with the failed reaction) while
-   the turn still counts as completed. Pressing Slack's stop button ends the stream on Slack's
-   side: the adapter learns it from the `stopped_by_user` its next call is answered with and
-   stops writing — quietly, since the button's own "Stopped by @user" notice already tells
-   the thread. `/metrics` counts the lifecycle as
+   the turn still counts as completed. A refusal no retry fixes (`channel_not_found`,
+   `is_archived`, `invalid_blocks`, a revoked token, …; the table is in
+   [invariants](invariants.md)) is not retried: the rest of the reply is dropped, and the
+   thread gets that note when the agent ends the turn. Pressing Slack's stop button ends the
+   stream on Slack's side: the adapter learns it from the `stopped_by_user` its next call is
+   answered with and stops writing — quietly, since the button's own "Stopped by @user" notice
+   already tells the thread. `/metrics` counts the lifecycle as
    `klaus_gateway_slack_stream_total{event}` (`started`, `stopped`, `stopped_by_user`,
    `recovered`); `chat.startStream` and `chat.stopStream` are tier-2 methods, about 20 calls
    a minute for the whole app, so those rates are what says how close a workspace is to the
@@ -820,11 +839,60 @@ any string that begins with `Slack bot`, `Slack app-level`, or `Slack user`.
    `method` label to see which call is being held back. Each 429 also writes a debug log line
    with the method, the wait and the attempt.
 
-Turns are serialized per thread: a message that arrives while the thread's previous turn is
-still running gets a brief "still working" notice rather than starting an overlapping turn; the
-notice names `stop`, and a reply that is just that word interrupts the running turn.
-A signed-out sender's message is held for sign-in instead (no busy notice) and replays once
-they link and the running turn finishes.
+   Every call through the same client is counted as `klaus_gateway_slack_call_total{method,class}`,
+   under how it ended (`class`): `ok`; `permanent`, an error no retry fixes; `retryable`, one
+   another attempt may fix (a network error, a 5xx, a 429 past its budget, a code the table
+   does not name); or `converged`, a refusal that finds the call's effect already in place (a
+   reaction already there or already gone), which counts as done. `retryable` also counts the
+   calls a stopped turn cancels, and `permanent` also counts expected steps, such as the `not_in_channel`
+   before the picker joins a channel and the `missing_scope` before a branded post goes out
+   unbranded. Read both by `method`: an outage shows as `retryable` on many methods at once.
+
+Turns are serialized per thread, and a message for the thread's conversation waits for its
+turn in the thread's **inbox**, a queue in the thread's row. The message is written there
+before Slack is answered: one store write after the inactive-thread gate's read, in both
+transports (the Events API's `200`, the Socket Mode envelope's acknowledgement). It leaves the
+inbox in the same store transaction that records its A2A task and recovery data. Deduplication
+first reserves the event's `event_id` and the message's channel and timestamp in the routing
+store, suppressing redeliveries and the `app_mention` and `message` twins across processes.
+Accepted keys are retained for two hours to cover Slack's default delivery window. The
+app manifest does not enable Delayed Events; enabling it in Slack requires longer
+retention to cover hourly retries for 24 hours. Acceptance
+means preparation before acknowledgement succeeded; commands and notices still execute
+after acknowledgement and remain best effort. A deduplication store failure bypasses
+deduplication with a warning, but does not bypass durable inbox insertion. Failed preparation
+returns HTTP `503` or leaves the Socket Mode envelope unacknowledged, and releases both
+reservations, allowing Slack to retry;
+failed task-record writes are retried while the input remains queued. On a routing store that
+outlives the process (`valkey`, `bolt`) the next process runs the inbox in order and recovers
+recorded tasks. Inboxes drain after the thread's pending state is restored. Several replicas,
+and overlapping pods in a rolling update, are supported on Valkey with the Secret link store
+(`docs/deployment.md`); on any other store the chart runs one replica with `Recreate`. A crash
+between remote A2A acceptance and recording the task can still replay input, so delivery is
+not exactly once. On the `memory` store no next process reads the
+inbox, so a process told to stop runs it on until it exits. A message in a thread with no
+conversation writes nothing: a reply is dropped at the gate, a mention gets the help. A command
+word (`usage`, `help`, `mute`, …) is answered at once, not queued; a `stop` or `mute` beside an
+open approval card, which the word rejects, is queued as the card's answer.
+
+- **A message that arrives while a turn runs** waits for it and runs after it, the waiting
+  messages in the order they came, each as its sender's turn. Its sender is told privately:
+  "Queued. It runs after the reply in progress." Nobody is told the thread is busy.
+- **Everything about a message is decided when it runs**, not when it is queued: the access
+  check (a newcomer's Allow), the sign-in, a workspace prompt.
+- **Five messages wait at most.** The sixth is not queued, and its sender is told so and to
+  send it again once the others have run. A message that waits longer than 24 hours is dropped,
+  and its sender is told.
+- **A prompt waits for its answer.** When the running turn pauses on an approval or a
+  question, the messages written before the prompt do not answer it: the next message written
+  after it, or a click, does, also when five messages wait, and the waiting messages run after
+  the turn the answer resumes.
+- **`stop` interrupts the running turn**, and the next queued message then runs. `mute` stops
+  the turn too and drops the queue, telling each sender (see the muted-thread entry under
+  [Threads and conversations](#threads-and-conversations)).
+
+A button click on a thread whose turn still runs gets the busy notice: a click has nothing to
+queue.
 
 ### Records
 
@@ -846,7 +914,8 @@ Three structured log records (`record=…`, JSON fields) tell a turn's story; jo
   milliseconds since the events POST (or the Socket Mode frame) arrived: `token_mint_ms`,
   `roster_ms`, `dispatch_ms`, `create_session_ms`, `first_event_ms`,
   `first_text_ms`, `task_done_ms`, `stream_end_ms`, `final_flush_ms`, `total_ms`. A phase that
-  did not happen (no session created on a follow-up) is absent. A turn a
+  did not happen (no session created on a follow-up) is absent. A message that waited in its
+  thread's inbox carries the wait in every mark. A turn a
   previous process left running and this one delivered after a restart gets a record too, its
   timeline starting at the delivery. Its tokens are the turn's full total, the calls made before
   the restart included; the previous process's `shutdown` record of the same `task_id` holds only
@@ -862,7 +931,10 @@ Three structured log records (`record=…`, JSON fields) tell a turn's story; jo
 - `turn_retry` -- a fresh turn failed before it showed anything on a failure a second attempt
   may get past, and is sent once more on the same Session: `channel`, `channel_id`,
   `thread`, `agent`, `failure_class`, `error` (the first attempt's). The thread sees only the
-  second attempt; `task_done_ms` and `stream_end_ms` are that attempt's.
+  second attempt; `task_done_ms` and `stream_end_ms` are that attempt's. With
+  `reason=stream_lost` and `task_id`, the turn's stream broke and the gateway picks its task up
+  again ([kagent-a2a.md](kagent-a2a.md#a-stream-that-breaks)): one record per attempt, whose
+  `error` is the broken stream's or the previous attempt's.
 - `token_refresh` -- a refresh of the person's muster id_token was attempted: `trigger`
   (`ahead` for the background refresher, `turn` for a refresh on the turn's path), `source`
   (`request` when the returned token came from this replica's refresh request, `store` when
@@ -912,6 +984,8 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   | `model` | the provider refused the platform's credentials (Anthropic `authentication_error` or `permission_error`, such as an invalid API key) | The model provider refused the platform's credentials … a retry does not help |
   | `policy` | a gateway policy refused the request (authorization, a prompt guard, a rate limit) | A platform policy refused this request … sending it again does not change that |
   | `connection_required` | the agent's model runs on the person's own provider account (a ChatGPT subscription) they have not connected, so the egress refused to lend its credential: kagent's failure reason `connection_required` (`kagent.dev/a2a/failure-reason` on the failed task's status message), or the refusal's text `credential provider <authority> denied` | Connect your ChatGPT subscription in the Dev Portal to talk to this agent, then send the message again. |
+  | `session_start` | agent-manager refused to start the turn's Session for a cause it names and no other note does: a caller it cannot act as, such as muster refusing to bind the Session's sandbox to the person; a start it cannot make or takes as invalid | The agent platform refused to start the conversation: <agent-manager's cause>. Nothing was sent to the agent, and sending the message again does not help until this is fixed. |
+  | `session_deleted` | the start's request id belongs to a Session deleted since, and so did the next one the start went again under ([kagent-a2a.md](kagent-a2a.md)) | This thread's earlier session with the agent was deleted, so the conversation did not start again. … Send your message again to start a new session. |
   | `unknown` | anything else | The turn failed before an answer. Send the message again to retry. |
 
   A fresh turn that fails on `tools` or `platform` before anything of it was shown — the
@@ -919,21 +993,27 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   Session first (`turn_retry`): the runtime sets its tool set and its MCP sessions up
   again on every run, so a connection that broke once may hold the next time, and the
   conversation stays where it is. Only when the second attempt fails too does the note go out.
-  A stream that broke is not sent again (the task may still run at the controller), and neither
-  is a HITL decision (the paused task it answers is gone once it failed).
+  A stream that broke is not sent again: the task may still run at the controller, so the
+  gateway picks it up again and the reply goes on in the same message, with no note
+  ([kagent-a2a.md](kagent-a2a.md#a-stream-that-breaks)). Neither is a HITL decision (the
+  paused task it answers is gone once it failed).
   Once the reply has started (narration or part of the answer), the failed reaction marks
   it and one note goes under it: `The turn ended with <a platform error>
   before the agent finished. What it did so far is in the Dev Portal; reply here to try again.`
   It names the class (a tool connection error, a platform error, a model error, a policy
   refusal, an unconnected ChatGPT subscription, or just an error), never the error's text. A stream reset by a controller restart
-  (`RST_STREAM`) is a `platform` failure.
+  (`RST_STREAM`) whose task cannot be picked up again is a `platform` failure.
 - **A gateway restart** (a pod restart, a node loss with a grace period) is nobody's decision.
   The thread gets a one-line notice — `The gateway restarted while *<agent>* was working. The
   agent keeps going: its result is in the Dev Portal, and it is posted here when it is done.` — the
   working reaction is cleared, the reply's stream is closed where it stands, and the task is
-  **left running** at the controller. The new gateway process resubscribes to it on start (A2A
-  `SubscribeToTask` on the thread's Session, under the same user's freshly minted
-  token) and streams what is left into the thread, with the working reaction back on the
+  **left running** at the controller. On Valkey the process releases the thread's turn lock, and
+  any process that finds the turn recorded with no holder (every 15 s, or the thread's next reply)
+  takes the lock and delivers it. The new gateway process reads it with A2A `GetTask`,
+  delivers a finished or waiting task's snapshot, or uses `SubscribeToTask` while it works.
+  If it completes between the read and the subscription, the gateway reads it again.
+  Those calls use the same user's freshly minted token and deliver what is left into the thread,
+  with the working reaction back on the
   original message while it does. The answer text arrives whole when the task completes (the
   resubscription does not replay what streamed before it), so the process continues the
   reply where its predecessor left it rather than repeating it: the thread's row records, as
@@ -952,6 +1032,20 @@ A turn ends early for one of two reasons, and the thread can tell them apart:
   a note that a reply in the thread brings the result — the restart notice's promise does not
   stand — and the thread's next reply delivers it, ahead of that reply's own answer; a task
   the controller no longer has gets a short note instead.
+
+The Valkey lock serializes the gateway's local delivery attempts; it is not an MCP or A2A
+protocol feature. Recovery refreshes the stored task and delivery cursor while holding the
+lock, and a completed task stays recorded until the adapter acknowledges delivery after its
+final flush. A lock error leaves queued input pending. Recovery has no fixed completion bound:
+the 15 s scan follows lock expiry, and store, token or controller failures require retries.
+The lock has no fencing token, and Slack calls and cursor writes are separate operations.
+Clock drift, loss of lock keys during Valkey failover, process pauses and a crash between a
+Slack write and its cursor update can still cause duplicate output. The chart's one-replica
+limit remains until shared prompt state and the shared account-link store are ready.
+Recovery mints credentials only after refreshing the stored resume identity. If that person
+is signed out, their task and later input stay pending; another person's bearer is not substituted.
+Remote cancellation requires a recorded A2A Task ID. During the earlier startup window,
+`stop` reports that cancellation could not be confirmed and can be retried.
 
 The recovery rides on the thread's routing-store binding, which records the task in flight
 while a turn runs, and with it what of the reply has landed (`delivered`: the answer text's
@@ -995,7 +1089,7 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
   owns no in-message slash command: Slack's composer keeps a message that starts with `/` for
   its own commands, so such a message only ever reached the bot after a mention, and one that
   does now goes to the agent like any other text. `stop` is the word with a
-  condition: dispatch reads it only in a thread whose turn is still running, and anywhere else
+  condition: the gateway reads it only in a thread whose turn is still running, and anywhere else
   it stays a message for the agent (see [Restarts and stopping](#restarts-and-stopping)).
   Three messages keep the word instead: a sentence that
   contains it, a caption on an upload, and an answer in a thread paused on a **question** —
@@ -1072,19 +1166,18 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
   ephemeral something to render against. The
   thread has one notice for every unlinked user in it: it adds a second person, drops each
   person who signs in, and once nobody waits it names who signed in ("@Pau signed in to Giant
-  Swarm"). The list is in memory, so after a restart a notice can keep naming someone until
-  they write again. In a DM the prompt is a
+  Swarm"). Its users and message reference live in the thread row, so another process or
+  a restarted gateway can update the notice. In a DM the prompt is a
   real threaded message and lands in the Slack
   Assistant pane. Once the link completes, a DM prompt is rewritten in place to the
-  signed-in confirmation, with the agent hand-off folded in when a held message is about to
-  replay. A channel prompt is an ephemeral and has no message id: it is replaced with the
+  signed-in confirmation; replay is independent of that confirmation. A channel prompt is an ephemeral and has no message id: it is replaced with the
   confirmation through the `response_url` of its **Sign in** click, and when that click did not
   reach this process (or the replace fails) the confirmation is a fresh ephemeral to the same
   user. The sign-in link is per-user and the
   callback also verifies the OAuth identity's email against the Slack profile email. The
   link in the button expires after 15 minutes; a message sent after that gets a fresh
-  prompt. A DM prompt is rewritten to say its link expired; a channel prompt cannot be
-  rewritten, so the fresh ephemeral says the earlier link expired instead, and its DM card
+  prompt. A recorded DM prompt is updated in place with a fresh link; a channel prompt cannot be
+  updated through `chat.update`, so the fresh ephemeral says the earlier link expired instead, and its DM card
   is refreshed to the fresh link. Messages sent
   before
   signing in are held and replayed after the link completes, unless a `mute` in their thread
@@ -1093,8 +1186,10 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
 - **Transient sign-in failures.** When a linked person's token cannot be minted right now —
   muster's token endpoint or the gateway's link store not answering — they get an ephemeral
   "Your Giant Swarm sign-in could not be refreshed" notice and their message is not held;
-  the sign-in prompt is reserved for people with no link. `login` answers the same way, and
-  `logout` reports a sign-out the link store refused instead of confirming it. The gateway
+  the sign-in prompt is reserved for people with no link. `login` answers the same way when the
+  link store is not answering. When muster's token endpoint does not renew the sign-in, `login`
+  says so and posts the sign-in prompt: a new sign-in issues a new refresh token and does not
+  depend on the stored one. `logout` reports a sign-out the link store refused instead of confirming it. The gateway
   keeps a process-local copy of every link it has served, so a store outage does not reach the
   people it already knows and a refresh token the store failed to take is written later rather
   than lost (see `deployment.md`, "OBO link store").
@@ -1204,3 +1299,33 @@ POST /channels/slack/commands      the slash command
 Every endpoint verifies the `x-slack-signature` HMAC header using the signing secret and acks
 within Slack's 3-second window before doing any work. The events endpoint also answers
 `url_verification` challenges with the `challenge` value.
+
+## Account-link prompt recovery
+
+Ordinary account-link cards and the shared thread notice are recorded in the thread row.
+The gateway can update them after restart, or when another process serves account linking.
+Unfinished updates retry at startup and during the 10-minute held-state pass, even after the
+parked messages have run. Prompts expire after 24 hours; their nudge timing remains tied to
+the sign-in link lifetime, with earlier ephemeral reissues in channel threads.
+
+Account linking and message admission do not depend on these Slack updates succeeding.
+The recorded state contains message references and delivery progress, without tokens or
+sign-in URLs. A click's short-lived `response_url` stays in the receiving process; ephemeral
+replacement is best effort. Real DM cards and the public thread notice provide durable
+confirmation, without putting sign-in links in public messages.
+
+The companion DM in a channel is optional: if Slack refuses it, a successful ephemeral
+prompt settles delivery and the notice omits the DM hint. Recovery does not repeat that
+ephemeral without a new message from the person. Expiry updates the public notice before
+discarding its reference; a failed update remains recoverable on another process.
+
+These are application presentation records, separate from OAuth authorization grants,
+MCP URL-mode elicitations and A2A task states. `PromptID` identifies a Slack prompt,
+not an MCP `elicitationId`. `LinkedUsers` records completed account links, without
+asserting that a credential is still valid or that the person has thread access.
+
+A crash after Slack accepts a new post but before its timestamp is recorded can leave a
+repeated card. Pending updates retry after transient errors; delivery is not exactly once.
+An accepted Slack request can outlast lock ownership and overwrite a newer rendering.
+Rejecting its stale acknowledgment protects the stored state, but cannot fence that Slack write.
+Session Connect continuations and URL elicitation have their own lifecycle.

@@ -6,13 +6,14 @@ metadata:
   labels:
     {{- include "labels.common" . | nindent 4 }}
 spec:
+  {{- if and .Values.slack.enabled (gt (int .Values.replicaCount) 1) (not (include "slack.sharedState" .)) }}
+  {{- fail "replicaCount above 1 with slack.enabled needs routing.store: valkey and obo.store: secret: the memory and bolt stores are each pod's own, and a pod acting on another pod's turn needs the person's link" }}
+  {{- end }}
   replicas: {{ .Values.replicaCount }}
-  {{- if include "obo.boltVolume" . }}
-  # A single ReadWriteOnce link-store PVC cannot be mounted by two pods at once,
-  # so a rolling update would deadlock (new pod pending on a volume the old pod
-  # still holds). Recreate releases the volume before the replacement starts.
-  # The Secret backend without persistence mounts no volume and keeps the
-  # default RollingUpdate.
+  {{- if or (include "obo.boltVolume" .) (and .Values.slack.enabled (not (include "slack.sharedState" .))) }}
+  # Recreate stops the old pod before the new one starts: a ReadWriteOnce
+  # link-store claim cannot be mounted by two pods, and Slack pods that do not
+  # share their state (slack.sharedState) must not overlap.
   strategy:
     type: Recreate
   {{- end }}
@@ -24,6 +25,9 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: klaus-gateway
+        {{- if .Values.a2aServer.enabled }}
+        checksum/a2a-server-issuers: {{ include (print $.Template.BasePath "/a2a-server-issuers.yaml") . | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -119,6 +123,39 @@ spec:
         {{- end }}
         {{- if .Values.a2a.agentManagerToolsPrefix }}
         - --a2a-agent-manager-tools-prefix={{ .Values.a2a.agentManagerToolsPrefix }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.a2aServer.enabled }}
+        {{- if not .Values.a2a.enabled }}
+        {{- fail "a2aServer.enabled requires a2a.enabled: the channel runs turns through the kagent client" }}
+        {{- end }}
+        {{- if not .Values.a2aServer.token.allowedClients }}
+        {{- fail "a2aServer.token.allowedClients is required with a2aServer.enabled" }}
+        {{- end }}
+        {{- if not .Values.a2aServer.issuers }}
+        {{- fail "a2aServer.issuers needs at least one issuer with a2aServer.enabled" }}
+        {{- end }}
+        {{- with .Values.a2aServer }}
+        - --a2a-server-enabled
+        - --a2a-server-public-url={{ required "a2aServer.publicUrl is required with a2aServer.enabled" .publicUrl }}
+        - --a2a-server-issuers-file=/etc/klaus-gateway/a2a-server-issuers/issuers.yaml
+        - --a2a-server-token-issuer={{ required "a2aServer.token.issuer is required with a2aServer.enabled" .token.issuer }}
+        - --a2a-server-token-jwks-url={{ required "a2aServer.token.jwksUrl is required with a2aServer.enabled" .token.jwksUrl }}
+        - --a2a-server-token-audience={{ required "a2aServer.token.audience is required with a2aServer.enabled" .token.audience }}
+        - --a2a-server-token-allowed-clients={{ join "," .token.allowedClients }}
+        {{- with .token.allowPrivateIpJwksHosts }}
+        - --a2a-server-token-allow-private-ip-jwks-hosts={{ join "," . }}
+        {{- end }}
+        - --a2a-server-max-body-bytes={{ int64 .maxBodyBytes }}
+        - --a2a-server-min-token-lifetime={{ .minTokenLifetime }}
+        {{- if .caSecret }}
+        - --a2a-server-ca-file=/etc/klaus-gateway/a2a-server-ca/ca.crt
+        {{- else if .caFile }}
+        - --a2a-server-ca-file={{ .caFile }}
+        {{- end }}
+        {{- end }}
+        {{- if not .Values.obo.enabled }}
+        - --obo-muster-url={{ required "obo.musterUrl is required with a2aServer.enabled" .Values.obo.musterUrl }}
         {{- end }}
         {{- end }}
         ports:
@@ -292,12 +329,22 @@ spec:
           {{- with .Values.securityContext }}
             {{- . | toYaml | nindent 10 }}
           {{- end }}
-        {{- if or .Values.a2a.caSecret .Values.obo.enabled (include "refusals.on" .) }}
+        {{- if or .Values.a2a.caSecret .Values.obo.enabled (include "refusals.on" .) .Values.a2aServer.enabled }}
         volumeMounts:
         {{- if .Values.a2a.caSecret }}
         - name: kagent-ca
           mountPath: /etc/klaus-gateway/a2a
           readOnly: true
+        {{- end }}
+        {{- if .Values.a2aServer.enabled }}
+        - name: a2a-server-issuers
+          mountPath: /etc/klaus-gateway/a2a-server-issuers
+          readOnly: true
+        {{- if .Values.a2aServer.caSecret }}
+        - name: a2a-server-ca
+          mountPath: /etc/klaus-gateway/a2a-server-ca
+          readOnly: true
+        {{- end }}
         {{- end }}
         {{- if .Values.obo.enabled }}
         - name: obo-keys
@@ -318,7 +365,7 @@ spec:
           readOnly: true
         {{- end }}
         {{- end }}
-      {{- if or .Values.a2a.caSecret .Values.obo.enabled (include "refusals.on" .) }}
+      {{- if or .Values.a2a.caSecret .Values.obo.enabled (include "refusals.on" .) .Values.a2aServer.enabled }}
       volumes:
       {{- if .Values.a2a.caSecret }}
       - name: kagent-ca
@@ -327,6 +374,19 @@ spec:
           items:
           - key: ca.crt
             path: ca.crt
+      {{- end }}
+      {{- if .Values.a2aServer.enabled }}
+      - name: a2a-server-issuers
+        configMap:
+          name: {{ include "resource.default.name" . }}-a2a-server-issuers
+      {{- if .Values.a2aServer.caSecret }}
+      - name: a2a-server-ca
+        secret:
+          secretName: {{ .Values.a2aServer.caSecret }}
+          items:
+          - key: {{ .Values.a2aServer.caSecretKey | default "ca.crt" }}
+            path: ca.crt
+      {{- end }}
       {{- end }}
       {{- if .Values.obo.enabled }}
       - name: obo-keys

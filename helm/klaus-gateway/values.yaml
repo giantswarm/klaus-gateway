@@ -19,6 +19,11 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
+# -- Gateway pods. With slack.enabled, more than 1 needs `routing.store: valkey`
+# and `obo.store: secret`: the pods then share threads, turns, prompts and the
+# people's links, and the Deployment rolls with RollingUpdate. On any other
+# store it must stay 1 and the Deployment uses Recreate. Without Slack (the
+# A2A server alone) the pods hold no thread state and may scale.
 replicaCount: 1
 
 # Log level: debug, info, warn, error.
@@ -218,6 +223,76 @@ a2a:
   # x_agent-manager_ (the Agent Platform's server name).
   agentManagerToolsPrefix: ""
 
+# A2A server: an A2A client, such as an application's backend, talks A2A v1.0 to
+# the gateway at /a2a (Agent Card at /.well-known/agent-card.json) through
+# agentgateway. agentgateway checks the client's token against the issuer it
+# names and exchanges it at the installation's identity provider (RFC 8693);
+# the gateway receives only that platform token, checks it against
+# a2aServer.token and acts with it unchanged. The A2A tenant names the agent as
+# <organization>/<agent>. Requires a2a.enabled and obo.musterUrl (Sessions
+# start through agent-manager, called through muster); obo.enabled is not
+# needed. The agentgateway and identity provider configuration this relies on
+# is in docs/a2a-server.md: read it before enabling the channel.
+a2aServer:
+  enabled: false
+  # publicUrl is the gateway's public base URL the Agent Card names
+  # (e.g. https://klaus-gateway.example.com). Required when a2aServer.enabled.
+  publicUrl: ""
+  # issuers are the identity providers A2A clients get their token from, as
+  # the Agent Card declares them, rendered into a ConfigMap the gateway reads.
+  # agentgateway checks their tokens; list the same issuers there. At least
+  # one is required when a2aServer.enabled. Each entry:
+  #   name: the issuer's security scheme in the Agent Card (unique).
+  #   issuer: the issuer's identifier (unique).
+  #   audience: the client a token must be issued for.
+  #   tokenUrl: the issuer's token endpoint. Set, the Agent Card declares
+  #     the issuer as an OAuth 2.0 client credentials scheme at it.
+  #   metadataUrl: the issuer's RFC 8414 authorization server metadata the
+  #     OAuth 2.0 scheme names. Needs tokenUrl. Not Dex's OpenID Connect
+  #     discovery document.
+  #   openIdConnectUrl: without tokenUrl, the card declares the issuer as an
+  #     OpenID Connect scheme at this discovery document. Empty means
+  #     <issuer>/.well-known/openid-configuration. Excludes tokenUrl.
+  issuers: []  # @schema item: object; itemRequired: [name, issuer, audience]; itemAdditionalProperties: false; itemProperties: {"name": {"type": "string"}, "issuer": {"type": "string"}, "audience": {"type": "string"}, "tokenUrl": {"type": "string"}, "metadataUrl": {"type": "string"}, "openIdConnectUrl": {"type": "string"}}
+  # token is the platform token agentgateway sends after its exchange: an ID
+  # token of the installation's identity provider.
+  token:
+    # issuer is the token's iss, exactly (e.g. https://dex.example.com).
+    # Required when a2aServer.enabled.
+    issuer: ""
+    # jwksUrl is the issuer's key set over https (Dex: <issuer>/keys).
+    # Required when a2aServer.enabled.
+    jwksUrl: ""
+    # audience is the client the token must be issued for: one of the
+    # audiences agentgateway's exchange requests. Required when
+    # a2aServer.enabled.
+    audience: ""
+    # allowedClients are the only clients whose tokens are accepted (azp, or
+    # the only aud): agentgateway's exchange client. Required when
+    # a2aServer.enabled.
+    allowedClients: []  # @schema item: string
+    # allowPrivateIpJwksHosts are hostnames whose jwksUrl may resolve to a
+    # private address (an in-cluster identity provider). Any other private,
+    # loopback or link-local address is refused.
+    allowPrivateIpJwksHosts: []  # @schema item: string
+  # maxBodyBytes caps an /a2a request body; a larger one is refused with
+  # 413 before it is decoded. 2 MiB by default.
+  maxBodyBytes: 2097152
+  # minTokenLifetime is the least lifetime the platform token must have left
+  # when a request runs with it: the agent keeps it for the whole turn and
+  # cannot renew it. The identity provider's ID token lifetime (Dex's
+  # expiry.idTokens) must be longer, or every request is refused with 502.
+  minTokenLifetime: 25m
+  # caSecret names a Secret (key ca.crt) with a CA bundle trusted for
+  # a2aServer.token.jwksUrl in addition to the system roots, mounted at
+  # /etc/klaus-gateway/a2a-server-ca/ca.crt. Empty trusts the system roots only.
+  caSecret: ""
+  # caFile is a path inside the container to a CA bundle for
+  # a2aServer.token.jwksUrl. caSecret takes precedence.
+  caFile: ""
+  # Key of the CA bundle in caSecret.
+  caSecretKey: ca.crt
+
 # Slack channel adapter.
 # Disabled by default. To enable, set slack.enabled: true and provide a
 # Kubernetes Secret named by slack.secretName containing the following keys:
@@ -305,8 +380,11 @@ slack:
 # When enabled, the gateway acts as a muster OAuth client: a human links their
 # Slack identity once via a browser PKCE flow, after which the gateway mints a
 # fresh human muster token per Slack turn (the agent acts as the human, not
-# pure M2M). It mounts /auth/slack/link, /auth/slack/callback and the CIMD
-# document at /auth/slack/client.json.
+# pure M2M). It mounts /auth/slack/link, /auth/slack/callback, the CIMD
+# document at /auth/slack/client.json and /auth/slack/return, where muster sends
+# the browser back after a URL elicitation on its origin (add
+# <callbackBaseUrl>/auth/slack/return to muster's
+# oauth.mcpClient.postLoginRedirectAllowlist).
 #
 # Client registration uses CIMD (Client ID Metadata Documents), not Dynamic
 # Client Registration: the OAuth client_id is the public URL of the CIMD
@@ -316,6 +394,8 @@ slack:
 obo:
   enabled: false
   # musterUrl is the muster authorization-server base URL (RFC 8414 discovery).
+  # Use muster's public origin (its oauth.mcpClient.publicUrl): only links on
+  # this origin get the gateway's return.
   musterUrl: ""
   # callbackBaseUrl is the gateway's public, externally reachable base URL
   # (e.g. https://agentgateway.example.com). The muster redirect URI and the
@@ -352,7 +432,8 @@ obo:
   # -> a ReadWriteOnce PVC so links survive pod recreation. With a single RWO
   # claim mounted the Deployment uses the Recreate strategy (the old pod must
   # release the volume before the new one mounts it), whichever backend reads
-  # it; the secret backend without persistence mounts nothing and rolls.
+  # it; with Slack enabled on a store the pods do not share it uses Recreate
+  # anyway (replicaCount).
   persistence:
     enabled: false
     size: 64Mi

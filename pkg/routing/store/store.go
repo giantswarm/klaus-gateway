@@ -12,6 +12,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -53,6 +54,9 @@ func ParseKey(s string) (Key, error) {
 		ThreadID:  unescape(parts[2]),
 	}, nil
 }
+
+// ErrConflict reports that an update exhausted its compare-and-set attempts.
+var ErrConflict = errors.New("store: entry kept changing under concurrent writers")
 
 // skippedKeysOnce guards the one Info line per process. Readiness lists on
 // every probe for the memory and bolt stores, so the per-call record has to
@@ -107,18 +111,11 @@ type Entry struct {
 	// the conversation's A2A turns are routed to. The field, its JSON name
 	// and InstanceCreator's keep the names rows are stored under.
 	AgentInstanceID string `json:"agent_instance_id,omitempty"`
-	// TaskID is the A2A task running on AgentInstanceID while a turn is in
-	// flight, cleared when the turn ends. A gateway that restarts mid-turn finds
-	// here the tasks it has to resubscribe to.
+	// TaskID identifies the A2A task whose channel delivery is unacknowledged.
 	TaskID string `json:"task_id,omitempty"`
-	// Resume is the channel-private data needed to deliver TaskID's result
-	// after a restart (the channel adapter owns its keys). Set with TaskID.
-	Resume map[string]string `json:"resume,omitempty"`
-	// Delivered is what the channel adapter has already rendered of TaskID's
-	// turn, written as the turn streams, so the process that resubscribes
-	// after a restart continues the reply where this one left it instead of
-	// repeating it. Reset with TaskID, cleared with it.
-	Delivered Delivered `json:"delivered,omitzero"`
+	// Recovery and DeliveryProgress belong to TaskID and are cleared with it.
+	Recovery         map[string]string `json:"resume,omitempty"`
+	DeliveryProgress DeliveryProgress  `json:"delivered,omitzero"`
 	// Share is the Session share the thread's granted users run their
 	// turns through: the session belongs to its creator, and the share lets
 	// another person act on it as themselves. Bound to AgentInstanceID and
@@ -147,6 +144,19 @@ type Entry struct {
 	// Session pass without asking again. Names only, never a grant. Dropped
 	// with the binding, and whenever Workspace changes.
 	WorkspaceReaders []string `json:"workspace_readers,omitempty"`
+	// RequestGenerations holds, for the base request id of a Session start
+	// (the thread, its agent and its workspace hashed), the generation the
+	// thread's next start under it takes. A start spends its request id when
+	// agent-manager answers it with a Session of another Agent (one older than
+	// v4.2.0-rc.2 drops public): the controller keeps that request id for that
+	// Session, so the next start takes the generation after it, a request id of
+	// its own. The binding's request id is spent the same way when its Session
+	// is deleted (a reset, or a Session the controller no longer has): the
+	// controller keeps a deleted Session's request id too. A base no start
+	// spent has no entry and starts under the base id itself. Kept across a
+	// rebind, a reset and the end of a conversation; it goes when the store
+	// drops the row.
+	RequestGenerations map[string]int `json:"request_generations,omitempty"`
 	// Initiator is the user whose mention launched the thread, and Granted the
 	// users that initiator allowed into it. Written by the channel adapter:
 	// the facts it cannot recover after a restart.
@@ -233,11 +243,8 @@ func (w *WorkspaceChoice) String() string {
 	}
 }
 
-// Delivered is the part of an in-flight turn's reply that has reached the
-// channel: the answer text that landed and the message it landed in. A
-// resubscription after a restart is handed the whole answer at completion, so
-// this is what lets it post only the text that follows.
-type Delivered struct {
+// DeliveryProgress identifies rendered output so recovery can skip its prefix.
+type DeliveryProgress struct {
 	// TextLen is the length, in bytes, of the answer text posted so far.
 	TextLen int `json:"text_len,omitempty"`
 	// StreamTS is the streamed message the answer is landing in, empty when
@@ -250,7 +257,7 @@ type Delivered struct {
 
 // IsZero reports whether nothing has been delivered; encoding/json's omitzero
 // drops the field then.
-func (d Delivered) IsZero() bool {
+func (d DeliveryProgress) IsZero() bool {
 	return d.TextLen == 0 && d.StreamTS == ""
 }
 
@@ -286,6 +293,9 @@ type Review struct {
 	Team string `json:"team"`
 	Text string `json:"text"`
 	Link string `json:"link,omitempty"`
+	// Summary is the ask in one line, what the message is shortened to once
+	// the review is decided; "" for the first line of Text.
+	Summary string `json:"summary,omitempty"`
 	// Actor is the email of the person whose action the review decides; ""
 	// for a review without one. Their own approval is refused.
 	Actor string `json:"actor,omitempty"`
@@ -443,18 +453,88 @@ type ReviewStore interface {
 	UpdateReview(ctx context.Context, id string, mutate func(r *Review) bool) (found bool, err error)
 }
 
-// Store is the routing-table backend, and the review store with it: one
-// durable state for the gateway.
+// DedupRecord tracks an inbound delivery by its event ID or message key, or
+// marks a once-per-window notice as posted. This is application state, not a protocol authorization decision.
+type DedupRecord struct {
+	// Holder identifies the delivery holding the reservation; empty once accepted.
+	Holder string `json:"holder,omitempty"`
+	// Accepted means preparation before acknowledgement succeeded, not execution.
+	Accepted bool `json:"accepted,omitempty"`
+	// ExpiresAt ends the reservation, the accepted delivery's retention or
+	// the notice's window.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Expired reports whether the record has expired; the zero record is expired.
+func (a DedupRecord) Expired(now time.Time) bool {
+	return !now.Before(a.ExpiresAt)
+}
+
+// DedupStore keeps delivery reservations, accepted delivery markers and
+// once-per-window notice marks by key.
+type DedupStore interface {
+	// UpdateDedup applies mutate to the record at key, the zero
+	// DedupRecord when none is live, and writes the result when mutate
+	// returns true; a record mutate leaves expired is removed. The
+	// read-modify-write is atomic against every other writer of the key,
+	// replicas included, as Update's is: mutate may run more than once and
+	// must derive what it reports from the record it is given.
+	UpdateDedup(ctx context.Context, key string, mutate func(record *DedupRecord, found bool) bool) error
+}
+
+// ElicitationPromptRecord is a URL elicitation prompt a channel adapter posted
+// and the person it asked: what answering it continues, and whether it was
+// answered. It is application state, not an OAuth grant or an MCP
+// elicitation: the adapter's continuation carries those as it got them.
+type ElicitationPromptRecord struct {
+	// UserID is the channel user the prompt asks; only their answer counts.
+	UserID string `json:"user_id"`
+	// Answered is set by the first answer that counts. The record stays until
+	// it expires so a later answer is told the prompt was answered.
+	Answered bool `json:"answered,omitempty"`
+	// ReturnKeySHA256 is the SHA-256 of the random key the prompt's link
+	// carries back to the gateway; empty when the link carries none. The key
+	// itself is never stored.
+	ReturnKeySHA256 []byte `json:"return_key_sha256,omitempty"`
+	// Continuation is what answering the prompt runs, in the adapter's own
+	// encoding.
+	Continuation json.RawMessage `json:"continuation,omitempty"`
+	// ExpiresAt ends the prompt: after it no answer continues anything.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Expired reports whether the record has expired; the zero record is expired.
+func (p ElicitationPromptRecord) Expired(now time.Time) bool {
+	return !now.Before(p.ExpiresAt)
+}
+
+// ElicitationPromptStore keeps elicitation prompt records by the prompt's id.
+type ElicitationPromptStore interface {
+	// UpdateElicitationPrompt applies mutate to the record at id, the zero
+	// ElicitationPromptRecord when none is live, and writes the result when mutate returns true; a
+	// record mutate leaves expired is removed. The read-modify-write is
+	// atomic against every other writer of the id, replicas included, as
+	// UpdateDedup's is: mutate may run more than once and must derive what it
+	// reports from the record it is given.
+	UpdateElicitationPrompt(ctx context.Context, id string, mutate func(record *ElicitationPromptRecord, found bool) bool) error
+}
+
+// Store is the routing-table backend, and the review, deduplication and
+// elicitation prompt stores with it: one durable state for the gateway.
 type Store interface {
 	Get(ctx context.Context, k Key) (Entry, bool, error)
 	List(ctx context.Context) ([]KeyEntry, error)
 	// Update applies mutate to the entry at k — the zero Entry when none is
-	// live — and writes the result when mutate returns true. Read-modify-write
-	// by different writers on one key (a channel's grant, the facade's task
-	// record, the binding) is serialised inside the process, so no writer loses
-	// another's fields. A second replica is not protected: the stores have no
-	// CAS here (UpdateReview has one).
+	// live — and writes the result when mutate returns true. The
+	// read-modify-write is atomic against every other writer of the entry
+	// (a channel's grant, the facade's task record, the binding), replicas
+	// included: a backend shared by processes writes only when the entry is
+	// unchanged since it was read and re-reads otherwise, so mutate may run
+	// more than once and must derive what it reports from the entry it is
+	// given. A backend that keeps losing that race fails with ErrConflict.
 	Update(ctx context.Context, k Key, mutate func(e *Entry, found bool) bool) error
 	ReviewStore
+	DedupStore
+	ElicitationPromptStore
 	Close() error
 }

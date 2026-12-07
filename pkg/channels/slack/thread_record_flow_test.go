@@ -3,7 +3,7 @@ package slack_test
 import (
 	"context"
 	"errors"
-	"strings"
+	"net/http"
 	"testing"
 	"time"
 
@@ -45,11 +45,7 @@ func TestThreadRecord_AgentInitiatorAndGrantSurviveRestart(t *testing.T) {
 	require.Eventually(t, func() bool { return gw1.dispatchCount() == 1 }, flowWait, 50*time.Millisecond)
 	require.Equal(t, "issue-agent", dispatched1()[0].AgentRef)
 	sendAccessInteraction(t, srv1, "U1", accessAllowAction, "900.1", "U2", api.URL+"/response")
-	// The click is acknowledged before the grant is written: the handler runs on
-	// its own goroutine and rewrites the prompt through the response URL right
-	// after granting, so that rewrite is the proof the grant landed. Without it
-	// U2's reply below can reach the second adapter first and be parked in its
-	// own pendingAccess map, which nothing drains.
+	// The response rewrite follows the grant; the HTTP acknowledgement does not.
 	fake.waitForPath(t, "response", 1)
 	reads := len(fake.pathCalls("conversations.replies"))
 
@@ -68,8 +64,7 @@ func TestThreadRecord_AgentInitiatorAndGrantSurviveRestart(t *testing.T) {
 }
 
 // When the routing store is down the access policy cannot record the
-// initiator. The turn must stop with a notice to its author — not park the
-// message and ask that same author to approve themself.
+// initiator. Admission stays retryable without asking the author for consent.
 func TestThreadRecord_StoreOutageStopsTheTurn(t *testing.T) {
 	fake := newFakeSlackAPI()
 	gw, _ := capturingGateway()
@@ -77,11 +72,7 @@ func TestThreadRecord_StoreOutageStopsTheTurn(t *testing.T) {
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL, channelMode)
 
 	gw.openConversation(t, "C1", "910.1", "U1", "test-agent")
-	sendEvent(t, srv, mention("U1", "check the cluster", "910.1", ""))
-	require.Eventually(t, func() bool {
-		return strings.Contains(allText(fake.pathCalls("chat.postEphemeral")), "thread state could not be read")
-	}, flowWait, 50*time.Millisecond, "the author gets the store-unavailable notice")
-	time.Sleep(150 * time.Millisecond)
+	require.Equal(t, http.StatusServiceUnavailable, sendEvent(t, srv, mention("U1", "check the cluster", "910.1", "")))
 	require.Zero(t, gw.dispatchCount(), "no turn runs without a thread record")
 	require.NotContains(t, allText(fake.pathCalls("chat.postEphemeral")), "allowed to instruct",
 		"no consent prompt is posted about the author to the author")
