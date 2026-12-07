@@ -733,3 +733,51 @@ func TestSessionConnect_OtherHeldStartStillAskedIsPromptedAgain(t *testing.T) {
 	require.Eventually(t, func() bool { return accepter.count() == 2 }, flowWait, 20*time.Millisecond,
 		"the new prompt's Done accepts, the earlier one's does not")
 }
+
+// The person's next turn in one thread goes through without a Done (they
+// signed in elsewhere): that thread's held message stays unsent, and the
+// person's other thread waiting on a Session start runs its held message as a
+// new call, with no elicitation accepted.
+func TestSessionConnect_NextTurnRetriesThePersonsOtherHeldStarts(t *testing.T) {
+	var dispatched struct {
+		mu   sync.Mutex
+		msgs []channels.InboundMessage
+	}
+	gw := &stubGateway{deltas: []channels.OutboundDelta{{Content: "ok"}, {Done: true}}}
+	gw.dispatchErr = sessionConnectChallenge()
+	gw.onDispatch = func(msg channels.InboundMessage) {
+		dispatched.mu.Lock()
+		dispatched.msgs = append(dispatched.msgs, msg)
+		dispatched.mu.Unlock()
+	}
+	accepter := &fakeAccepter{}
+	fake, srv, _ := sessionConnectAdapter(t, gw, accepter, func(a *slackadapter.Adapter) {
+		a.OBO = perUserOBO{tokens: map[string]string{"U1": "tok", "U2": "tok-2"}}
+	})
+	heldStartThreads(t, gw, fake, srv)
+
+	gw.mu.Lock()
+	gw.dispatchErr = nil
+	gw.mu.Unlock()
+	sendEvent(t, srv, mention("U1", "and now?", "301.000", "300.000"))
+
+	require.Eventually(t, func() bool {
+		dispatched.mu.Lock()
+		defer dispatched.mu.Unlock()
+		return len(dispatched.msgs) == 5
+	}, flowWait, 20*time.Millisecond, "the new turn and the other thread's held message run")
+	time.Sleep(100 * time.Millisecond)
+	dispatched.mu.Lock()
+	texts := map[string]string{}
+	for _, msg := range dispatched.msgs[3:] {
+		texts[msg.ThreadID] = msg.Text
+	}
+	dispatched.mu.Unlock()
+	require.Equal(t, map[string]string{"300.000": "and now?", "310.000": "and in glean?"}, texts)
+	require.Equal(t, 5, gw.dispatchCount(), "the first thread's held message stays unsent")
+	require.Zero(t, accepter.count(), "no elicitation is accepted")
+	require.Eventually(t, func() bool {
+		return strings.Count(allText(updatesIn(fake, "C1")), "<@U1> is done.") == 2
+	}, flowWait, 20*time.Millisecond, "both lines settle")
+	require.Empty(t, updatesIn(fake, "U2"), "another person's card is not touched")
+}

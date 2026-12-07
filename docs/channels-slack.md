@@ -133,10 +133,11 @@ creates one, which a turn that switches agents does mid-thread.
   the start) gets the generic prompt (`docs/slack-hitl-surface.md` section 7), to the person
   alone, with the message held behind it; *Done*, or muster's return, retries the start and the
   held message then runs as the first turn. A retry muster refuses drops the held message. Once
-  muster ran the start after *Done*, each other thread where the same person waits on a
-  Session start runs its held message as a new call: what muster asked (a sign-in to a server)
-  is often the person's, so muster runs that start too, or asks again and the thread is
-  prompted again. That thread's own *Done* then continues nothing. The
+  a start went through behind its prompt (after *Done*, muster's return, or the person's next
+  turn in that thread), each other thread where the same person waits on a Session start runs
+  its held message as a new call: what muster asked (a sign-in to a server) is often the
+  person's, so muster runs that start too, or asks again and the thread is prompted again.
+  That thread's own *Done* then continues nothing. The
   hold is an elicitation prompt record in the routing store for 30 minutes, so a click or muster's return
   reaching any process continues it. A collaborator whose turn would start the
   owner's Session (nothing bound yet) meets the owner's challenge: they get a private note

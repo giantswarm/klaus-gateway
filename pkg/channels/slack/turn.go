@@ -114,7 +114,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// A Session start that went through settles the thread's Connect prompt
 	// surfaces, however the person connected. The card does not say the held
 	// message is on its way: this turn is a new message, or the held one that
-	// another thread's Done retried (retryHeldStartsOf).
+	// another thread's settled prompt retried (retryHeldStartsOf).
 	a.settleSessionConnect(ctx, msg.ChannelID, slackUser, msg.ThreadID, sessionConnectSignedIn)
 
 	// The turn context feeds the whole stream so a stop cancels the turn, and an

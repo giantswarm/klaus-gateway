@@ -113,17 +113,20 @@ func (a *Adapter) takeSessionConnect(ctx context.Context, slackChannel, slackUse
 }
 
 // retryHeldStartsOf retries the Session start of every other thread where
-// slackUser waits behind a Connect prompt, once muster ran the start of the
-// thread at done after their Done. muster's URL elicitations are per call, but
-// what they ask for (a sign-in to a server) is often the person's, not the
-// thread's, and only muster knows which: each thread's held message runs as a
-// new call, which muster runs, settling the thread's surfaces as the person's
-// next turn does, or answers with an elicitation, which prompts there again.
-// A thread's latest prompt is marked answered first, so its own Done, on any
-// replica, runs the message no second time; its earlier prompts expire with it.
-// Threads are found by reading every live row, as an account link does: the
-// person, not the thread, is what they share.
-func (a *Adapter) retryHeldStartsOf(ctx context.Context, slackUser string, done store.Key) {
+// slackUser waits behind an elicitation prompt, once the start of the thread
+// at settled went through behind its own prompt: after Done or muster's return
+// accepted it, or on the person's next turn there. muster's URL elicitations
+// are per call, but what they ask for (a sign-in to a server) is often the
+// person's, not the thread's, and only muster knows which: each thread's held
+// message runs as a new call, which muster runs, settling the thread's
+// surfaces as the person's next turn does, or answers with an elicitation,
+// which prompts there again. The other thread's elicitation is not accepted:
+// the person did not answer it. A thread's latest prompt is marked answered
+// first, so its own Done, on any replica, runs the message no second time; its
+// earlier prompts are marked answered with it. Threads are found by reading
+// every live row, as an account link does: the person, not the thread, is
+// what they share.
+func (a *Adapter) retryHeldStartsOf(ctx context.Context, slackUser string, settled store.Key) {
 	if a.gw == nil {
 		return
 	}
@@ -136,7 +139,7 @@ func (a *Adapter) retryHeldStartsOf(ctx context.Context, slackUser string, done 
 	}
 	now := time.Now()
 	for _, row := range rows {
-		if row.Key == done || len(row.Entry.Held) == 0 {
+		if row.Key == settled || len(row.Entry.Held) == 0 {
 			continue
 		}
 		s, ok := a.heldOf(row.Key.ThreadID, row.Entry.Held).SessionConnects[slackUser]
@@ -150,7 +153,7 @@ func (a *Adapter) retryHeldStartsOf(ctx context.Context, slackUser string, done 
 			continue
 		}
 		a.invalidatePrompts(ctx, s.PromptIDs[:len(s.PromptIDs)-1])
-		a.Logger.Info("slack: held Session start retried after another thread's Done", "user", slackUser, "thread", row.Key.ThreadID)
+		a.Logger.Info("slack: held Session start retried after another thread's start went through", "record", "session_connect_retried", "user", slackUser, "thread", row.Key.ThreadID, "settled_thread", settled.ThreadID)
 		a.background(func(ctx context.Context) { a.runHeldStart(ctx, entry) })
 	}
 }
@@ -303,10 +306,11 @@ const (
 // own click, which then runs the held message, by its Not now, and by the
 // person's next turn in the thread that starts its Session, however they
 // signed in (another thread's prompt, another muster client), when the held
-// message stays unsent and the card must not say otherwise. The prompts'
-// prompts are marked answered with the surfaces, so a stale button runs no held
-// message after the fact. The ephemeral is replaced through its click's
-// response_url by the continuation.
+// message stays unsent and the card must not say otherwise. The prompts are
+// marked answered with the surfaces, so a stale button runs no held message
+// after the fact. The ephemeral is replaced through its click's response_url
+// by the continuation. A prompt whose Session start went through (delivered or
+// signed in) retries the person's other held starts (retryHeldStartsOf).
 func (a *Adapter) settleSessionConnect(ctx context.Context, slackChannel, slackUser, threadID string, outcome sessionConnectOutcome) {
 	line, card := sessionConnectConnectedFormat, sessionConnectCardConnected
 	switch outcome {
@@ -315,21 +319,26 @@ func (a *Adapter) settleSessionConnect(ctx context.Context, slackChannel, slackU
 	case sessionConnectDeclined:
 		line, card = sessionConnectDeclinedFormat, connectorDeclinedNotice
 	}
-	a.settleSessionConnectAs(ctx, slackChannel, slackUser, threadID, fmt.Sprintf(line, slackUser), card)
+	if !a.settleSessionConnectAs(ctx, slackChannel, slackUser, threadID, fmt.Sprintf(line, slackUser), card) || outcome == sessionConnectDeclined {
+		return
+	}
+	settled := slackThreadKey(slackChannel, threadID)
+	a.background(func(ctx context.Context) { a.retryHeldStartsOf(ctx, slackUser, settled) })
 }
 
 // settleSessionConnectAs is settleSessionConnect with the line and the card
-// rewritten to line and card.
-func (a *Adapter) settleSessionConnectAs(ctx context.Context, slackChannel, slackUser, threadID, line, card string) {
+// rewritten to line and card. It reports whether (slackUser, threadID) had
+// live surfaces to settle.
+func (a *Adapter) settleSessionConnectAs(ctx context.Context, slackChannel, slackUser, threadID, line, card string) bool {
 	ctx, release, err := a.lockSessionConnect(ctx, slackChannel, threadID)
 	if err != nil {
 		a.Logger.Warn("slack: session connect settlement unavailable", "thread", threadID, "error", err)
-		return
+		return false
 	}
 	defer release()
 	s, ok := a.takeSessionConnect(ctx, slackChannel, slackUser, threadID)
 	if !ok {
-		return
+		return false
 	}
 	a.invalidatePrompts(ctx, s.PromptIDs)
 	client := a.apiClient()
@@ -345,6 +354,7 @@ func (a *Adapter) settleSessionConnectAs(ctx context.Context, slackChannel, slac
 			a.Logger.Warn("slack: rewrite session connect card failed", "thread", s.ThreadTS, "error", err)
 		}
 	}
+	return true
 }
 
 // postConnectPromptMessage posts a Connect prompt as a message of the
