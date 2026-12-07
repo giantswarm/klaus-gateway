@@ -238,18 +238,15 @@ func (e *OrganizationLookupError) Error() string {
 
 func (e *OrganizationLookupError) Unwrap() error { return e.Cause }
 
-// ConnectRequiredError is the sign-in muster asks for on the way to the
-// controller: the caller is signed in, but the muster server a call goes
-// through (agent-manager, for a Session start) waits for their one-time
-// consent. Not ErrNoIdentity: a channel answers it with its Connect prompt,
-// never the sign-in prompt, and once the person agreed to open the link
-// accepts the sign-in, which runs the call again.
+// ConnectRequiredError carries a URL mode elicitation muster requires before
+// running a controller call. The caller has an identity; a channel presents
+// its Connect prompt and retries the call when they accept.
 type ConnectRequiredError struct {
-	SignIn *muster.SignIn
+	URLElicitation *muster.URLElicitation
 }
 
 func (e *ConnectRequiredError) Error() string {
-	return "a2a: muster waits for the caller's sign-in"
+	return "a2a: muster requires a URL elicitation"
 }
 
 // TokenRefusedError is muster refusing to run a call as the caller's token

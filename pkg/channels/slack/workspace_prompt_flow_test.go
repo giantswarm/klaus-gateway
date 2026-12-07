@@ -74,7 +74,7 @@ func (wm *fakeWorkspaceManager) challengeFor(call mustertest.Call) *mustertest.A
 	if !wm.challenged[strings.TrimPrefix(call.Bearer, "Bearer ")] {
 		return nil
 	}
-	return &mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in to workspace-manager to continue.", URL: workspaceManagerSignInLink}}
+	return &mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in to workspace-manager to continue.", URL: workspaceManagerSignInLink}}
 }
 
 // gitlabSignInLink is the link muster's core_auth_login answers for
@@ -180,7 +180,7 @@ func newFakeWorkspaceManager(t *testing.T) *fakeWorkspaceManager {
 			if call.Args["server"] != "gitlab-manager" {
 				return mustertest.Answer{IsError: true, Text: "server not found"}
 			}
-			return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in to gitlab-manager to continue.", URL: gitlabSignInLink}}
+			return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in to gitlab-manager to continue.", URL: gitlabSignInLink}}
 		},
 	}
 	t.Cleanup(wm.Close)
@@ -211,7 +211,7 @@ func withWorkspaces(wm *fakeWorkspaceManager) func(*slackadapter.Adapter) {
 		channelMode(a)
 		a.OBO = &multiUserOBO{linked: workspaceLinked}
 		a.Workspaces = workspaces.New(muster.NewClient(wm.URL), workspaceToolsPrefix)
-		a.SignIns = muster.NewClient(wm.URL)
+		a.URLElicitations = muster.NewClient(wm.URL)
 	}
 }
 

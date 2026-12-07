@@ -109,11 +109,11 @@ func TestMintPrompt_StoresOnlyTheReturnKeysHash(t *testing.T) {
 // Done or by muster's return, with everything it holds; of two answers on
 // two replicas one counts and the other is told the prompt was answered.
 func TestElicitationPrompt_ContinuesOnAnotherReplica(t *testing.T) {
-	signIn := &muster.SignIn{}
-	require.NoError(t, json.Unmarshal([]byte(`{"url":"https://muster.example/s","elicitation_id":"e1","tool":"x_agent-manager_start_session","arguments":{"requestId":"r1"},"input_request_id":"k","request_state":"rs"}`), signIn))
+	elicitation := &muster.URLElicitation{}
+	require.NoError(t, json.Unmarshal([]byte(`{"url":"https://muster.example/s","elicitation_id":"e1","tool":"x_agent-manager_start_session","arguments":{"requestId":"r1"},"input_request_id":"k","request_state":"rs"}`), elicitation))
 	held := heldMessageOf(channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "1.0", SenderID: "U1", Text: "hello"}, "C1", time.Now().UTC().Truncate(time.Second))
 	posted := elicitationContinuation{
-		slackUser: "U1", channel: "C1", threadTS: "1.0", signIn: signIn, held: &held,
+		slackUser: "U1", channel: "C1", threadTS: "1.0", elicitation: elicitation, held: &held,
 		answer:   &decisionAnswer{choice: 2, text: "why"},
 		decision: teamReviewDecision{deny: true, reason: "no"},
 		reply:    conversationReply{channel: "C9", ts: "9.9"},
@@ -200,53 +200,53 @@ func TestPromptAnswer_ShutdownDoesNotConsume(t *testing.T) {
 	}
 }
 
-func TestSignInLinkText(t *testing.T) {
+func TestExternalLinkText(t *testing.T) {
 	t.Run("ascii domain", func(t *testing.T) {
-		text := signInLinkText("https://muster.example/oauth/proxy/start?state=a&b=1")
+		text := externalLinkText("https://muster.example/oauth/proxy/start?state=a&b=1")
 		require.Equal(t, "Opens *muster.example*\n`https://muster.example/oauth/proxy/start?state=a&amp;b=1`", text,
 			"the whole link as written, in code; its domain in bold")
 	})
 	t.Run("punycode domain", func(t *testing.T) {
-		text := signInLinkText("https://xn--mster-kva.example/start")
+		text := externalLinkText("https://xn--mster-kva.example/start")
 		require.Contains(t, text, "Opens *xn--mster-kva.example*")
 		require.Contains(t, text, "`https://xn--mster-kva.example/start`")
-		require.Contains(t, text, signInLinkPunycodeWarning)
+		require.Contains(t, text, externalLinkPunycodeWarning)
 	})
 	t.Run("unicode domain shows its punycode form", func(t *testing.T) {
-		text := signInLinkText("https://müster.example/start")
+		text := externalLinkText("https://müster.example/start")
 		require.Contains(t, text, "Opens *xn--mster-kva.example*")
 		require.Contains(t, text, "`https://müster.example/start`", "the link itself stays as given")
-		require.Contains(t, text, signInLinkPunycodeWarning)
+		require.Contains(t, text, externalLinkPunycodeWarning)
 	})
 }
 
-func TestSignInPromptText(t *testing.T) {
-	text := signInPromptText("*muster* asks you to sign in:", "Sign in to <github>.\nNow.", "https://muster.example/s", "Then continue.")
+func TestExternalLinkPromptText(t *testing.T) {
+	text := externalLinkPromptText("*muster* asks you to sign in:", "Sign in to <github>.\nNow.", "https://muster.example/s", "Then continue.")
 	require.Equal(t, "*muster* asks you to sign in:\n>Sign in to &lt;github&gt;.\n>Now.\nOpens *muster.example*\n`https://muster.example/s`\nThen continue.", text)
 }
 
-func TestSignInLinkText_Warnings(t *testing.T) {
+func TestExternalLinkText_Warnings(t *testing.T) {
 	t.Run("upper-case ascii domain gets no warning", func(t *testing.T) {
-		text := signInLinkText("https://Muster.Example/start")
-		require.NotContains(t, text, signInLinkPunycodeWarning)
+		text := externalLinkText("https://Muster.Example/start")
+		require.NotContains(t, text, externalLinkPunycodeWarning)
 	})
 	t.Run("unicode domain without a punycode form is shown as written, with the warning", func(t *testing.T) {
 		link := "https://\u0300muster.example/start"
-		require.NoError(t, muster.ValidateSignInURL(link))
-		text := signInLinkText(link)
+		require.NoError(t, muster.ValidateElicitationURL(link))
+		text := externalLinkText(link)
 		require.Contains(t, text, "Opens *\u0300muster.example*")
-		require.Contains(t, text, signInLinkPunycodeWarning)
+		require.Contains(t, text, externalLinkPunycodeWarning)
 	})
 }
 
-func TestSignInPromptText_LinkIsNeverCut(t *testing.T) {
-	link := "https://muster.example/s?" + strings.Repeat("a", muster.SignInURLMaxBytes-len("https://muster.example/s?"))
-	require.NoError(t, muster.ValidateSignInURL(link))
-	lead := fmt.Sprintf(signInPromptLead, strings.Repeat("&", signInServerNameMaxRunes))
-	text := signInPromptText(lead, strings.Repeat("<x>\n", 400), link, signInPromptTail)
+func TestExternalLinkPromptText_LinkIsNeverCut(t *testing.T) {
+	link := "https://muster.example/s?" + strings.Repeat("a", muster.ElicitationURLMaxBytes-len("https://muster.example/s?"))
+	require.NoError(t, muster.ValidateElicitationURL(link))
+	lead := fmt.Sprintf(elicitationPromptLead, strings.Repeat("&", elicitationServerNameMaxRunes))
+	text := externalLinkPromptText(lead, strings.Repeat("<x>\n", 400), link, elicitationPromptTail)
 	require.LessOrEqual(t, utf8.RuneCountInString(text), slackSectionTextMax)
 	require.Contains(t, text, "`"+link+"`")
-	require.True(t, strings.HasSuffix(text, signInPromptTail))
+	require.True(t, strings.HasSuffix(text, elicitationPromptTail))
 }
 
 func TestConnectPromptBlocks_TextIsVerbatim(t *testing.T) {
@@ -280,7 +280,7 @@ func TestElicitationOpenButtonLabel_NamesTheHost(t *testing.T) {
 func TestElicitationHeading(t *testing.T) {
 	require.Equal(t, "*Alert Review wants to acknowledge &lt;P123&gt;.*", elicitationHeading("muster", "Alert Review wants\nto acknowledge <P123>."))
 	require.Equal(t, "*muster* asks you to open a link so the agent can continue.", elicitationHeading("muster", "  "))
-	require.LessOrEqual(t, utf8.RuneCountInString(elicitationHeading("muster", strings.Repeat("a", 2*signInMessageMaxRunes))), signInMessageMaxRunes+2)
+	require.LessOrEqual(t, utf8.RuneCountInString(elicitationHeading("muster", strings.Repeat("a", 2*elicitationMessageMaxRunes))), elicitationMessageMaxRunes+2)
 }
 
 // A declinable prompt is a URL elicitation's: Open, Done and Not now, Done and
@@ -356,7 +356,7 @@ func TestPromptLink_DropsTheLinksOwnRedirect(t *testing.T) {
 // button always shows the registrable domain the link opens ; a host whose last two labels alone do not fit is left off.
 func TestElicitationOpenButtonLabel_KeepsTheRightEndOfALongHost(t *testing.T) {
 	link := "https://muster.example.com." + strings.Repeat("a", 60) + ".evil.example/approvals/x"
-	require.NoError(t, muster.ValidateSignInURL(link))
+	require.NoError(t, muster.ValidateElicitationURL(link))
 	label := elicitationOpenButtonLabel(link)
 	require.LessOrEqual(t, utf8.RuneCountInString(label), 75)
 	require.Equal(t, "Open ↗ …evil.example", label)

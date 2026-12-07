@@ -335,8 +335,8 @@ func (h *Handler) refusal(ctx context.Context, op string, err error) error {
 		// agent-manager answered and the agent's namespace is in none of the
 		// caller's organizations; a lookup it did not answer stays internal.
 		return fmt.Errorf("%w: the agent is not available to this caller", a2a.ErrUnauthorized)
-	case errors.As(err, &connect) && connect.SignIn != nil:
-		return actionRequired(connect.SignIn)
+	case errors.As(err, &connect) && connect.URLElicitation != nil:
+		return actionRequired(connect.URLElicitation)
 	case errors.As(err, &refused):
 		return a2a.NewError(a2a.ErrUnauthenticated, "the platform could not authenticate the forwarded token").
 			WithErrorInfoMeta(map[string]string{"reason": refused.Reason})
@@ -365,12 +365,12 @@ func (h *Handler) refusal(ctx context.Context, op string, err error) error {
 	return fmt.Errorf("%w: the request could not be completed", a2a.ErrInternalError)
 }
 
-// actionRequired asks the caller to act at signIn's URL, a sign-in or an
+// actionRequired asks the caller to act at elicitation's URL, a sign-in or an
 // approval muster asks for before the agent can start, then to send the same
 // message again: agent-manager starts a Session once per message id. The URL
 // and message travel as metadata of the error's ErrorInfo, named as in an
 // MCP URL elicitation.
-func actionRequired(signIn *muster.SignIn) error {
+func actionRequired(elicitation *muster.URLElicitation) error {
 	return a2a.NewError(a2a.ErrUnauthorized, "the caller must complete the step at the URL, then send the same message again").
-		WithErrorInfoMeta(map[string]string{"url": signIn.URL, "message": signIn.Message})
+		WithErrorInfoMeta(map[string]string{"url": elicitation.URL, "message": elicitation.Message})
 }

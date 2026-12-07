@@ -172,8 +172,8 @@ func parseHitlPrompt(msg *a2apkg.Message) *HitlPrompt {
 	if err != nil || request == nil {
 		return nil
 	}
-	if signIn := request.URLElicitation; signIn != nil {
-		return &HitlPrompt{SignIn: &HitlSignIn{ID: signIn.ID, Server: signIn.Server, Message: signIn.Message, URL: signIn.URL, ElicitationID: signIn.ElicitationID}, RequestID: request.ID()}
+	if elicitation := request.URLElicitation; elicitation != nil {
+		return &HitlPrompt{URLElicitation: &HitlURLElicitation{ID: elicitation.ID, Server: elicitation.Server, Message: elicitation.Message, URL: elicitation.URL, ElicitationID: elicitation.ElicitationID}, RequestID: request.ID()}
 	}
 	if ask := request.AskUser; ask != nil {
 		prompt := &HitlPrompt{ToolName: AskUserToolName, OriginalCallID: ask.ResponseID(), RequestID: request.ID()}
@@ -240,11 +240,11 @@ func (p *HitlPrompt) summary() string {
 	if p == nil {
 		return ""
 	}
-	if p.IsSignIn() {
-		if p.SignIn.Message != "" {
-			return p.SignIn.Message
+	if p.IsURLElicitation() {
+		if p.URLElicitation.Message != "" {
+			return p.URLElicitation.Message
 		}
-		return "Sign in to " + p.SignIn.Server + " to continue."
+		return "Sign in to " + p.URLElicitation.Server + " to continue."
 	}
 	if p.IsAskUser() {
 		var b strings.Builder

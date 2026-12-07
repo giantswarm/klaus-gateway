@@ -186,7 +186,7 @@ func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.Inbound
 		}
 		return
 	}
-	signIn := challenge.SignIn
+	elicitation := challenge.URLElicitation
 	lockedCtx, release, err := a.lockSessionConnect(ctx, msg.ChannelID, msg.ThreadID)
 	if err != nil {
 		a.Logger.Warn("slack: session connect presentation unavailable", "thread", msg.ThreadID, "error", err)
@@ -198,14 +198,14 @@ func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.Inbound
 	surfaces, _ := a.sessionConnectFor(ctx, msg.ChannelID, slackUser, msg.ThreadID)
 	surfaces.Channel, surfaces.ThreadTS = slackChannel, msg.ThreadID
 	held := heldMessageOf(msg, slackChannel, time.Now())
-	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: slackUser, channel: slackChannel, threadTS: msg.ThreadID, signIn: signIn, held: &held}, signIn.URL)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: slackUser, channel: slackChannel, threadTS: msg.ThreadID, elicitation: elicitation, held: &held}, elicitation.URL)
 	if err != nil {
 		a.Logger.Warn("slack: post session connect prompt failed", "thread", msg.ThreadID, "error", err)
 		a.tellPromptUnavailable(ctx, slackChannel, slackUser, msg.ThreadID)
 		return
 	}
 	surfaces.PromptIDs = append(surfaces.PromptIDs, promptID)
-	text := elicitationPromptText(signIn.Message, fmt.Sprintf(sessionConnectNote, elicitationAskedLead), link, sessionConnectTail)
+	text := elicitationPromptText(elicitation.Message, fmt.Sprintf(sessionConnectNote, elicitationAskedLead), link, sessionConnectTail)
 
 	if isDMChannelID(slackChannel) {
 		ts, err := client.postConnectPromptMessage(ctx, slackChannel, msg.ThreadID, text, link, promptID)
@@ -285,32 +285,24 @@ func (a *Adapter) ensureSessionConnectLine(ctx context.Context, client *slackAPI
 	s.DMed = dmed
 }
 
-// sessionConnectOutcome is how a Session start's sign-in prompt settled.
+// sessionConnectOutcome is how a Session start's elicitation prompt settled.
 type sessionConnectOutcome int
 
 const (
 	// sessionConnectDelivered: the prompt's own click continued, and the
 	// held message runs.
 	sessionConnectDelivered sessionConnectOutcome = iota
-	// sessionConnectSignedIn: the person's next turn found them signed in;
-	// the held message stays unsent.
-	sessionConnectSignedIn
+	// sessionConnectStarted: a later turn started the Session; the held
+	// message stays unsent.
+	sessionConnectStarted
 	// sessionConnectDeclined: the person chose Not now; the held message is
 	// dropped.
 	sessionConnectDeclined
 )
 
-// settleSessionConnect rewrites the surfaces of the prompt (slackUser,
-// threadID) got once it settled: the waiting line to who signed in or did
-// not, the card to the outcome. Called by the continuation of the prompt's
-// own click, which then runs the held message, by its Not now, and by the
-// person's next turn in the thread that starts its Session, however they
-// signed in (another thread's prompt, another muster client), when the held
-// message stays unsent and the card must not say otherwise. The prompts are
-// marked answered with the surfaces, so a stale button runs no held message
-// after the fact. The ephemeral is replaced through its click's response_url
-// by the continuation. A prompt whose Session start went through (delivered or
-// signed in) retries the person's other held starts (retryHeldStartsOf).
+// settleSessionConnect records the prompt's outcome and invalidates its
+// buttons together, so a stale click cannot run its held message. A Session
+// started by a later turn must leave the held message unsent.
 func (a *Adapter) settleSessionConnect(ctx context.Context, slackChannel, slackUser, threadID string, outcome sessionConnectOutcome) {
 	line, card := sessionConnectConnectedFormat, sessionConnectCardConnected
 	switch outcome {

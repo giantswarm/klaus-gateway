@@ -83,8 +83,7 @@ const workspaceOptionsMax = 100
 // that makes no choice itself, chooses the agent's default workspace when it
 // has one, and otherwise opens one when the initiator has workspaces to pick
 // from; without any, or when they cannot be listed, the Session starts
-// without one and nobody is asked. A listing muster answers with its sign-in
-// challenge for the workspace-manager (the person has not granted its App)
+// without one and nobody is asked. A listing muster answers with a URL elicitation
 // holds msg behind that server's Connect prompt instead, as a Session start's
 // challenge does; once connected, the replay lists again. The caller holds
 // the thread's slot.
@@ -135,7 +134,7 @@ func (a *Adapter) parkUntilWorkspaceChosen(ctx context.Context, msg channels.Inb
 	list, err := a.Workspaces.List(lctx, msg.BearerToken)
 	cancel()
 	if challenge := workspaceChallenge(err); challenge != nil {
-		a.promptSessionConnect(ctx, msg, slackChannel, slackUser, initiator, false, &pkga2a.ConnectRequiredError{SignIn: challenge})
+		a.promptSessionConnect(ctx, msg, slackChannel, slackUser, initiator, false, &pkga2a.ConnectRequiredError{URLElicitation: challenge})
 		if parked {
 			return true, errInputMoved
 		}
@@ -626,20 +625,20 @@ type workspaceDenial struct {
 	refused bool
 }
 
-// workspaceChallenge is the sign-in muster asks for before it runs the
+// workspaceChallenge is the URL elicitation muster requires before it runs the
 // workspace-manager's tool, in err; nil for any other error.
-func workspaceChallenge(err error) *muster.SignIn {
+func workspaceChallenge(err error) *muster.URLElicitation {
 	var challenge *workspaces.AuthRequiredError
-	if !errors.As(err, &challenge) || challenge.SignIn == nil {
+	if !errors.As(err, &challenge) || challenge.URLElicitation == nil {
 		return nil
 	}
-	return challenge.SignIn
+	return challenge.URLElicitation
 }
 
 // providerConnect is a sign-in the person gives before the workspace is
 // theirs: a provider they grant in muster, with the workspace-manager's word
 // on how (signIn) and the link muster issued for it, empty when it issued
-// none; or, with no provider, muster's own sign-in for the workspace-manager,
+// none; or, with no provider, muster's URL elicitation for the workspace-manager,
 // with its message.
 type providerConnect struct {
 	provider, signIn, link, message string
@@ -795,7 +794,7 @@ func (a *Adapter) postWorkspaceConnectPrompts(ctx context.Context, slackChannel,
 	for _, c := range connect {
 		var err error
 		if c.provider == "" {
-			text := signInPromptText(fmt.Sprintf(workspaceSignInNote, name), c.message, c.link, strings.TrimSpace(tail))
+			text := externalLinkPromptText(fmt.Sprintf(workspaceSignInNote, name), c.message, c.link, strings.TrimSpace(tail))
 			err = client.postProviderConnectPrompt(ctx, slackChannel, threadID, user, text, "", c.link)
 			if err != nil {
 				a.Logger.Warn("slack: post workspace sign-in prompt failed", "thread", threadID, "error", err)
@@ -804,7 +803,7 @@ func (a *Adapter) postWorkspaceConnectPrompts(ctx context.Context, slackChannel,
 		}
 		text := fmt.Sprintf(workspaceConnectNote, escapeMrkdwn(c.provider), name)
 		if c.link != "" {
-			err = client.postProviderConnectPrompt(ctx, slackChannel, threadID, user, signInPromptText(text, "", c.link, strings.TrimSpace(tail)), c.provider, c.link)
+			err = client.postProviderConnectPrompt(ctx, slackChannel, threadID, user, externalLinkPromptText(text, "", c.link, strings.TrimSpace(tail)), c.provider, c.link)
 		} else {
 			if how := strings.TrimSuffix(strings.TrimSpace(c.signIn), "."); how != "" {
 				text += fmt.Sprintf(workspaceConnectHow, escapeMrkdwn(how))

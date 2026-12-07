@@ -30,7 +30,7 @@ func TestSessionConnect_ReturnOnAnotherAdapterRunsOriginalMessage(t *testing.T) 
 	var first *slackadapter.Adapter
 	configure := func(adapter *slackadapter.Adapter) {
 		adapter.OBO = &fakeOBO{linkedUser: "U1", token: "person-token"}
-		adapter.SignIns = accepter
+		adapter.URLElicitations = accepter
 		adapter.ConnectorPrompts = true
 		adapter.ElicitationPrompts = shared
 		adapter.MusterURL = "https://muster.example"
@@ -71,7 +71,7 @@ func TestSessionConnect_ReturnOnAnotherAdapterRunsOriginalMessage(t *testing.T) 
 }
 
 func sessionConnectChallenge() *pkga2a.ConnectRequiredError {
-	return &pkga2a.ConnectRequiredError{SignIn: &muster.SignIn{Message: "Sign in to agent-manager to continue.", URL: sessionConnectLink}}
+	return &pkga2a.ConnectRequiredError{URLElicitation: &muster.URLElicitation{Message: "Sign in to agent-manager to continue.", URL: sessionConnectLink}}
 }
 
 // sessionConnectAdapter is connectorAdapter in channel mode with the adapter's
@@ -86,7 +86,7 @@ func sessionConnectAdapter(t *testing.T, gw *stubGateway, accepter *fakeAccepter
 	opts = append([]func(*slackadapter.Adapter){channelMode, func(a *slackadapter.Adapter) {
 		a.OBO = &fakeOBO{linkedUser: "U1", token: "tok"}
 		a.ConnectorPrompts = true
-		a.SignIns = accepter
+		a.URLElicitations = accepter
 		a.Logger = slog.New(slog.NewTextHandler(logs, nil))
 	}}, opts...)
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL, opts...)
@@ -343,7 +343,7 @@ func TestSessionConnect_DMPostsTheCardAsAMessage(t *testing.T) {
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL, func(a *slackadapter.Adapter) {
 		a.OBO = &fakeOBO{linkedUser: "U1", token: "tok"}
 		a.ConnectorPrompts = true
-		a.SignIns = accepter
+		a.URLElicitations = accepter
 	})
 	responseSrv, capturedBody := newResponseURLCapture(t)
 
@@ -476,7 +476,7 @@ func TestSessionConnect_NotNowDeclinesAndDropsTheHeldMessage(t *testing.T) {
 
 // An accept that fails says nothing of the sign-in: the surfaces do not claim
 // it, and the replayed start, still asked for a sign-in, prompts again.
-func TestSessionConnect_FailedAcceptDoesNotClaimTheSignIn(t *testing.T) {
+func TestSessionConnect_FailedAcceptDoesNotClaimTheElicitation(t *testing.T) {
 	gw := &stubGateway{deltas: []channels.OutboundDelta{{Content: "ok"}, {Done: true}}}
 	gw.dispatchErr = sessionConnectChallenge()
 	accepter := &fakeAccepter{err: errors.New("muster unreachable")}
@@ -542,8 +542,8 @@ func TestSessionConnect_RefusedRetryIsNotDelivered(t *testing.T) {
 func TestSessionConnect_StillAskedAfterDonePromptsAgainWithoutReplay(t *testing.T) {
 	gw := &stubGateway{deltas: []channels.OutboundDelta{{Content: "ok"}, {Done: true}}}
 	gw.dispatchErr = sessionConnectChallenge()
-	again := &muster.SignIn{Message: "Confirm Start session in agent-manager.", URL: "https://muster.example/approvals/2"}
-	accepter := &fakeAccepter{result: muster.Result{SignIn: again}}
+	again := &muster.URLElicitation{Message: "Confirm Start session in agent-manager.", URL: "https://muster.example/approvals/2"}
+	accepter := &fakeAccepter{result: muster.Result{URLElicitation: again}}
 	fake, srv, _ := sessionConnectAdapter(t, gw, accepter)
 
 	gw.openConversation(t, "C1", "182.000", "U1", "test-agent")

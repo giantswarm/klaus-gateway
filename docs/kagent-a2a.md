@@ -149,10 +149,9 @@ thread to exactly one session:
    agent-manager cannot act as (an HTTP 401 or 403 from muster, agent-manager's
    `unauthenticated`, or an `auth_required` without a sign-in link) is a caller without an
    identity, the condition a channel answers with its sign-in prompt. The gateway's muster
-   client declares URL mode elicitation on protocol 2026-07-28, so the sign-in muster asks for
-   first (the server is pinned to a GitHub App, so muster runs its tools for a person only
-   after their one-time consent) comes as an `input_required` result with a URL elicitation:
-   `ConnectRequiredError`, carrying muster's message, the link and the state to retry with.
+   client declares URL mode elicitation on protocol 2026-07-28. A browser interaction muster
+   requires, such as a sign-in or a tool approval, comes as an `input_required` result:
+   `ConnectRequiredError.URLElicitation` carries muster's message, URL and retry state.
    A muster session on 2025-11-25 sends the same elicitation as the JSON-RPC error `-32042`;
    the client reads both, and a `-32042` retry is the plain call. A tool approval (an `Ask`
    setting) comes the same way. The person is signed in, so the channel answers with its
@@ -177,7 +176,7 @@ thread to exactly one session:
    names the Agent by its answer; nothing of it is kept between starts, so a first turn costs
    one more muster call for an organization's Agent, and none more for an Agent of
    `a2a.namespace`. A refused token (muster's, or agent-manager's `unauthenticated` or
-   `auth_required`) or a sign-in muster asks for on the lookup is answered as on the start. A
+   `auth_required`) or a URL elicitation muster asks for on the lookup is answered as on the start. A
    start by `organization` whose answer does not name that organization (an
    agent-manager older than 4.0.0 answered it, which drops the argument) is refused: nothing is
    sent to that Session. agent-manager's refusal of the organization (not found, its Agent

@@ -5,7 +5,7 @@
 //
 // The client declares URL mode elicitation. A call muster cannot run until
 // the person does something at a link (sign in somewhere, approve the call)
-// is answered with that URL elicitation (SignIn) instead of a tool result;
+// is answered with a URLElicitation instead of a tool result;
 // the caller shows the link, and once the person is done there retries the
 // call with Accept. muster asks on protocol 2026-07-28 with an input_required
 // result, on 2025-11-25 with the JSON-RPC error -32042; both are read.
@@ -42,8 +42,8 @@ const (
 	clientName     = "klaus-gateway"
 )
 
-// AcceptTimeout bounds Accept: muster waits up to five minutes for the
-// sign-in before it runs the call.
+// AcceptTimeout bounds Accept, including muster's wait for the requested
+// interaction before it runs the call.
 const AcceptTimeout = 6 * time.Minute
 
 // Result is a tool's answer: its text content joined, its structured content
@@ -52,21 +52,20 @@ const AcceptTimeout = 6 * time.Minute
 // tool's own answer from call_tool's: false is muster refusing the call itself
 // (an unknown tool, one outside the caller's toolset), the tool never ran.
 //
-// SignIn, when set, is the sign-in muster needs before it runs the call: the
-// call did not run, and the other fields are empty.
+// URLElicitation, when set, is the URL mode elicitation muster requires before
+// running the call. The call did not run, and the other fields are empty.
 type Result struct {
-	Text       string
-	Structured json.RawMessage
-	IsError    bool
-	Dispatched bool
-	SignIn     *SignIn
+	Text           string
+	Structured     json.RawMessage
+	IsError        bool
+	Dispatched     bool
+	URLElicitation *URLElicitation
 }
 
-// SignIn is a URL mode elicitation muster answered a call with: a sign-in, a
-// tool approval or any later one, which the client does not tell apart. The
-// person opens URL, exactly as given, after they agreed to; Accept then
-// retries the call that asked for it.
-type SignIn struct {
+// URLElicitation is an MCP URL mode elicitation with the call its answer
+// retries. The person opens URL after agreeing to; Accept retries the call
+// without asserting that the interaction at the URL succeeded.
+type URLElicitation struct {
 	// Message is muster's own words on what is asked, to show attributed to
 	// muster.
 	Message string
@@ -103,11 +102,11 @@ type storedURLElicitation struct {
 	Idempotent             bool           `json:"idempotent,omitempty"`
 }
 
-// MarshalJSON encodes the sign-in with the call it answers, so a process that
+// MarshalJSON encodes the elicitation with the call it answers, so a process that
 // decodes it can Accept or Decline it as the one that got it would. muster's
 // request state and the call's arguments are kept as muster and the caller
 // gave them.
-func (s SignIn) MarshalJSON() ([]byte, error) {
+func (s URLElicitation) MarshalJSON() ([]byte, error) {
 	return json.Marshal(storedURLElicitation{
 		Message:                s.Message,
 		URL:                    s.URL,
@@ -122,14 +121,14 @@ func (s SignIn) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON decodes what MarshalJSON wrote.
-func (s *SignIn) UnmarshalJSON(data []byte) error {
+func (s *URLElicitation) UnmarshalJSON(data []byte) error {
 	var v storedURLElicitation
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	if err := decoder.Decode(&v); err != nil {
 		return err
 	}
-	*s = SignIn{
+	*s = URLElicitation{
 		Message:       v.Message,
 		URL:           v.URL,
 		ElicitationID: v.ElicitationID,
@@ -143,10 +142,9 @@ func (s *SignIn) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ErrUnusableSignIn is a sign-in muster asked for that the gateway will not
-// show: not one URL mode elicitation, or a link that is not https (http only
-// on a loopback host) or that carries credentials.
-var ErrUnusableSignIn = errors.New("muster: unusable sign-in elicitation")
+// ErrUnusableURLElicitation indicates that an answer is not one URL mode
+// elicitation or its URL cannot be safely presented.
+var ErrUnusableURLElicitation = errors.New("muster: unusable URL elicitation")
 
 // Client calls muster tools. One client is safe to share.
 type Client struct {
@@ -200,8 +198,8 @@ func (c *Client) CallIdempotent(ctx context.Context, bearer, tool string, args m
 		return res, nil
 	}
 	res, err := c.CallTool(ctx, bearer, tool, args)
-	if res.SignIn != nil {
-		res.SignIn.idempotent = true
+	if res.URLElicitation != nil {
+		res.URLElicitation.idempotent = true
 	}
 	return res, err
 }
@@ -249,58 +247,57 @@ func (c *Client) takeHandover(bearer, tool string, args map[string]any) (Result,
 	return h.res, true
 }
 
-// Accept retries the call signIn was asked for with the person's accept: they
-// agreed to open the link. muster waits for the sign-in to complete before it
-// runs the call; a sign-in that did not complete in time is asked again, as a
-// Result with a new SignIn.
-func (c *Client) Accept(ctx context.Context, bearer string, signIn *SignIn) (Result, error) {
+// Accept retries the call with the person's accept. muster determines whether
+// the requested interaction completed and either runs the call or returns
+// another URL elicitation.
+func (c *Client) Accept(ctx context.Context, bearer string, elicitation *URLElicitation) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, AcceptTimeout)
 	defer cancel()
-	return c.answer(ctx, bearer, signIn, mcp.ElicitationResponseActionAccept)
+	return c.answer(ctx, bearer, elicitation, mcp.ElicitationResponseActionAccept)
 }
 
-// Decline answers the call signIn was asked for with the person's decline:
+// Decline answers the call elicitation was asked for with the person's decline:
 // they will not open the link. muster runs nothing and answers with a tool
 // error, which is the expected outcome and not returned as an error.
-func (c *Client) Decline(ctx context.Context, bearer string, signIn *SignIn) error {
+func (c *Client) Decline(ctx context.Context, bearer string, elicitation *URLElicitation) error {
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
-	_, err := c.answer(ctx, bearer, signIn, mcp.ElicitationResponseActionDecline)
+	_, err := c.answer(ctx, bearer, elicitation, mcp.ElicitationResponseActionDecline)
 	return err
 }
 
-func (c *Client) answer(ctx context.Context, bearer string, signIn *SignIn, action mcp.ElicitationResponseAction) (Result, error) {
-	if signIn == nil || signIn.tool == "" {
-		return Result{}, errors.New("muster: no sign-in to answer")
+func (c *Client) answer(ctx context.Context, bearer string, elicitation *URLElicitation, action mcp.ElicitationResponseAction) (Result, error) {
+	if elicitation == nil || elicitation.tool == "" {
+		return Result{}, errors.New("muster: no URL elicitation to answer")
 	}
-	res, err := c.retry(ctx, bearer, signIn, action)
-	if err == nil && action == mcp.ElicitationResponseActionAccept && signIn.idempotent {
+	res, err := c.retry(ctx, bearer, elicitation, action)
+	if err == nil && action == mcp.ElicitationResponseActionAccept && elicitation.idempotent {
 		switch {
-		case res.SignIn != nil:
-			res.SignIn.idempotent = true
+		case res.URLElicitation != nil:
+			res.URLElicitation.idempotent = true
 		case res.Dispatched && !res.IsError:
-			c.putHandover(bearer, signIn.tool, signIn.args, res)
+			c.putHandover(bearer, elicitation.tool, elicitation.args, res)
 		}
 	}
 	return res, err
 }
 
-// retry calls the call signIn was asked for again with the person's action.
-func (c *Client) retry(ctx context.Context, bearer string, signIn *SignIn, action mcp.ElicitationResponseAction) (Result, error) {
-	if signIn.required {
+// retry calls the call elicitation was asked for again with the person's action.
+func (c *Client) retry(ctx context.Context, bearer string, elicitation *URLElicitation, action mcp.ElicitationResponseAction) (Result, error) {
+	if elicitation.required {
 		// -32042 has no answer to send: the retry is the call again, which
 		// muster matches server-side, and a decline is not calling again.
 		if action != mcp.ElicitationResponseActionAccept {
 			return Result{}, nil
 		}
-		return c.call(ctx, bearer, signIn.tool, signIn.args, mcp.MultiRoundTripParams{})
+		return c.call(ctx, bearer, elicitation.tool, elicitation.args, mcp.MultiRoundTripParams{})
 	}
 	answer := mcp.NewElicitationInputResponse(mcp.ElicitationResult{
 		ElicitationResponse: mcp.ElicitationResponse{Action: action},
 	})
-	return c.call(ctx, bearer, signIn.tool, signIn.args, mcp.MultiRoundTripParams{
-		InputResponses: mcp.InputResponses{signIn.inputKey: answer},
-		RequestState:   signIn.requestState,
+	return c.call(ctx, bearer, elicitation.tool, elicitation.args, mcp.MultiRoundTripParams{
+		InputResponses: mcp.InputResponses{elicitation.inputKey: answer},
+		RequestState:   elicitation.requestState,
 	})
 }
 
@@ -324,21 +321,21 @@ func (c *Client) call(ctx context.Context, bearer, tool string, args map[string]
 	request.Params.MultiRoundTripParams = roundTrip
 	res, err := session.CallTool(ctx, request)
 	if required, ok := asURLElicitationRequired(err); ok {
-		signIn, err := signInOfRequired(required, tool, args)
+		elicitation, err := urlElicitationOfRequired(required, tool, args)
 		if err != nil {
 			return Result{}, fmt.Errorf("muster: call %s: %w", tool, err)
 		}
-		return Result{SignIn: signIn}, nil
+		return Result{URLElicitation: elicitation}, nil
 	}
 	if err != nil {
 		return Result{}, fmt.Errorf("muster: call %s: %w", tool, err)
 	}
 	if res.NeedsInput() {
-		signIn, err := signInOf(res, tool, args)
+		elicitation, err := urlElicitationOf(res, tool, args)
 		if err != nil {
 			return Result{}, fmt.Errorf("muster: call %s: %w", tool, err)
 		}
-		return Result{SignIn: signIn}, nil
+		return Result{URLElicitation: elicitation}, nil
 	}
 	outer := flatten(res.Content, res.IsError)
 	if inner, ok := unwrapEnvelope(outer); ok {
@@ -421,21 +418,21 @@ func legacyOnly(err error) bool {
 	return errors.As(err, &unsupported) && slices.Contains(unsupported.Supported, mcp.LATEST_LEGACY_PROTOCOL_VERSION)
 }
 
-// signInOf reads the one URL mode elicitation an input_required answer
+// urlElicitationOf reads the one URL mode elicitation an input_required answer
 // carries.
-func signInOf(res *mcp.CallToolResult, tool string, args map[string]any) (*SignIn, error) {
+func urlElicitationOf(res *mcp.CallToolResult, tool string, args map[string]any) (*URLElicitation, error) {
 	if len(res.InputRequests) != 1 {
-		return nil, fmt.Errorf("%w: %d input requests", ErrUnusableSignIn, len(res.InputRequests))
+		return nil, fmt.Errorf("%w: %d input requests", ErrUnusableURLElicitation, len(res.InputRequests))
 	}
 	for key, request := range res.InputRequests {
 		e := request.Elicitation
 		if request.Method != mcp.MethodElicitationCreate || e == nil || e.Mode != mcp.ElicitationModeURL {
-			return nil, fmt.Errorf("%w: not a URL elicitation", ErrUnusableSignIn)
+			return nil, fmt.Errorf("%w: not a URL elicitation", ErrUnusableURLElicitation)
 		}
-		if err := ValidateSignInURL(e.URL); err != nil {
+		if err := ValidateElicitationURL(e.URL); err != nil {
 			return nil, err
 		}
-		return &SignIn{
+		return &URLElicitation{
 			Message:       e.Message,
 			URL:           e.URL,
 			ElicitationID: e.ElicitationID,
@@ -445,7 +442,7 @@ func signInOf(res *mcp.CallToolResult, tool string, args map[string]any) (*SignI
 			requestState:  res.RequestState,
 		}, nil
 	}
-	return nil, ErrUnusableSignIn
+	return nil, ErrUnusableURLElicitation
 }
 
 // asURLElicitationRequired finds the -32042 error muster answers a 2025-11-25
@@ -458,19 +455,19 @@ func asURLElicitationRequired(err error) (mcp.URLElicitationRequiredError, bool)
 	return required, false
 }
 
-// signInOfRequired reads the one URL mode elicitation a -32042 error carries.
-func signInOfRequired(required mcp.URLElicitationRequiredError, tool string, args map[string]any) (*SignIn, error) {
+// urlElicitationOfRequired reads the one URL mode elicitation a -32042 error carries.
+func urlElicitationOfRequired(required mcp.URLElicitationRequiredError, tool string, args map[string]any) (*URLElicitation, error) {
 	if len(required.Elicitations) != 1 {
-		return nil, fmt.Errorf("%w: %d elicitations", ErrUnusableSignIn, len(required.Elicitations))
+		return nil, fmt.Errorf("%w: %d elicitations", ErrUnusableURLElicitation, len(required.Elicitations))
 	}
 	e := required.Elicitations[0]
 	if e.Mode != mcp.ElicitationModeURL {
-		return nil, fmt.Errorf("%w: not a URL elicitation", ErrUnusableSignIn)
+		return nil, fmt.Errorf("%w: not a URL elicitation", ErrUnusableURLElicitation)
 	}
-	if err := ValidateSignInURL(e.URL); err != nil {
+	if err := ValidateElicitationURL(e.URL); err != nil {
 		return nil, err
 	}
-	return &SignIn{
+	return &URLElicitation{
 		Message:       e.Message,
 		URL:           e.URL,
 		ElicitationID: e.ElicitationID,
@@ -539,30 +536,30 @@ func originPort(u *url.URL) string {
 	return ""
 }
 
-// SignInURLMaxBytes bounds a sign-in link as a client writes it in markup,
+// ElicitationURLMaxBytes bounds an elicitation URL as a client writes it in markup,
 // each & as &amp;, so that the client can always show it whole next to the
 // server's message.
-const SignInURLMaxBytes = 2000
+const ElicitationURLMaxBytes = 2000
 
-// ValidateSignInURL accepts a link the person may be asked to open: absolute
+// ValidateElicitationURL accepts a link the person may be asked to open: absolute
 // https, or http on a loopback host, without credentials in it, at most
-// SignInURLMaxBytes long written in markup, and nothing a client could not
+// ElicitationURLMaxBytes long written in markup, and nothing a client could not
 // show exactly as written: spaces, control and format characters
 // (bidirectional overrides and zero-width characters reorder or hide what is
 // shown), backticks, and the < and > that RFC 3986 leaves out of a URL.
-func ValidateSignInURL(link string) error {
-	if len(link)+len("amp;")*strings.Count(link, "&") > SignInURLMaxBytes {
-		return fmt.Errorf("%w: the URL is longer than %d bytes", ErrUnusableSignIn, SignInURLMaxBytes)
+func ValidateElicitationURL(link string) error {
+	if len(link)+len("amp;")*strings.Count(link, "&") > ElicitationURLMaxBytes {
+		return fmt.Errorf("%w: the URL is longer than %d bytes", ErrUnusableURLElicitation, ElicitationURLMaxBytes)
 	}
 	if strings.ContainsFunc(link, unshowable) {
-		return fmt.Errorf("%w: the URL cannot be shown as written", ErrUnusableSignIn)
+		return fmt.Errorf("%w: the URL cannot be shown as written", ErrUnusableURLElicitation)
 	}
 	u, err := url.Parse(link)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("%w: not an absolute URL", ErrUnusableSignIn)
+		return fmt.Errorf("%w: not an absolute URL", ErrUnusableURLElicitation)
 	}
 	if u.User != nil {
-		return fmt.Errorf("%w: the URL carries credentials", ErrUnusableSignIn)
+		return fmt.Errorf("%w: the URL carries credentials", ErrUnusableURLElicitation)
 	}
 	switch u.Scheme {
 	case "https":
@@ -572,7 +569,7 @@ func ValidateSignInURL(link string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: scheme %q", ErrUnusableSignIn, u.Scheme)
+	return fmt.Errorf("%w: scheme %q", ErrUnusableURLElicitation, u.Scheme)
 }
 
 func unshowable(r rune) bool {

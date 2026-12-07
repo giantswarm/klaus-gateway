@@ -55,6 +55,10 @@ Its linked users describe completed account links, not current token validity or
 The channel ID and message timestamp that together identify a Slack message.
 _Avoid_: Anchor
 
+**URL mode elicitation**:
+An [MCP request](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation) for a person to act at a server-provided URL, such as signing in or approving a tool call. Accepting it expresses willingness to proceed; only the server determines whether the requested interaction succeeded.
+_Avoid_: Sign-in for every URL elicitation, OAuth consent
+
 **Elicitation prompt**:
 A Slack presentation of a server's URL mode elicitation, with controls to open the URL, retry, or decline. Answering the prompt does not establish that the interaction at the URL succeeded.
 _Avoid_: Connector consent, OAuth consent

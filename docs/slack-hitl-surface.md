@@ -307,6 +307,8 @@ question is added by the gateway.
 
 ## 7. URL elicitations (sign-in, tool approval, any later one)
 
+The code uses `muster.URLElicitation` for an elicitation on the gateway's own tool call and `channels.HitlURLElicitation` for one on an agent's paused A2A task. Both represent MCP URL mode elicitation; neither establishes that the interaction at the URL succeeded. Account linking has its own sign-in terminology.
+
 A sign-in an agent needs in a turn and a tool call muster asks the person to approve (a tool set
 to *Ask*) are both the runtime's URL elicitation: the task pauses at `input-required` with the
 server's `url_elicitation_request` and the gateway posts the prompt below. The gateway reads no

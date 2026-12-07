@@ -129,14 +129,14 @@ func TestDecisionFromText_GenericApproveDeny(t *testing.T) {
 	require.Equal(t, "maybe later", amb.RejectionReason)
 }
 
-func TestDecisionFromText_SignIn(t *testing.T) {
-	signIn := &channels.HitlPrompt{SignIn: &channels.HitlSignIn{ID: "sign-in-1", Server: "github", URL: "https://gateway.example/s"}}
+func TestDecisionFromText_URLElicitation(t *testing.T) {
+	elicitation := &channels.HitlPrompt{URLElicitation: &channels.HitlURLElicitation{ID: "sign-in-1", Server: "github", URL: "https://gateway.example/s"}}
 
 	for _, text := range []string{"done", "I've signed in to github, continue", "what next?"} {
-		require.Equal(t, channels.DecisionApprove, decisionFromText(signIn, text).Type, text)
+		require.Equal(t, channels.DecisionApprove, decisionFromText(elicitation, text).Type, text)
 	}
 	for _, text := range []string{"no", "cancel", "Not now", "not now"} {
-		require.Equal(t, channels.DecisionReject, decisionFromText(signIn, text).Type, text)
+		require.Equal(t, channels.DecisionReject, decisionFromText(elicitation, text).Type, text)
 	}
 }
 

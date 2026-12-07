@@ -168,12 +168,9 @@ type Adapter struct {
 	// ConnectorPrompts enables the connector surfaces muster's grants feed: with
 	// Grants, the authorize modal. Requires OBO.
 	ConnectorPrompts bool
-	// SignIns answers, as the linked person, a sign-in muster asked one of
-	// the gateway's own calls for: accepts it once the person agreed to open
-	// its link (muster then waits for the sign-in and runs the call), declines
-	// it on their Not now. Nil leaves a Connect prompt's buttons without a
-	// continuation.
-	SignIns SignInAnswerer
+	// URLElicitations answers URL mode elicitations for the gateway's own
+	// calls as the linked person. Nil disables their continuations.
+	URLElicitations URLElicitationAnswerer
 	// MusterURL is muster's base URL: a URL elicitation's link on its origin
 	// gets the generic return (ElicitationReturnURL) as its redirect.
 	MusterURL string

@@ -22,7 +22,7 @@ func TestURLElicitation_ReadFailureDoesNotRetirePrompt(t *testing.T) {
 		entry.Held = json.RawMessage(`{"pending":{"stored_at":"invalid-time"}}`)
 		return true
 	}))
-	a.handleSignInDecline(t.Context(), "C1", "U1", encodeHitlValue("T1", "task-1", ""), response.URL)
+	a.handleURLElicitationDecline(t.Context(), "C1", "U1", encodeHitlValue("T1", "task-1", ""), response.URL)
 	require.Zero(t, responses.Load())
 	server.mu.Lock()
 	require.Equal(t, []string{answerStoreUnavailableNotice}, server.ephemeralTexts)
@@ -38,7 +38,7 @@ func TestURLElicitation_DoneDoesNotAnswerAnotherRequest(t *testing.T) {
 	a, server := newTestAdapter(t)
 	storeTask(t, a, "T1", &interruptedTask{
 		TaskID: "task-1", Channel: "C1", ChannelID: "C1",
-		Prompt: &channels.HitlPrompt{RequestID: "new-request", SignIn: &channels.HitlSignIn{ElicitationID: "new-elicitation"}},
+		Prompt: &channels.HitlPrompt{RequestID: "new-request", URLElicitation: &channels.HitlURLElicitation{ElicitationID: "new-elicitation"}},
 	})
 	a.resumeElicitationTask(t.Context(), elicitationContinuation{
 		channel: "C1", threadTS: "T1", slackUser: "U1", taskID: "task-1",
