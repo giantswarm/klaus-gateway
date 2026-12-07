@@ -127,6 +127,40 @@ func (a *Adapter) dedup() store.DedupStore {
 	return a.localStore()
 }
 
+// The once-per-window notices markNoticeOnce marks, one key space each.
+const (
+	noticeDMRedirect        = "dm-redirect"
+	noticeAssistantGreeting = "assistant-greeting"
+	noticeChannelNotServed  = "channel-not-served"
+	noticeParkedDropped     = "parked-dropped"
+	noticeMuteDropped       = "mute-dropped"
+)
+
+// markNoticeOnce is markOnce in the dedup store: it marks the notice kind for
+// key for window and reports whether no live mark existed, on every process
+// sharing the store. When the store fails the mark falls back to this
+// process's memory, so a person may hear the notice once per process but is
+// never left without it.
+func (a *Adapter) markNoticeOnce(ctx context.Context, kind, key string, window time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, dedupStoreTimeout)
+	defer cancel()
+	marked := false
+	mark := func(rec *store.DedupRecord, found bool) bool {
+		marked = !found
+		if found {
+			return false
+		}
+		*rec = store.DedupRecord{ExpiresAt: time.Now().Add(window)}
+		return true
+	}
+	key = "notice\x00" + kind + "\x00" + key
+	if err := a.dedup().UpdateDedup(ctx, key, mark); err != nil {
+		a.Logger.Warn("slack: dedup store failed, notice marked in this process only", "notice", kind, "error", err)
+		_ = a.localStore().UpdateDedup(ctx, key, mark)
+	}
+	return marked
+}
+
 func messageDedupKey(channel, timestamp string) string {
 	return "msg\x00" + channel + "\x00" + timestamp
 }

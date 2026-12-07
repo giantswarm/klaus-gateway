@@ -156,7 +156,7 @@ func (a *Adapter) muteThread(ctx context.Context, ts, slackUser, slackChannel, t
 // messages hears it once.
 func (a *Adapter) tellParkedDropped(ctx context.Context, slackChannel, threadID, mutedAt, sender string) {
 	key := sender + "\x00" + slackThreadKey(slackChannel, threadID).String() + "\x00" + mutedAt
-	if !markOnce(&a.mutedDropNoticedMu, &a.mutedDropNoticed, key, heldTTL) {
+	if !a.markNoticeOnce(ctx, noticeMuteDropped, key, heldTTL) {
 		return
 	}
 	if err := a.apiClient().postEphemeralText(ctx, slackChannel, sender, threadID, muteParkedDroppedNotice); err != nil {
