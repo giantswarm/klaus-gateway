@@ -9,7 +9,7 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next - several Slack replicas
+## 4.23.0 - several Slack replicas
 
 With `slack.enabled`, `replicaCount` above 1 is now allowed on `routing.store: valkey` with
 `obo.store: secret`, and the Deployment rolls with `RollingUpdate` on those stores. The chart
@@ -23,7 +23,7 @@ click or muster's return. Check the Valkey user's prefixes first: `klaus-gateway
 `review:`, `dedup:`, `elicitation:` and `lock:`, with `GET`, `SET`, `DEL`, `EVAL`, `EVALSHA` and
 `PEXPIREAT`. Socket Mode no longer warns when the app has more than one connection.
 
-## Next - elicitation prompt keys renamed
+## 4.23.0 - elicitation prompt keys renamed
 
 The routing store's URL elicitation prompt records, added in 4.22.4, move from
 `klaus-gateway:prompt:` to `klaus-gateway:elicitation:` on `valkey` (the routing prefix with
