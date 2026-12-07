@@ -107,7 +107,6 @@ func TestThreadIdentity_UsageTitlesAndToolLogsAreIndependent(t *testing.T) {
 		adapter.storeSessionTitle(channel, thread, "title-"+channel)
 		require.Equal(t, 1, adapter.beginToolLogTurn(channel, thread))
 		adapter.appendToolLog(channel, thread, toolLogEntry{name: channel, turn: 1})
-		require.True(t, markOnce(&adapter.seenThreadsMu, &adapter.seenThreads, slackThreadKey(channel, thread), threadStateTTL))
 	}
 	for index, channel := range []string{"C1", "C2"} {
 		require.Equal(t, index+1, adapter.threadUsage[slackThreadKey(channel, thread)].value.session.TotalTokens)

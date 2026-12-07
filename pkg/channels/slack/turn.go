@@ -14,9 +14,9 @@ import (
 // tail of a Slack turn. Every field is optional (nil = nothing).
 type turnHooks struct {
 	// onIdentityResolved runs once the sender's email is resolved and the
-	// turn's forwarded identity is final, so it may probe the session under
-	// the identity the turn will run as (e.g. the resume-degradation
-	// announcement).
+	// turn's forwarded identity is final, so it may look up the Session under
+	// the identity the turn will run as (the binding reconcile behind the
+	// starting-fresh notice).
 	onIdentityResolved func(msg channels.InboundMessage)
 	// onFailure posts the user-visible note when the send fails with err: the
 	// turn dies before any streamed reply, so silence reads as success. Not

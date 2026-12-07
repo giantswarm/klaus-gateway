@@ -292,9 +292,7 @@ func TestSessionFor_AThreadStartsAFreshSessionAfterItsSessionWasDeleted(t *testi
 		},
 		"deleted elsewhere": func(t *testing.T, gateway *channels.Facade, manager *upgradingManager, session string) {
 			manager.deleteSession(session)
-			exists, checked := gateway.SessionResumable(t.Context(), slackMsg("still there?"))
-			require.True(t, checked)
-			require.False(t, exists)
+			require.Equal(t, channels.BindingCleared, gateway.ReconcileBinding(t.Context(), slackMsg("still there?")))
 		},
 	}
 	for deletion, deleteSession := range deletions {

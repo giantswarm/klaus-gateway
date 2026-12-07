@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
-	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 func TestRecordTurnUsage_LastAndSession(t *testing.T) {
@@ -200,79 +199,23 @@ func TestUsageReport_OmitsModelLineWhenUnavailable(t *testing.T) {
 	require.NotContains(t, noSource.usageReport(t.Context(), "T1", "C1"), "Model")
 }
 
-// Idle per-thread state (usage, resume marks) is swept on insert once past
-// threadStateTTL, so a long-lived pod does not accumulate one entry per thread
-// forever. synctest fakes time.Now inside the bubble.
+// Idle per-thread usage is swept on insert once past threadStateTTL, so a
+// long-lived pod does not accumulate one entry per thread forever. synctest
+// fakes time.Now inside the bubble.
 func TestThreadState_EvictedAfterTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := &Adapter{Logger: slog.New(slog.DiscardHandler)}
 		a.recordTurnUsage("T-old", "D-old", channels.TurnUsage{TotalTokens: 1})
-		a.resumeMu.Lock()
-		a.resumeChecked = map[store.Key]time.Time{slackThreadKey("D-old", "T-old"): time.Now().Add(threadStateTTL)}
-		a.resumeMu.Unlock()
 
 		time.Sleep(threadStateTTL + time.Minute)
 
 		// Inserts sweep the expired entries.
 		a.recordTurnUsage("T-new", "D-new", channels.TurnUsage{TotalTokens: 2})
-		gw := &resumeStub{Facade: newMemoryRecorder(), exists: true, checked: true}
-		a.gw = gw
-		a.maybeAnnounceResume(t.Context(), channels.InboundMessage{ThreadID: "T-new"}, "D-new")
 
 		a.usageMu.Lock()
 		require.NotContains(t, a.threadUsage, slackThreadKey("D-old", "T-old"))
 		require.NotContains(t, a.channelUsage, "D-old")
 		require.Contains(t, a.threadUsage, slackThreadKey("D-new", "T-new"))
 		a.usageMu.Unlock()
-
-		a.resumeMu.Lock()
-		require.NotContains(t, a.resumeChecked, slackThreadKey("D-old", "T-old"))
-		require.Contains(t, a.resumeChecked, slackThreadKey("D-new", "T-new"))
-		a.resumeMu.Unlock()
 	})
-}
-
-// resumeStub is a minimal Gateway with a canned SessionResumable answer; the
-// embedded memory facade answers every other call.
-type resumeStub struct {
-	*channels.Facade
-	exists, checked bool
-	calls           atomic.Int32
-}
-
-func (r *resumeStub) SendCompletion(context.Context, channels.InboundMessage) (<-chan channels.OutboundDelta, error) {
-	return nil, nil
-}
-
-func (r *resumeStub) SessionResumable(context.Context, channels.InboundMessage) (bool, bool) {
-	r.calls.Add(1)
-	return r.exists, r.checked
-}
-
-// A transient failure of the resume check must not permanently suppress the
-// notice: only a conclusive result marks the thread as checked.
-func TestMaybeAnnounceResume_RetriesAfterTransientError(t *testing.T) {
-	srv := &fakeSlackServer{}
-	ts := httptest.NewServer(srv.handler())
-	t.Cleanup(ts.Close)
-	a := &Adapter{APIBase: ts.URL, Secrets: Secrets{BotToken: "test-bot-token"}, Logger: slog.New(slog.DiscardHandler)} //nolint:gosec
-	gw := &resumeStub{Facade: newMemoryRecorder(), exists: false, checked: false}
-	a.gw = gw
-	msg := channels.InboundMessage{ThreadID: "100.000"}
-
-	// Transient error: no notice, thread stays unmarked.
-	a.maybeAnnounceResume(t.Context(), msg, "D1")
-	require.Equal(t, int32(1), gw.calls.Load())
-	require.Equal(t, int32(0), srv.posts.Load())
-
-	// The next message retries and gets the conclusive "gone" answer.
-	gw.checked = true
-	a.maybeAnnounceResume(t.Context(), msg, "D1")
-	require.Equal(t, int32(2), gw.calls.Load())
-	require.Equal(t, int32(1), srv.posts.Load(), "the starting-fresh notice is posted")
-
-	// Conclusive results are remembered: no further checks or notices.
-	a.maybeAnnounceResume(t.Context(), msg, "D1")
-	require.Equal(t, int32(2), gw.calls.Load())
-	require.Equal(t, int32(1), srv.posts.Load())
 }
