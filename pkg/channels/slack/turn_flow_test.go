@@ -19,47 +19,6 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
-// Usage recorded across a human-approval pause covers the whole turn: the
-// pre-pause tokens travel with the pending task and the resumed segment adds to
-// them, so /usage never under- or double-counts a paused turn.
-func TestUsage_CarriesAcrossApprovalPause(t *testing.T) {
-	fake := newFakeSlackAPI()
-	gw := &stubGateway{sendQueue: [][]channels.OutboundDelta{
-		{
-			{Usage: &channels.TurnUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}},
-			{Kind: channels.DeltaPrompt, TaskID: "task-1", Prompt: &channels.HitlPrompt{ToolName: "kubectl_delete"}},
-		},
-		{
-			{Usage: &channels.TurnUsage{InputTokens: 20, OutputTokens: 5, TotalTokens: 25}},
-			{Content: "deleted"},
-			{Done: true},
-		},
-	}}
-	a, srv := newEventsAdapter(t, gw, fake.server(t).URL)
-
-	gw.openConversation(t, "D1", "800.000", "U1", "test-agent")
-	sendEvent(t, srv, dmEvent("U1", "clean up", "800.000"))
-	fake.waitForPath(t, "chat.postMessage", 1) // approval prompt surfaced
-
-	// Typed approval resumes the paused task in the same thread.
-	waitThreadIdle(t, a, "800.000")
-	sendEvent(t, srv, dmThreadEvent("U1", "approve", "801.000", "800.000"))
-	require.Eventually(t, func() bool {
-		return strings.Contains(fake.streamedText(), "deleted")
-	}, flowWait, 50*time.Millisecond, "approved turn completes")
-	waitThreadIdle(t, a, "800.000")
-
-	sendEvent(t, srv, dmThreadEvent("U1", "usage", "802.000", "800.000"))
-	require.Eventually(t, func() bool {
-		return strings.Contains(allText(fake.pathCalls("chat.postMessage")), "in 30 · out 10")
-	}, flowWait, 50*time.Millisecond, "last turn covers both segments of the paused turn")
-	// The pause itself must not have been recorded as a separate turn: session
-	// total equals the single turn.
-	usageReplies := allText(fake.pathCalls("chat.postMessage"))
-	require.Equal(t, 2, strings.Count(usageReplies, "in 30 · out 10"),
-		"session total matches the single turn (no double count)")
-}
-
 // A resume that fails before its stream starts re-stores the pending task, so
 // the paused A2A task is not stranded and a retry still resumes it.
 func TestTypedResume_FailureKeepsInterruptedTask(t *testing.T) {

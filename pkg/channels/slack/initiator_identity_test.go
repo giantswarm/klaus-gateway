@@ -358,3 +358,7 @@ func TestInitiator_CollaboratorWithoutShareKeepsTheBinding(t *testing.T) {
 	require.Zero(t, kagent.created, "no session is created under the collaborator's token")
 	require.Zero(t, kagent.streamed)
 }
+
+func (*ownedKagent) ListTasks(context.Context, *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error) {
+	return &a2apkg.ListTasksResponse{}, nil
+}

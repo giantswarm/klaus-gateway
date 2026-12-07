@@ -244,7 +244,7 @@ type Adapter struct {
 
 	promptPresentationMu    sync.Mutex
 	promptPresentationLocks map[string]*promptPresentationLock
-	accountLinkResponses    map[userThread]accountLinkResponse
+	accountLinkResponseURLs map[userThread]accountLinkResponse
 
 	// Task-ID cooldowns bound repeated recovery attempts during dependency failures.
 	deliveryRecoveryCooldownsMu sync.Mutex
@@ -294,26 +294,20 @@ type Adapter struct {
 	botTeamID   string // the workspace the bot is installed in (auth.test), cached
 	botResolved bool   // true once the identity lookup has succeeded once
 
-	// usageMu guards both usage maps. threadUsage keys usage by the turn's
-	// thread root; channelUsage aggregates DM channels so a top-level usage in
-	// a DM (which keys a brand-new thread) still has figures to report.
-	usageMu      sync.Mutex
-	threadUsage  map[store.Key]ttlEntry[usageTotals] // keyed by the routing thread key
-	channelUsage map[string]ttlEntry[usageTotals]    // keyed by Slack channel ID; DMs only
-
 	// toolLogMu guards toolLogs: the per-thread retained tool-call log behind
 	// the "Inspect agent steps" message shortcut (see inspect.go). Entries are
 	// hard-capped per thread and idle threads are evicted past threadStateTTL.
 	toolLogMu sync.Mutex
 	toolLogs  map[store.Key]ttlEntry[*threadToolLog] // keyed by the routing thread key
 
-	// sessionTitleMu guards sessionTitles: per thread, the title the
-	// conversation's first turn creates its agent session with. Dispatch parks
-	// it on the opening message and the turn that sends the processing status
-	// takes it (storeSessionTitle explains why it is not simply handed to the
-	// turn). Entries idle past threadStateTTL are evicted.
-	sessionTitleMu sync.Mutex
-	sessionTitles  map[store.Key]ttlEntry[string] // keyed by the routing thread key
+	// agentSessionTitleMu guards agentSessionTitles: per thread, the title
+	// the conversation's first turn creates its Slack agent session with.
+	// Dispatch parks it on the opening message and the turn that sends the
+	// processing status takes it (storeAgentSessionTitle explains why it is
+	// not simply handed to the turn). Entries idle past threadStateTTL are
+	// evicted.
+	agentSessionTitleMu sync.Mutex
+	agentSessionTitles  map[store.Key]ttlEntry[string] // keyed by the routing thread key
 
 	// customizeUnsupported records that a branded post was rejected with
 	// missing_scope (the workspace's install predates chat:write.customize), so
@@ -1396,11 +1390,12 @@ func (a *Adapter) replayDispatch(ctx context.Context, msg channels.InboundMessag
 	}
 }
 
+// threadEngaged reports whether the thread's row shows the agent took part:
+// a bound Session, or an account-link prompt. The row is shared, so every
+// replica answers the same.
 func (a *Adapter) threadEngaged(ctx context.Context, slackChannel, threadID string) bool {
-	a.usageMu.Lock()
-	_, hasUsage := a.threadUsage[slackThreadKey(slackChannel, threadID)]
-	a.usageMu.Unlock()
-	if hasUsage {
+	entry, found, err := a.gw.ThreadRecord(ctx, ChannelName, slackChannel, threadID)
+	if err == nil && found && entry.AgentInstanceID != "" {
 		return true
 	}
 	held, err := a.readHeld(ctx, slackChannel, threadID)
@@ -1550,7 +1545,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	// can tell, the first message of a chat never being its own thread root.
 	msg.Title = sessionTitleFrom(msg.Text)
 	if opener || msg.ThreadID == msg.MessageID {
-		a.storeSessionTitle(msg.ChannelID, msg.ThreadID, msg.Title)
+		a.storeAgentSessionTitle(msg.ChannelID, msg.ThreadID, msg.Title)
 	}
 
 	// A turn must carry a human token, never the gateway's machine identity.
@@ -2038,15 +2033,13 @@ func (a *Adapter) applySessionOwner(ctx context.Context, msg *channels.InboundMe
 // registers the pending task and posts the HITL prompt. Shared by dispatch (a
 // new turn; triggerTS is the user message) and handleDecision (a button-click
 // resume; empty triggerTS, so no reaction).
-// ctx is the turn context (a stop cancels it); carried seeds the usage counters
-// when the turn resumes a paused one so usage reports the whole turn;
-// delivered is what a previous process posted of the turn when this one
+// ctx is the turn context (a stop cancels it); delivered is what a previous process posted of the turn when this one
 // continues it after a restart (deliverRecordedTurn), the zero value otherwise.
 // slackUser is the channel's stable sender identifier,
 // so the ephemeral connector prompt reaches a valid chat.postEphemeral user.
 // initiator is the thread's owner as the caller's own access check read it (""
 // when the caller holds none); it names the agent session's starter.
-func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, deltas <-chan channels.OutboundDelta, msg channels.InboundMessage, slackUser, slackChannel, threadID, triggerTS, initiator string, carried channels.TurnUsage, delivered store.DeliveryProgress, approved []channels.HitlTool) (err error) {
+func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, deltas <-chan channels.OutboundDelta, msg channels.InboundMessage, slackUser, slackChannel, threadID, triggerTS, initiator string, delivered store.DeliveryProgress, approved []channels.HitlTool) (err error) {
 	// A turn dispatched here carries its timeline from the events POST on; the
 	// delivery of a turn a previous process left running (deliverRecordedTurn) has
 	// none yet and gets one from here, so it leaves a turn_complete record too.
@@ -2070,11 +2063,10 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 			}
 		}
 	}()
-	w.turnUsage = carried
 	w.approvedCalls = approved
 	w.adapter = a
 	w.slackUser = slackUser
-	w.sessionTitle = a.takeSessionTitle(slackChannel, threadID)
+	w.sessionTitle = a.takeAgentSessionTitle(slackChannel, threadID)
 	// Slack attributes a session it creates to the thread root's author unless
 	// told otherwise, and the root is the bot's own message when the picker
 	// opened the conversation. The thread owner is who actually started it; a
@@ -2104,9 +2096,7 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	}
 
-	// Drive the turn. A DeltaPrompt pauses the stream waiting on the user: the
-	// turn is not over, so its usage so far travels with the pending task and is
-	// recorded only when the turn actually ends.
+	// Drive the turn. A DeltaPrompt pauses the stream waiting on the user.
 	if err := w.run(ctx, deltas); err != nil {
 		timer.Mark(channels.PhaseFinalFlush)
 		if errors.Is(context.Cause(ctx), channels.ErrTurnLockLost) {
@@ -2114,7 +2104,6 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 			a.Logger.Warn("slack: thread lock lost; delivery left recorded for recovery", "thread", threadID)
 			return err
 		}
-		a.recordTurnUsage(threadID, slackChannel, w.turnUsage)
 		cctx, cancel := cleanupCtx()
 		defer cancel()
 		// The agent finished; only Slack refused (part of) the reply. Tell the
@@ -2212,7 +2201,6 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 			ChannelID:  msg.ChannelID,
 			Prompt:     pd.Prompt,
 			PromptText: pd.Content,
-			Usage:      w.turnUsage,
 		})
 		promptErr := a.postHitlPrompt(cctx, client, slackChannel, threadID, slackUser, pd)
 		// The delivery settles once the prompt is posted over a task the row
@@ -2221,7 +2209,6 @@ func (a *Adapter) streamResponse(ctx context.Context, client *slackAPIClient, de
 		return promptErr
 	}
 	deliverySettled = true
-	a.recordTurnUsage(threadID, slackChannel, w.turnUsage)
 	prog.done(ctx)
 	// A turn that produced no output would otherwise be silent (at most a done
 	// emoji with no reply). Post a terminal note so the user is not left

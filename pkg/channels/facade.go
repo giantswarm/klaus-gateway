@@ -37,6 +37,9 @@ type AgentClient interface {
 	GetTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error)
 	// CancelTask requests cancellation and returns the task's updated state.
 	CancelTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error)
+	// ListTasks lists the agent's tasks the caller may read, filtered and
+	// paged as req asks.
+	ListTasks(ctx context.Context, req *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error)
 	// StartSession starts (idempotently per requestID) the session for a
 	// conversation with agentRef, named name, through agent-manager's
 	// start_session as the caller, and returns it once it is ready. An empty

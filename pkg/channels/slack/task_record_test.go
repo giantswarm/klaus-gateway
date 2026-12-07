@@ -177,3 +177,7 @@ func TestRecoveryCannotRemoveInputWithoutMatchingTask(t *testing.T) {
 		require.Equal(t, resumeID == "100.001", len(entry.Held) == 0)
 	}
 }
+
+func (*journalAgent) ListTasks(context.Context, *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error) {
+	return &a2apkg.ListTasksResponse{}, nil
+}

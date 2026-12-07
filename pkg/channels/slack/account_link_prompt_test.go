@@ -47,7 +47,7 @@ func TestAccountLinkUnavailableDMDoesNotRepeatEphemeral(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	adapter.APIBase = server.URL
-	adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	adapter.promptAccountLink(t.Context(), "C1", "T1", "U1", false, signInForMessage)
 	adapter.reconcileHeldState(t.Context(), time.Now())
 	adapter.reconcileHeldState(t.Context(), time.Now())
 	require.EqualValues(t, 1, sink.ephemerals.Load())
@@ -63,9 +63,9 @@ func TestAccountLinkExpiredNoticeRetriesBeforeRemoval(t *testing.T) {
 		t.Run(fmt.Sprintf("linked=%t", linked), func(t *testing.T) {
 			adapter, sink := newTestAdapter(t)
 			adapter.OBO = deadLinkOBO{}
-			adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+			adapter.promptAccountLink(t.Context(), "C1", "T1", "U1", false, signInForMessage)
 			if linked {
-				adapter.postSignIn(t.Context(), "C1", "T1", "U2", false, signInForMessage)
+				adapter.promptAccountLink(t.Context(), "C1", "T1", "U2", false, signInForMessage)
 				adapter.reconcileLinkedAccountPrompts(t.Context(), "U2")
 			}
 			require.NoError(t, adapter.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, held *heldState) bool {
@@ -144,18 +144,18 @@ func TestAccountLinkFailedPromptCanRetryImmediately(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			adapter.APIBase = server.URL
-			adapter.maybePostSignIn(t.Context(), channel, "T1", "U1", signInForMessage)
+			adapter.promptAccountLinkUnlessCurrent(t.Context(), channel, "T1", "U1", signInForMessage)
 			held, err := adapter.readHeld(t.Context(), channel, "T1")
 			require.NoError(t, err)
 			require.NotEqual(t, held.AccountLinkPrompts["U1"].Revision, held.AccountLinkPrompts["U1"].DeliveredRevision)
 			original := held.AccountLinkPrompts["U1"]
-			adapter.maybePostSignIn(t.Context(), channel, "T1", "U1", signInForMessage)
+			adapter.promptAccountLinkUnlessCurrent(t.Context(), channel, "T1", "U1", signInForMessage)
 			held, err = adapter.readHeld(t.Context(), channel, "T1")
 			require.NoError(t, err)
 			require.Equal(t, held.AccountLinkPrompts["U1"].Revision, held.AccountLinkPrompts["U1"].DeliveredRevision)
 			require.Equal(t, original.PromptID, held.AccountLinkPrompts["U1"].PromptID)
 			require.Equal(t, original.Revision, held.AccountLinkPrompts["U1"].Revision)
-			adapter.maybePostSignIn(t.Context(), channel, "T1", "U1", signInForMessage)
+			adapter.promptAccountLinkUnlessCurrent(t.Context(), channel, "T1", "U1", signInForMessage)
 			if channel == "D1" {
 				require.EqualValues(t, 1, sink.posts.Load())
 			} else {
@@ -168,7 +168,7 @@ func TestAccountLinkFailedPromptCanRetryImmediately(t *testing.T) {
 func TestAccountLinkReissueKeepsExpiredNoticeReference(t *testing.T) {
 	adapter, sink := newTestAdapter(t)
 	adapter.OBO = deadLinkOBO{}
-	adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	adapter.promptAccountLink(t.Context(), "C1", "T1", "U1", false, signInForMessage)
 	require.NoError(t, adapter.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, held *heldState) bool {
 		prompt := held.AccountLinkPrompts["U1"]
 		prompt.ExpiresAt = time.Now().Add(-time.Second)
@@ -176,7 +176,7 @@ func TestAccountLinkReissueKeepsExpiredNoticeReference(t *testing.T) {
 		held.AccountLinkNotice.ExpiresAt = time.Now().Add(-time.Second)
 		return true
 	}))
-	adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	adapter.promptAccountLink(t.Context(), "C1", "T1", "U1", false, signInForMessage)
 	require.EqualValues(t, 1, sink.posts.Load())
 	require.EqualValues(t, 1, sink.updates.Load())
 }
@@ -184,7 +184,7 @@ func TestAccountLinkReissueKeepsExpiredNoticeReference(t *testing.T) {
 func TestAccountLinkNoticeCannotAcknowledgeReplacement(t *testing.T) {
 	adapter, _ := newTestAdapter(t)
 	adapter.OBO = deadLinkOBO{}
-	adapter.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	adapter.promptAccountLink(t.Context(), "C1", "T1", "U1", false, signInForMessage)
 	require.NoError(t, adapter.updateHeld(t.Context(), "C1", "T1", func(_ store.Entry, _ bool, held *heldState) bool {
 		held.AccountLinkNotice.DeliveredRevision = 0
 		return true
@@ -212,8 +212,8 @@ func TestAccountLinkNoticeCannotAcknowledgeReplacement(t *testing.T) {
 func TestAccountLinkPromptPrivacyAndSharedNotice(t *testing.T) {
 	a, sink := newTestAdapter(t)
 	a.OBO = deadLinkOBO{}
-	a.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
-	a.postSignIn(t.Context(), "C1", "T1", "U2", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "C1", "T1", "U2", false, signInForMessage)
 	require.EqualValues(t, 1, sink.posts.Load())
 	require.EqualValues(t, 2, sink.dms.Load())
 	held, err := a.readHeld(t.Context(), "C1", "T1")
@@ -245,7 +245,7 @@ func TestAccountLinkCallbackOnAnotherReplica(t *testing.T) {
 	a.APIBase, b.APIBase = server.URL, server.URL
 	a.OBO = deadLinkOBO{}
 	b.OBO = linkedOBO{user: "U1", token: "human-token"}
-	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	held, err := a.readHeld(t.Context(), "D1", "T1")
 	require.NoError(t, err)
 	require.NotEmpty(t, held.AccountLinkPrompts["U1"].Message.Timestamp)
@@ -284,7 +284,7 @@ func TestAccountLinkRewriteRetriesAfterRestart(t *testing.T) {
 	a.APIBase, b.APIBase = server.URL, server.URL
 	a.OBO = deadLinkOBO{}
 	b.OBO = linkedOBO{user: "U1", token: "human-token"}
-	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	b.reconcileLinkedAccountPrompts(t.Context(), "U1")
 	held, err := b.readHeld(t.Context(), "D1", "T1")
 	require.NoError(t, err)
@@ -304,11 +304,11 @@ func TestAccountLinkRewriteRetriesAfterRestart(t *testing.T) {
 func TestAccountLinkOldClickCannotReplaceNewPrompt(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	a.OBO = deadLinkOBO{}
-	a.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "C1", "T1", "U1", false, signInForMessage)
 	held, err := a.readHeld(t.Context(), "C1", "T1")
 	require.NoError(t, err)
 	oldID := held.AccountLinkPrompts["U1"].PromptID
-	a.postSignIn(t.Context(), "C1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "C1", "T1", "U1", false, signInForMessage)
 	var calls int
 	response := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls++; w.WriteHeader(http.StatusOK) }))
 	t.Cleanup(response.Close)
@@ -326,7 +326,7 @@ func TestAccountLinkOldClickCannotReplaceNewPrompt(t *testing.T) {
 func TestAccountLinkExpiryAndUnreadableRows(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	a.OBO = deadLinkOBO{}
-	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	require.NoError(t, a.updateHeld(t.Context(), "D1", "T1", func(_ store.Entry, _ bool, h *heldState) bool {
 		prompt := h.AccountLinkPrompts["U1"]
 		prompt.ExpiresAt = time.Now().Add(-time.Second)
@@ -338,7 +338,7 @@ func TestAccountLinkExpiryAndUnreadableRows(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, held.AccountLinkPrompts)
 	require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "D1", "T1", func(entry *store.Entry, _ bool) bool { entry.Held = []byte("invalid"); return true }))
-	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	entry, _, err := a.gw.ThreadRecord(t.Context(), ChannelName, "D1", "T1")
 	require.NoError(t, err)
 	require.Equal(t, []byte("invalid"), []byte(entry.Held))
@@ -347,7 +347,7 @@ func TestAccountLinkExpiryAndUnreadableRows(t *testing.T) {
 func TestAccountLinkCallbackDoesNotBlockOnSlack(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	a.OBO = deadLinkOBO{}
-	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -387,7 +387,7 @@ func TestAccountLinkConcurrentReplicasOnValkey(t *testing.T) {
 	a.OBO, b.OBO = deadLinkOBO{}, deadLinkOBO{}
 	var requests sync.WaitGroup
 	for _, adapter := range []*Adapter{a, b} {
-		requests.Go(func() { adapter.maybePostSignIn(t.Context(), "C1", "T1", "U1", signInForMessage) })
+		requests.Go(func() { adapter.promptAccountLinkUnlessCurrent(t.Context(), "C1", "T1", "U1", signInForMessage) })
 	}
 	requests.Wait()
 	require.EqualValues(t, 1, sink.posts.Load())
@@ -405,7 +405,7 @@ func TestAccountLinkConcurrentReplicasOnValkey(t *testing.T) {
 	require.Equal(t, prompt.Revision, prompt.DeliveredRevision)
 	require.NoError(t, b.gw.UpdateThreadRecord(t.Context(), ChannelName, "C2", "T1", func(entry *store.Entry, _ bool) bool { entry.Held = []byte(`{"inbox":[]}`); return true }))
 	b.OBO = deadLinkOBO{}
-	b.postSignIn(t.Context(), "C2", "T1", "U1", false, signInForMessage)
+	b.promptAccountLink(t.Context(), "C2", "T1", "U1", false, signInForMessage)
 	other, err := b.readHeld(t.Context(), "C2", "T1")
 	require.NoError(t, err)
 	require.False(t, other.AccountLinkPrompts["U1"].Linked)
@@ -417,7 +417,7 @@ func TestAccountLinkConcurrentReplicasOnValkey(t *testing.T) {
 func TestAccountLinkAcknowledgmentFailureRetainsDelivery(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	a.OBO = deadLinkOBO{}
-	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	gateway := &switchableInbox{Gateway: a.gw}
 	a.gw = gateway
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -447,11 +447,11 @@ func TestAccountLinkAcknowledgmentFailureRetainsDelivery(t *testing.T) {
 func TestAccountLinkLostOwnershipAndStaleReferenceCannotCommit(t *testing.T) {
 	a, _ := newTestAdapter(t)
 	a.OBO = deadLinkOBO{}
-	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	held, err := a.readHeld(t.Context(), "D1", "T1")
 	require.NoError(t, err)
 	previous := held.AccountLinkPrompts["U1"]
-	a.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	a.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	previous.Message = slackMessageRef{"D-other", "stale"}
 	require.NoError(t, a.saveAccountLinkMessage(t.Context(), "D1", "T1", "U1", previous))
 	held, err = a.readHeld(t.Context(), "D1", "T1")

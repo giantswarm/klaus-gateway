@@ -163,9 +163,6 @@ type batchedWriter struct {
 	// initiator although it is not a processing call.
 	statusOnly bool
 
-	// turnUsage accumulates the per-LLM-call usage kagent reports across the
-	// turn into the turn total. Only touched from run()'s goroutine.
-	turnUsage channels.TurnUsage
 	// timer is the turn's timeline (from run's context; nil-safe): the first
 	// text delta, the characters streamed and the tool calls are recorded on
 	// it as the deltas arrive.
@@ -321,11 +318,6 @@ func (w *batchedWriter) run(ctx context.Context, ch <-chan channels.OutboundDelt
 				w.taskID = d.TaskID
 			}
 			if d.Usage != nil {
-				// kagent reports usage on each LLM call's artifact; add them for
-				// the turn total.
-				w.turnUsage.InputTokens += d.Usage.InputTokens
-				w.turnUsage.OutputTokens += d.Usage.OutputTokens
-				w.turnUsage.TotalTokens += d.Usage.TotalTokens
 				w.timer.AddUsage(*d.Usage)
 			}
 			if d.Err != nil {
@@ -2204,7 +2196,7 @@ type sessionStatusResponse struct {
 // sessionTitleMax is Slack's cap on an agent session title, in characters.
 const sessionTitleMax = 200
 
-// storeSessionTitle parks the title threadID's agent session is created with,
+// storeAgentSessionTitle parks the title threadID's agent session is created with,
 // derived from the conversation's opening message. Only that message's turn
 // can create the session — Slack applies a title on creation and ignores it
 // afterwards, which is also what keeps a title a user edited by hand from
@@ -2217,30 +2209,30 @@ const sessionTitleMax = 200
 // reads as the opener. The turn that finally sends the processing status
 // takes the title. An empty title (a bare command, an upload with no caption)
 // parks nothing, so Slack names that session itself.
-func (a *Adapter) storeSessionTitle(slackChannel string, threadID, title string) {
+func (a *Adapter) storeAgentSessionTitle(slackChannel string, threadID, title string) {
 	if title == "" {
 		return
 	}
 	now := time.Now()
-	a.sessionTitleMu.Lock()
-	defer a.sessionTitleMu.Unlock()
-	if a.sessionTitles == nil {
-		a.sessionTitles = make(map[store.Key]ttlEntry[string])
+	a.agentSessionTitleMu.Lock()
+	defer a.agentSessionTitleMu.Unlock()
+	if a.agentSessionTitles == nil {
+		a.agentSessionTitles = make(map[store.Key]ttlEntry[string])
 	}
-	sweepExpired(a.sessionTitles, now)
-	a.sessionTitles[slackThreadKey(slackChannel, threadID)] = ttlEntry[string]{value: title, expires: now.Add(threadStateTTL)}
+	sweepExpired(a.agentSessionTitles, now)
+	a.agentSessionTitles[slackThreadKey(slackChannel, threadID)] = ttlEntry[string]{value: title, expires: now.Add(threadStateTTL)}
 }
 
-// takeSessionTitle returns and clears threadID's parked session title, or ""
+// takeAgentSessionTitle returns and clears threadID's parked session title, or ""
 // when this turn is not the conversation's first.
-func (a *Adapter) takeSessionTitle(slackChannel, threadID string) string {
-	a.sessionTitleMu.Lock()
-	defer a.sessionTitleMu.Unlock()
-	entry, ok := a.sessionTitles[slackThreadKey(slackChannel, threadID)]
+func (a *Adapter) takeAgentSessionTitle(slackChannel, threadID string) string {
+	a.agentSessionTitleMu.Lock()
+	defer a.agentSessionTitleMu.Unlock()
+	entry, ok := a.agentSessionTitles[slackThreadKey(slackChannel, threadID)]
 	if !ok {
 		return ""
 	}
-	delete(a.sessionTitles, slackThreadKey(slackChannel, threadID))
+	delete(a.agentSessionTitles, slackThreadKey(slackChannel, threadID))
 	if time.Now().After(entry.expires) {
 		return ""
 	}

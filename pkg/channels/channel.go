@@ -63,6 +63,10 @@ type Gateway interface {
 	// AcknowledgeDelivery clears the matching record after the adapter settles
 	// delivery: rendering, persisted prompt handoff, cancellation, or permanent refusal.
 	AcknowledgeDelivery(ctx context.Context, msg InboundMessage, taskID string) error
+	// SessionUsage reads the token usage of msg's thread's Session from the
+	// controller, as msg's caller; false when the thread has no Session or
+	// none of its tasks records usage.
+	SessionUsage(ctx context.Context, msg InboundMessage) (SessionUsage, bool, error)
 
 	// ReconcileBinding compares msg's thread's binding with the controller,
 	// clears it when the controller no longer has its Session, and reports

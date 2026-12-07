@@ -151,3 +151,7 @@ func TestSharedValkeyTurnCancellationAndCrashRecovery(t *testing.T) {
 		})
 	}
 }
+
+func (*sharedTaskAgent) ListTasks(context.Context, *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error) {
+	return &a2apkg.ListTasksResponse{}, nil
+}

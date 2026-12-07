@@ -240,13 +240,28 @@ or `helm/`. Add a line when a review finds a new one.
   compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
   Parked messages live in the row (#648) and URL elicitation prompts in the elicitation prompt
   store (#650). A pod acting on another pod's turn calls A2A as the turn's person, which needs
-  their link on every pod: the Secret link store. State that stays
-  per pod on purpose, because losing it costs a repeated notice or a cache miss: short-lived
-  ephemeral response handles, open
-  authorization modals, usage totals, the inspect tool logs, Session titles, the delivery
-  recovery cooldown and the email and display-name caches. The cooldown spaces one pod's own
-  retries of a recorded turn; the turn lock already keeps two pods off one turn, and a shared
-  cooldown claimed by a pod that then dies would hold every other pod off that turn (#690).
+  their link on every pod: the Secret link store. Token usage is read from the controller
+  (A2A `ListTasks` on the Session), not kept by the gateway, and whether the agent answered in a
+  thread is read from its row (#699). State that stays per pod on purpose (#699):
+  - `deliveryRecoveryCooldowns` spaces one pod's own retries of a recorded turn. The turn lock
+    already keeps two pods off one turn, and a shared cooldown claimed by a pod that then dies
+    would hold every other pod off that turn (#690).
+  - `accountLinkResponseURLs` holds Slack `response_url`s, which are never stored; a pod
+    without the click's URL confirms the account link with `chat.postEphemeral`.
+  - `promptPresentationLocks` orders prompt presentation only without a `Locker` (memory or
+    bolt, one process); with Valkey the shared lock does.
+  - `authorizeModals` maps a modal's view ID to its person. A pod that does not know a modal
+    leaves it unchanged until its Refresh, which adopts it for the person who clicked.
+  - `threads` holds the running turn's slot, a stop that arrived before the turn registered,
+    and the waiters for its end; `inboxes` holds the goroutine draining a thread's inbox. The
+    turn lock and the inbox itself are shared; a stop on another pod cancels the task with A2A
+    `CancelTask`.
+  - `agentSessionTitles` hands the opening message's title to the turn that creates the Slack
+    agent session, within one dispatch; a parked or queued copy carries `Opener` and `Title`, so
+    a replay on another pod parks it there.
+  - `toolLogs` keeps up to 100 calls per thread with their arguments and results, too much and
+    too sensitive for the store; the inspect modal says when the turns ran elsewhere.
+  - `emailCache` and `displayNames` are caches: a miss costs one `users.info` call.
   Shutdown leaves queued input for recovery on durable stores; the memory store drains until
   exit. Delivery is not exactly once: acceptance of a remote A2A task and its local journal
   cannot be one transaction, so a crash between them can replay input (#528).

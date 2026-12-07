@@ -149,12 +149,12 @@ func (a *Adapter) toolLogSnapshot(slackChannel, threadID string) (entries []tool
 // thread with no retained tool activity: no agent turn ran here, the log
 // expired or was capped away, or the gateway restarted. Honest about the
 // retention model rather than guessing which case applies.
-const inspectNothingRetainedNotice = "No tool activity is kept for this thread: no agent turn ran here recently, or the record is gone. Tool calls are kept in memory for 24 hours and do not survive a restart."
+const inspectNothingRetainedNotice = "No tool activity is kept for this thread: no agent turn ran here recently, or the record is gone. Tool calls are kept in the memory of the gateway replica that ran the turn, for 24 hours, and do not survive a restart."
 
-// inspectRetainedElsewhereHint replaces the empty-log notice when this process
-// has other traces of the thread (recorded usage): a turn very likely ran, so
-// the log was evicted rather than never written.
-const inspectRetainedElsewhereHint = "This thread has been served, so the tool log of its earlier turns is no longer kept."
+// inspectRetainedElsewhereHint replaces the empty-log notice when the
+// thread's row shows the agent took part (threadEngaged): its turns ran on
+// another replica, or their log was evicted.
+const inspectRetainedElsewhereHint = "The agent has answered in this thread, but this gateway replica keeps no tool log of those turns: each replica keeps the log of the turns it ran, for 24 hours."
 
 // inspectFallbackText is the notification/accessibility fallback of an
 // inspection posted as a message; the blocks carry the real content.

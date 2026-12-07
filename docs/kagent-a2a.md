@@ -11,6 +11,7 @@ sees; nothing there depends on the carrier.
 | Concern | Carrier |
 |---|---|
 | Turns | A2A v1 over gRPC (`lf.a2a.v1.A2AService`: `SendStreamingMessage`, `GetTask`, `SubscribeToTask`, `CancelTask`) through the `a2a-go/v2` client on its gRPC transport |
+| Token usage (`usage`) | A2A `ListTasks` with the Session as `contextId` and `includeArtifacts`, as the caller: the usage the tasks' artifacts record |
 | Agent roster | `kagent.api.v1alpha1.AgentService/ListAgents`, with `AgentTemplateService/ListAgentTemplates` for what an Agent takes from the template it references |
 | Harness runtime (who may instruct an agent) | `kagent.api.v1alpha1.HarnessService/ListHarnesses`, on a turn by anyone but the Session's creator |
 | Starting a conversation | agent-manager's `start_session` MCP tool, called through muster as the person (see below); the gateway never calls `CreateSession` itself |

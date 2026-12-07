@@ -1112,7 +1112,7 @@ func TestBareCommand_WithoutSignInReachesTheAgent(t *testing.T) {
 // with the thread's token report.
 func TestBareUsage_AnswersInThread(t *testing.T) {
 	fake := newFakeSlackAPI()
-	gw := &stubGateway{}
+	gw := &stubGateway{usageByThread: map[string]channels.SessionUsage{"980.000": {}}}
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL)
 
 	gw.openConversation(t, "D1", "980.000", "U1", "test-agent")
@@ -1261,6 +1261,9 @@ type stubGateway struct {
 	// interDeltaDelay, when set, pauses between streamed deltas so the
 	// writer's batch ticker can flush mid-turn (e.g. content before an error).
 	interDeltaDelay time.Duration
+	// usageByThread is the Session usage SessionUsage reports per thread; a
+	// thread missing from it has no Session.
+	usageByThread map[string]channels.SessionUsage
 	// onReconcileBinding, when set, backs ReconcileBinding; nil reports the
 	// binding as unverified.
 	onReconcileBinding func(channels.InboundMessage) channels.BindingResult
@@ -1411,6 +1414,13 @@ func (s *stubGateway) CancelTurn(context.Context, channels.InboundMessage, strin
 
 func (s *stubGateway) AcknowledgeDelivery(context.Context, channels.InboundMessage, string) error {
 	return nil
+}
+
+func (s *stubGateway) SessionUsage(_ context.Context, msg channels.InboundMessage) (channels.SessionUsage, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	usage, ok := s.usageByThread[msg.ThreadID]
+	return usage, ok, nil
 }
 
 func (s *stubGateway) RecoverTurnDelivery(ctx context.Context, msg channels.InboundMessage, taskID string) (<-chan channels.OutboundDelta, error) {
@@ -2812,31 +2822,21 @@ func TestStartingFresh_ReplyToAPausedTaskIsNotReconciled(t *testing.T) {
 	require.Equal(t, before, gw.reconcileCount())
 }
 
-// A top-level /usage in a DM keys a brand-new thread (its own ts, no
-// thread_ts); the reply must still report the DM's usage instead of "not
-// available yet".
-func TestUsage_DMTopLevelReportsSession(t *testing.T) {
+// A top-level DM /usage keys a thread of its own, which has no Session, so
+// the reply says which thread the command reads, as in a channel.
+func TestUsage_DMTopLevelGetsGuidance(t *testing.T) {
 	fake := newFakeSlackAPI()
-	gw := &stubGateway{deltas: []channels.OutboundDelta{
-		{Content: "3 pods running."},
-		{Usage: &channels.TurnUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}},
-		{Done: true},
+	gw := &stubGateway{usageByThread: map[string]channels.SessionUsage{
+		"100.000": {LastTask: channels.TurnUsage{InputTokens: 10, OutputTokens: 5}},
 	}}
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL)
 
-	// A completed DM turn records usage under its thread root ("100.000").
-	gw.openConversation(t, "D1", "100.000", "U1", "test-agent")
-	sendEvent(t, srv, dmEvent("U1", "count pods", "100.000"))
-	require.Eventually(t, func() bool {
-		return strings.Contains(fake.streamedText(), "3 pods running.")
-	}, flowWait, 20*time.Millisecond, "the turn must complete before /usage is sent")
-
-	// /usage typed as a new top-level DM message: its own ts is the threadID.
 	gw.openConversation(t, "D1", "200.000", "U1", "test-agent")
 	sendEvent(t, srv, dmEvent("U1", "usage", "200.000"))
 	require.Eventually(t, func() bool {
-		return strings.Contains(allText(fake.pathCalls("chat.postMessage")), "Last turn — in 10 · out 5")
-	}, flowWait, 20*time.Millisecond, "a top-level DM /usage must report the channel's usage")
+		return strings.Contains(allText(fake.pathCalls("chat.postMessage")), "counts the agent's answers in the thread it is sent in")
+	}, flowWait, 20*time.Millisecond)
+	require.NotContains(t, allText(fake.pathCalls("chat.postMessage")), "Last turn")
 }
 
 // /usage mentioned in a channel thread no turn ever ran in replies with
@@ -2853,26 +2853,19 @@ func TestUsage_ChannelFreshThreadGetsGuidance(t *testing.T) {
 	require.NotContains(t, allText(fake.pathCalls("chat.postMessage")), "not available yet")
 }
 
-// /usage as a reply inside the agent's thread keeps working: the thread-keyed
-// lookup hits directly.
-func TestUsage_InThreadStillWorks(t *testing.T) {
+// /usage as a reply inside the agent's thread reports its Session's usage.
+func TestUsage_InThreadReportsTheSession(t *testing.T) {
 	fake := newFakeSlackAPI()
-	gw := &stubGateway{deltas: []channels.OutboundDelta{
-		{Content: "done."},
-		{Usage: &channels.TurnUsage{InputTokens: 7, OutputTokens: 3, TotalTokens: 10}},
-		{Done: true},
+	gw := &stubGateway{usageByThread: map[string]channels.SessionUsage{
+		"100.000": {LastTask: channels.TurnUsage{InputTokens: 7, OutputTokens: 3}, Session: channels.TurnUsage{InputTokens: 9, OutputTokens: 4}},
 	}}
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL, channelMode)
 
 	gw.openConversation(t, "C1", "100.000", "U1", "test-agent")
-	sendEvent(t, srv, `{"type":"event_callback","event":{"type":"app_mention","user":"U1","text":"<@UBOT> count pods","channel":"C1","ts":"100.000"}}`)
-	require.Eventually(t, func() bool {
-		return strings.Contains(fake.streamedText(), "done.")
-	}, flowWait, 20*time.Millisecond, "the turn must complete before /usage is sent")
-
 	sendEvent(t, srv, `{"type":"event_callback","event":{"type":"message","user":"U1","text":"usage","channel":"C1","ts":"101.000","thread_ts":"100.000"}}`)
 	require.Eventually(t, func() bool {
-		return strings.Contains(allText(fake.pathCalls("chat.postMessage")), "Last turn — in 7 · out 3")
+		replies := allText(fake.pathCalls("chat.postMessage"))
+		return strings.Contains(replies, "Last turn — in 7 · out 3") && strings.Contains(replies, "Session — in 9 · out 4")
 	}, flowWait, 20*time.Millisecond)
 }
 

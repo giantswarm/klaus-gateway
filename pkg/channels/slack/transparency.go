@@ -6,14 +6,14 @@ import (
 	"sync"
 	"time"
 
+	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
-	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
-// threadStateTTL bounds how long per-thread transparency state (usage figures)
-// is retained. Entries past the TTL are swept opportunistically on insert, so
-// an idle thread's state cannot accumulate forever on a long-lived pod. Active
-// threads refresh their entries on every turn.
+// threadStateTTL bounds how long per-thread state a replica keeps in memory
+// (the tool log, the agent session title) is retained. Entries past the TTL
+// are swept opportunistically on insert, so an idle thread's state cannot
+// accumulate forever on a long-lived pod.
 const threadStateTTL = 24 * time.Hour
 
 // ttlEntry pairs a value with its eviction deadline.
@@ -52,71 +52,39 @@ func markOnce[K comparable](mu *sync.Mutex, entries *map[K]ttlEntry[struct{}], k
 	return true
 }
 
-// usageTotals is one scope's accumulated token usage: the most recent turn's
-// counts plus the running total across turns.
-type usageTotals struct {
-	lastTurn channels.TurnUsage
-	session  channels.TurnUsage
-}
-
-func (u usageTotals) add(turn channels.TurnUsage) usageTotals {
-	u.lastTurn = turn
-	u.session.InputTokens += turn.InputTokens
-	u.session.OutputTokens += turn.OutputTokens
-	u.session.TotalTokens += turn.TotalTokens
-	return u
-}
-
-// recordTurnUsage stores a turn's summed token counts as the thread's last-turn
-// usage and adds them to the thread's session total. For a DM the counts are
-// additionally aggregated per channel: a top-level `usage` in a DM keys a
-// brand-new thread (its own ts), so the channel aggregate is what makes the
-// command answerable there. A zero turn (no usage reported) is ignored so it
-// does not clobber a previous turn's figures.
-func (a *Adapter) recordTurnUsage(threadID, channelID string, turn channels.TurnUsage) {
-	if turn == (channels.TurnUsage{}) {
-		return
-	}
-	now := time.Now()
-	a.usageMu.Lock()
-	defer a.usageMu.Unlock()
-	if a.threadUsage == nil {
-		a.threadUsage = make(map[store.Key]ttlEntry[usageTotals])
-		a.channelUsage = make(map[string]ttlEntry[usageTotals])
-	}
-	sweepExpired(a.threadUsage, now)
-	sweepExpired(a.channelUsage, now)
-	expires := now.Add(threadStateTTL)
-	a.threadUsage[slackThreadKey(channelID, threadID)] = ttlEntry[usageTotals]{value: a.threadUsage[slackThreadKey(channelID, threadID)].value.add(turn), expires: expires}
-	if isDMChannelID(channelID) {
-		a.channelUsage[channelID] = ttlEntry[usageTotals]{value: a.channelUsage[channelID].value.add(turn), expires: expires}
-	}
-}
-
 const usageGuidance = "No token usage recorded for this thread yet. `usage` counts the agent's answers in the thread it is sent in, so it has figures once the agent has answered there."
 
-// usageReport renders the usage reply. The lookup is thread-first; a miss in
-// a DM falls back to the channel's aggregated usage, because a top-level DM
-// message carries no thread_ts and so keys a thread no turn ever ran in. A
-// miss in a regular channel is a thread the agent has not answered in yet, or
-// a message outside the agent's thread, so the reply says which thread the
-// command reads instead of claiming no usage exists.
-func (a *Adapter) usageReport(ctx context.Context, threadID, channelID string) string {
-	a.usageMu.Lock()
-	entry, ok := a.threadUsage[slackThreadKey(channelID, threadID)]
-	if !ok && isDMChannelID(channelID) {
-		entry, ok = a.channelUsage[channelID]
+const usageUnavailableNotice = "Token usage is unavailable right now: the agent controller did not answer. Try again in a moment."
+
+// usageReport renders the usage reply from the thread's Session as the agent
+// controller records it, read as slackUser (ctx carries their token). Any
+// replica answers the same: the gateway keeps no usage of its own. A message
+// outside a thread the agent answered in, a top-level DM message among them,
+// has no Session, so the reply says which thread the command reads.
+func (a *Adapter) usageReport(ctx context.Context, slackUser, threadID, channelID string) string {
+	msg := channels.InboundMessage{
+		Channel:     ChannelName,
+		ChannelID:   channelID,
+		ThreadID:    threadID,
+		SenderID:    slackUser,
+		BearerToken: pkga2a.ForwardedTokenFromContext(ctx),
+		AgentRef:    a.boundAgentOrDefault(ctx, channelID, threadID),
 	}
-	a.usageMu.Unlock()
+	a.applySessionOwner(ctx, &msg, threadID, slackUser)
+	usage, ok, err := a.gw.SessionUsage(ctx, msg)
+	if err != nil {
+		a.Logger.Warn("slack: session usage read failed", "thread", threadID, "error", err)
+		return usageUnavailableNotice
+	}
 	if !ok {
-		if isDMChannelID(channelID) {
-			return "Token usage not available yet."
-		}
 		return usageGuidance
 	}
-	report := fmt.Sprintf("*Token usage*\n• Last turn — %s\n• Session — %s",
-		formatUsage(entry.value.lastTurn), formatUsage(entry.value.session))
-	if model := a.agentModelLabel(ctx, a.boundAgentOrDefault(ctx, channelID, threadID)); model != "" {
+	session := formatUsage(usage.Session)
+	if usage.Partial {
+		session += " (from the Session's first tasks only: it has more than one report reads)"
+	}
+	report := fmt.Sprintf("*Token usage*\n• Last turn — %s\n• Session — %s", formatUsage(usage.LastTask), session)
+	if model := a.agentModelLabel(ctx, msg.AgentRef); model != "" {
 		report += "\n• Model — " + model
 	}
 	return report

@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http/httptest"
@@ -12,68 +13,80 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 )
 
-func TestRecordTurnUsage_LastAndSession(t *testing.T) {
-	a := &Adapter{}
-	a.gw = newMemoryRecorder()
-	require.Equal(t, "Token usage not available yet.", a.usageReport(t.Context(), "T1", "D1"))
+// usageGateway answers SessionUsage as a Session's controller would, over the
+// memory-store facade the rest of the adapter reads.
+type usageGateway struct {
+	*channels.Facade
+	usage channels.SessionUsage
+	ok    bool
+	err   error
+	asked []channels.InboundMessage
+}
 
-	a.recordTurnUsage("T1", "C1", channels.TurnUsage{InputTokens: 100, OutputTokens: 50, TotalTokens: 150})
-	a.recordTurnUsage("T1", "C1", channels.TurnUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50})
+func (g *usageGateway) SessionUsage(_ context.Context, msg channels.InboundMessage) (channels.SessionUsage, bool, error) {
+	g.asked = append(g.asked, msg)
+	return g.usage, g.ok, g.err
+}
 
-	report := a.usageReport(t.Context(), "T1", "C1")
+func newUsageAdapter(gw *usageGateway) *Adapter {
+	gw.Facade = newMemoryRecorder()
+	a := &Adapter{DefaultAgent: "kagent/sre-agent", Logger: testLogger()}
+	a.gw = gw
+	return a
+}
+
+// The report shows what the controller records for the thread's Session, read
+// as the person asking: any replica answers the same.
+func TestUsageReport_FromTheSession(t *testing.T) {
+	gw := &usageGateway{ok: true, usage: channels.SessionUsage{
+		LastTask: channels.TurnUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50},
+		Session:  channels.TurnUsage{InputTokens: 130, OutputTokens: 70, TotalTokens: 200},
+	}}
+	a := newUsageAdapter(gw)
+	ctx := pkga2a.WithForwardedToken(t.Context(), "fixture-person-token")
+
+	report := a.usageReport(ctx, "U1", "T1", "C1")
 	require.Contains(t, report, "Last turn — in 30 · out 20")
 	require.Contains(t, report, "Session — in 130 · out 70")
 	require.NotContains(t, report, "total", "the card shows no total: Anthropic models report none")
+	require.NotContains(t, report, "first tasks only")
 
-	// An empty turn must not clobber the last-turn figures.
-	a.recordTurnUsage("T1", "C1", channels.TurnUsage{})
-	require.Contains(t, a.usageReport(t.Context(), "T1", "C1"), "Last turn — in 30 · out 20")
+	require.Len(t, gw.asked, 1)
+	asked := gw.asked[0]
+	require.Equal(t, ChannelName, asked.Channel)
+	require.Equal(t, "C1", asked.ChannelID)
+	require.Equal(t, "T1", asked.ThreadID)
+	require.Equal(t, "U1", asked.SenderID)
+	require.Equal(t, "fixture-person-token", asked.BearerToken)
+	require.Equal(t, "kagent/sre-agent", asked.AgentRef)
 }
 
-// A top-level /usage in a DM keys a brand-new thread (its own ts); the report
-// must fall back to the DM channel's aggregated usage instead of claiming no
-// usage exists.
-func TestUsageReport_DMTopLevelFallsBackToChannel(t *testing.T) {
-	a := &Adapter{}
-	a.gw = newMemoryRecorder()
-	a.recordTurnUsage("100.000", "D1", channels.TurnUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15})
-	a.recordTurnUsage("200.000", "D1", channels.TurnUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50})
-
-	// "300.000" is the /usage message's own ts: no turn ever ran in that thread.
-	report := a.usageReport(t.Context(), "300.000", "D1")
-	require.Contains(t, report, "Last turn — in 30 · out 20")
-	require.Contains(t, report, "Session — in 40 · out 25",
-		"the DM fallback reports the channel aggregate across threads")
-
-	// An in-thread /usage in the DM still reports that thread's own figures.
-	inThread := a.usageReport(t.Context(), "100.000", "D1")
-	require.Contains(t, inThread, "Session — in 10 · out 5")
+func TestUsageReport_PartialSession(t *testing.T) {
+	a := newUsageAdapter(&usageGateway{ok: true, usage: channels.SessionUsage{Partial: true}})
+	require.Contains(t, a.usageReport(t.Context(), "U1", "T1", "C1"), "first tasks only")
 }
 
-// In a regular channel a missed lookup is a thread the agent has not answered
-// in yet, or a message outside the agent's thread; the reply says which thread
-// the command reads instead of the misleading "not available yet".
-func TestUsageReport_ChannelMissGivesGuidance(t *testing.T) {
-	a := &Adapter{}
-	a.recordTurnUsage("100.000", "C1", channels.TurnUsage{TotalTokens: 5})
-
-	report := a.usageReport(t.Context(), "999.000", "C1")
-	require.Contains(t, report, "counts the agent's answers in the thread it is sent in")
-	require.NotContains(t, report, "not available yet")
-
-	// Channel turns must not leak into a DM-style channel aggregate.
-	a.usageMu.Lock()
-	require.NotContains(t, a.channelUsage, "C1")
-	a.usageMu.Unlock()
+// A thread without a Session, a top-level DM message among them, gets the
+// guidance in a DM and in a channel alike; a controller failure says so.
+func TestUsageReport_NoSessionOrNoAnswer(t *testing.T) {
+	for _, channel := range []string{"C1", "D1"} {
+		a := newUsageAdapter(&usageGateway{})
+		report := a.usageReport(t.Context(), "U1", "300.000", channel)
+		require.Contains(t, report, "counts the agent's answers in the thread it is sent in", channel)
+	}
+	a := newUsageAdapter(&usageGateway{err: errors.New("controller unavailable")})
+	require.Equal(t, usageUnavailableNotice, a.usageReport(t.Context(), "U1", "T1", "C1"))
 }
 
 // TestBatchedWriter_SumsUsageAcrossTurn verifies the run loop sums the per-call
-// usage kagent reports into a single turn total.
+// usage kagent reports into the turn's timeline.
 func TestBatchedWriter_SumsUsageAcrossTurn(t *testing.T) {
 	w := newBatchedWriterWithClient(&slackAPIClient{}, "C1", "T1", nil)
+	ctx, timer := channels.BeginTurn(t.Context(), ChannelName, time.Now())
 
 	ch := make(chan channels.OutboundDelta, 3)
 	ch <- channels.OutboundDelta{Usage: &channels.TurnUsage{InputTokens: 100, OutputTokens: 50, TotalTokens: 150}}
@@ -81,8 +94,8 @@ func TestBatchedWriter_SumsUsageAcrossTurn(t *testing.T) {
 	ch <- channels.OutboundDelta{Done: true}
 	close(ch)
 
-	require.NoError(t, w.run(t.Context(), ch))
-	require.Equal(t, channels.TurnUsage{InputTokens: 130, OutputTokens: 70, TotalTokens: 200}, w.turnUsage)
+	require.NoError(t, w.run(ctx, ch))
+	require.Equal(t, channels.TurnUsage{InputTokens: 130, OutputTokens: 70, TotalTokens: 200}, timer.Usage())
 }
 
 // A tool storm puts nothing on the thread: no message, no post, however many
@@ -152,14 +165,13 @@ func (f *fakeModelSource) AgentModel(_ context.Context, _ string) (string, strin
 // theirs is the controller's answer to them.
 func TestUsageReport_IncludesModelLineAsTheCaller(t *testing.T) {
 	source := &fakeModelSource{model: "gpt-5", provider: "OpenAI"}
-	a := &Adapter{DefaultAgent: "kagent/sre-agent", Models: source}
-	a.gw = newMemoryRecorder()
-	a.recordTurnUsage("T1", "C1", channels.TurnUsage{InputTokens: 1, OutputTokens: 2, TotalTokens: 3})
+	a := newUsageAdapter(&usageGateway{ok: true})
+	a.Models = source
 
-	report := a.usageReport(t.Context(), "T1", "C1")
+	report := a.usageReport(t.Context(), "U1", "T1", "C1")
 	require.Contains(t, report, "Model — OpenAI/gpt-5")
 
-	_ = a.usageReport(t.Context(), "T1", "C1")
+	_ = a.usageReport(t.Context(), "U1", "T1", "C1")
 	require.Equal(t, int32(2), source.calls.Load(), "no label is kept for another report")
 }
 
@@ -172,50 +184,47 @@ func (perRefModelSource) AgentModel(_ context.Context, agentRef string) (string,
 }
 
 // In a thread bound to a non-default agent (/agent selection), the /usage
-// model line names the bound agent's model, not the default's.
+// model line names the bound agent's model, not the default's, and the usage
+// is read from that agent.
 func TestUsageReport_ModelLineFollowsThreadBinding(t *testing.T) {
-	a := &Adapter{DefaultAgent: "kagent/default-agent", Models: perRefModelSource{}}
-	a.gw = newMemoryRecorder()
+	gw := &usageGateway{ok: true}
+	a := newUsageAdapter(gw)
+	a.DefaultAgent, a.Models = "kagent/default-agent", perRefModelSource{}
 	require.NoError(t, a.bindThreadAgent(t.Context(), "C1", "T1", "kagent/sre-agent"))
-	a.recordTurnUsage("T1", "C1", channels.TurnUsage{TotalTokens: 3})
 
-	require.Contains(t, a.usageReport(t.Context(), "T1", "C1"), "Model — model-of-kagent/sre-agent")
+	require.Contains(t, a.usageReport(t.Context(), "U1", "T1", "C1"), "Model — model-of-kagent/sre-agent")
+	require.Equal(t, "kagent/sre-agent", gw.asked[0].AgentRef)
 
 	// An unbound thread still reports the default agent's model.
-	a.recordTurnUsage("T2", "C1", channels.TurnUsage{TotalTokens: 3})
-	require.Contains(t, a.usageReport(t.Context(), "T2", "C1"), "Model — model-of-kagent/default-agent")
+	require.Contains(t, a.usageReport(t.Context(), "U1", "T2", "C1"), "Model — model-of-kagent/default-agent")
 }
 
 // A BYO agent exposes no model; the line is omitted rather than rendered empty.
 func TestUsageReport_OmitsModelLineWhenUnavailable(t *testing.T) {
-	a := &Adapter{DefaultAgent: "kagent/sre-agent", Models: &fakeModelSource{}}
-	a.gw = newMemoryRecorder()
-	a.recordTurnUsage("T1", "C1", channels.TurnUsage{TotalTokens: 3})
-	require.NotContains(t, a.usageReport(t.Context(), "T1", "C1"), "Model")
+	a := newUsageAdapter(&usageGateway{ok: true})
+	a.Models = &fakeModelSource{}
+	require.NotContains(t, a.usageReport(t.Context(), "U1", "T1", "C1"), "Model")
 
-	noSource := &Adapter{DefaultAgent: "kagent/sre-agent"}
-	noSource.gw = newMemoryRecorder()
-	noSource.recordTurnUsage("T1", "C1", channels.TurnUsage{TotalTokens: 3})
-	require.NotContains(t, noSource.usageReport(t.Context(), "T1", "C1"), "Model")
+	noSource := newUsageAdapter(&usageGateway{ok: true})
+	require.NotContains(t, noSource.usageReport(t.Context(), "U1", "T1", "C1"), "Model")
 }
 
-// Idle per-thread usage is swept on insert once past threadStateTTL, so a
-// long-lived pod does not accumulate one entry per thread forever. synctest
-// fakes time.Now inside the bubble.
+// An idle thread's agent session title is swept on insert once past
+// threadStateTTL, so a long-lived pod does not accumulate one entry per thread
+// forever. synctest fakes time.Now inside the bubble.
 func TestThreadState_EvictedAfterTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := &Adapter{Logger: slog.New(slog.DiscardHandler)}
-		a.recordTurnUsage("T-old", "D-old", channels.TurnUsage{TotalTokens: 1})
+		a.storeAgentSessionTitle("D-old", "T-old", "old")
 
 		time.Sleep(threadStateTTL + time.Minute)
 
 		// Inserts sweep the expired entries.
-		a.recordTurnUsage("T-new", "D-new", channels.TurnUsage{TotalTokens: 2})
+		a.storeAgentSessionTitle("D-new", "T-new", "new")
 
-		a.usageMu.Lock()
-		require.NotContains(t, a.threadUsage, slackThreadKey("D-old", "T-old"))
-		require.NotContains(t, a.channelUsage, "D-old")
-		require.Contains(t, a.threadUsage, slackThreadKey("D-new", "T-new"))
-		a.usageMu.Unlock()
+		a.agentSessionTitleMu.Lock()
+		require.NotContains(t, a.agentSessionTitles, slackThreadKey("D-old", "T-old"))
+		require.Contains(t, a.agentSessionTitles, slackThreadKey("D-new", "T-new"))
+		a.agentSessionTitleMu.Unlock()
 	})
 }
