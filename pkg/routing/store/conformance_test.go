@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
@@ -393,6 +394,37 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.False(t, found, "an expired record is absent")
 	})
 
+	t.Run("prompt-round-trip-and-expiry", func(t *testing.T) {
+		s := factory(t)
+		ctx := t.Context()
+		posted := store.PromptRecord{
+			UserID:          "U1",
+			ReturnKeySHA256: []byte{1, 2, 3},
+			Continuation:    json.RawMessage(`{"thread":"T1"}`),
+			ExpiresAt:       time.Now().Add(time.Hour),
+		}
+		require.NoError(t, s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, found bool) bool {
+			require.False(t, found)
+			require.Zero(t, *p)
+			*p = posted
+			return true
+		}))
+		got, found := readPrompt(t, s, "P1")
+		require.True(t, found)
+		require.Equal(t, posted.UserID, got.UserID)
+		require.False(t, got.Answered)
+		require.Equal(t, posted.ReturnKeySHA256, got.ReturnKeySHA256)
+		require.JSONEq(t, string(posted.Continuation), string(got.Continuation))
+		require.WithinDuration(t, posted.ExpiresAt, got.ExpiresAt, time.Millisecond)
+
+		require.NoError(t, s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, _ bool) bool {
+			p.ExpiresAt = time.Now().Add(-time.Second)
+			return true
+		}))
+		_, found = readPrompt(t, s, "P1")
+		require.False(t, found, "an expired record is removed")
+	})
+
 	t.Run("ttl-expired-filtered", func(t *testing.T) {
 		s := factory(t)
 		ctx := context.Background()
@@ -531,6 +563,47 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		require.Equal(t, fmt.Sprintf("h%02d", winners[0]), got.Holder)
 	})
 
+	t.Run("prompt-answered-once-under-contention", func(t *testing.T) {
+		// Every answer on either store tries to mark one prompt answered at
+		// once; exactly one finds it unanswered.
+		first, second := factory(t)
+		ctx := t.Context()
+		require.NoError(t, first.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, _ bool) bool {
+			*p = store.PromptRecord{UserID: "U1", ExpiresAt: time.Now().Add(time.Hour)}
+			return true
+		}))
+		const perStore = 16
+		stores := []store.Store{first, second}
+		var wg sync.WaitGroup
+		wins := make([]bool, perStore*len(stores))
+		errs := make([]error, len(wins))
+		for i := range wins {
+			s := stores[i%len(stores)]
+			wg.Go(func() {
+				errs[i] = s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, found bool) bool {
+					wins[i] = found && !p.Answered
+					if !wins[i] {
+						return false
+					}
+					p.Answered = true
+					return true
+				})
+			})
+		}
+		wg.Wait()
+		answered := 0
+		for i := range wins {
+			require.NoError(t, errs[i])
+			if wins[i] {
+				answered++
+			}
+		}
+		require.Equal(t, 1, answered, "one answer counts, every other one finds the prompt answered")
+		got, found := readPrompt(t, second, "P1")
+		require.True(t, found)
+		require.True(t, got.Answered)
+	})
+
 	t.Run("update-of-an-expired-row-under-contention", func(t *testing.T) {
 		first, second := factory(t)
 		ctx := t.Context()
@@ -550,6 +623,17 @@ func readDedup(t *testing.T, s store.Store, key string) (store.DedupRecord, bool
 	var found bool
 	require.NoError(t, s.UpdateDedup(t.Context(), key, func(a *store.DedupRecord, ok bool) bool {
 		got, found = *a, ok
+		return false
+	}))
+	return got, found
+}
+
+func readPrompt(t *testing.T, s store.Store, id string) (store.PromptRecord, bool) {
+	t.Helper()
+	var got store.PromptRecord
+	var found bool
+	require.NoError(t, s.UpdatePrompt(t.Context(), id, func(p *store.PromptRecord, ok bool) bool {
+		got, found = *p, ok
 		return false
 	}))
 	return got, found

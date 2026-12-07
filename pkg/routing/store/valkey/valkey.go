@@ -1,5 +1,6 @@
-// Package valkey persists routing entries, reviews and delivery deduplication
-// records as JSON under separate key prefixes with server-side expiry.
+// Package valkey persists routing entries, reviews, delivery deduplication
+// records and prompt records as JSON under separate key prefixes with
+// server-side expiry.
 // Compare-and-set coordinates concurrent updates across replicas.
 //
 // Dialing and each command are bounded by Options.Timeout. A compare-and-set
@@ -46,6 +47,7 @@ const (
 	routeSuffix       = "route:"
 	reviewSuffix      = "review:"
 	dedupSuffix       = "dedup:"
+	promptSuffix      = "prompt:"
 	maxUpdateAttempts = 32
 )
 
@@ -95,6 +97,9 @@ type Store struct {
 	// dedupPrefix namespaces the delivery deduplication keys, derived from KeyPrefix
 	// as reviewPrefix is, with "dedup:".
 	dedupPrefix string
+	// promptPrefix namespaces the prompt keys, derived from KeyPrefix as
+	// reviewPrefix is, with "prompt:".
+	promptPrefix string
 	// locker takes the locks of processes sharing the server (Locker).
 	locker *Locker
 
@@ -127,6 +132,7 @@ func New(opts Options) (*Store, error) {
 		opts:           opts,
 		reviewPrefix:   base + reviewSuffix,
 		dedupPrefix:    base + dedupSuffix,
+		promptPrefix:   base + promptSuffix,
 		locker:         newLocker(opts, base+lockSuffix),
 	}, nil
 }
@@ -384,38 +390,44 @@ func decodeReview(raw []byte, now time.Time) (store.Review, bool, error) {
 
 // UpdateDedup atomically updates a delivery record with server-side expiry.
 func (s *Store) UpdateDedup(ctx context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, s.dedupKey(key), "dedup record", func(a store.DedupRecord) time.Time { return a.ExpiresAt }, mutate)
+}
+
+// UpdatePrompt atomically updates a prompt record with server-side expiry.
+func (s *Store) UpdatePrompt(ctx context.Context, id string, mutate func(p *store.PromptRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, s.promptKey(id), "prompt record", func(p store.PromptRecord) time.Time { return p.ExpiresAt }, mutate)
+}
+
+// updateExpiring is UpdateDedup and UpdatePrompt on key, a record named what
+// that ends at expiresAt. A record is found while its key lives: the server's
+// expiry decides, so a reader's clock cannot end another pod's record early.
+func updateExpiring[R any](ctx context.Context, s *Store, key, what string, expiresAt func(R) time.Time, mutate func(r *R, found bool) bool) error {
 	c, err := s.conn(ctx)
 	if err != nil {
 		return err
 	}
-	return s.compareAndSet(ctx, c, s.dedupKey(key), func(raw []byte) ([]byte, time.Duration, bool, error) {
+	return s.compareAndSet(ctx, c, key, func(raw []byte) ([]byte, time.Duration, bool, error) {
 		now := time.Now()
-		a, found, err := decodeDedup(raw)
-		if err != nil || !mutate(&a, found) {
-			return nil, 0, false, err
+		var r R
+		found := raw != nil
+		if found {
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return nil, 0, false, fmt.Errorf("valkey: decode %s: %w", what, err)
+			}
 		}
-		if a.Expired(now) {
+		if !mutate(&r, found) {
+			return nil, 0, false, nil
+		}
+		ttl := expiresAt(r).Sub(now)
+		if ttl <= 0 {
 			return nil, 0, true, nil
 		}
-		buf, err := json.Marshal(a)
+		buf, err := json.Marshal(r)
 		if err != nil {
-			return nil, 0, false, fmt.Errorf("valkey: encode dedup record: %w", err)
+			return nil, 0, false, fmt.Errorf("valkey: encode %s: %w", what, err)
 		}
-		return buf, max(a.ExpiresAt.Sub(now), minExpiry), true, nil
+		return buf, max(ttl, minExpiry), true, nil
 	})
-}
-
-// decodeDedup trusts server-side expiry so a reader's clock cannot end another
-// pod's reservation early.
-func decodeDedup(raw []byte) (store.DedupRecord, bool, error) {
-	if raw == nil {
-		return store.DedupRecord{}, false, nil
-	}
-	var a store.DedupRecord
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return store.DedupRecord{}, false, fmt.Errorf("valkey: decode dedup record: %w", err)
-	}
-	return a, true, nil
 }
 
 // Ping checks the connection; the readiness probe uses it instead of List.
@@ -448,6 +460,8 @@ func (s *Store) key(k store.Key) string { return s.opts.KeyPrefix + k.String() }
 func (s *Store) reviewKey(id string) string { return s.reviewPrefix + id }
 
 func (s *Store) dedupKey(key string) string { return s.dedupPrefix + key }
+
+func (s *Store) promptKey(id string) string { return s.promptPrefix + id }
 
 // conn returns the client, dialing on first use. A failed dial is not
 // remembered: the next call tries again.

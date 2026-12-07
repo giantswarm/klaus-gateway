@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"time"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
@@ -21,12 +20,10 @@ type SignInAnswerer interface {
 	Decline(ctx context.Context, bearer string, signIn *muster.SignIn) error
 }
 
-// connectorCompletion binds a URL elicitation prompt's Done button to what it
-// continues. The link button opens the server's link and continues nothing;
-// Done, from the person the prompt is for, or muster's return with the
-// elicitation's id, is the accept of the URL elicitation, and the first one
-// runs the continuation. Later ones continue nothing.
-type connectorCompletion struct {
+// elicitationContinuation is application state for retrying a call or resuming
+// an A2A task after a URL elicitation. Done requests a retry; only the server
+// determines whether the interaction at its URL completed successfully.
+type elicitationContinuation struct {
 	requestID string
 	slackUser string // raw Slack user ID (U…) the prompt is for
 	channel   string // Slack channel the prompt was posted in
@@ -47,10 +44,8 @@ type connectorCompletion struct {
 	// sign-in for, is the message the start was for: the continuation runs it
 	// as the thread's first turn.
 	held *heldMessage
-	// signInTask, set for the prompt of a task paused on a runtime's sign-in,
-	// is that task: the continuation resumes it with accept, if it is still
-	// paused on it.
-	signInTask string
+	// taskID names the A2A task awaiting this URL elicitation.
+	taskID string
 	// conversation, set for the prompt of a conversation reply muster asked
 	// a sign-in for, is the conversation's ID and reply the reply: the
 	// continuation accepts the sign-in, which delivers it.
@@ -59,32 +54,6 @@ type connectorCompletion struct {
 	// elicitationID is the elicitation's id, which muster appends to the
 	// return after an approval; empty when it gave none.
 	elicitationID string
-	// returnKey is the random value the prompt's link carries in the
-	// gateway's return (promptLink); "" when the link got no return, and the
-	// prompt then continues on Done alone.
-	returnKey string
-	consented bool
-}
-
-// mintConnectorCompletion stores fresh completion state for a Connect prompt
-// and returns its opaque ID, which the prompt's link button carries as its
-// value.
-func (a *Adapter) mintConnectorCompletion(entry connectorCompletion) string {
-	stateID := randomToken()
-	entry.consented = false
-	if entry.elicitationID == "" && entry.signIn != nil {
-		entry.elicitationID = entry.signIn.ElicitationID
-	}
-
-	now := time.Now()
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	if a.connectorCompletions == nil {
-		a.connectorCompletions = make(map[string]ttlEntry[connectorCompletion])
-	}
-	sweepExpired(a.connectorCompletions, now)
-	a.connectorCompletions[stateID] = ttlEntry[connectorCompletion]{value: entry, expires: now.Add(connectorCompletionTTL)}
-	return stateID
 }
 
 // randomToken is 128 random bits, URL-safe.
@@ -95,44 +64,12 @@ func randomToken() string {
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-// dropConnectorCompletions marks the completion states named answered, so
-// the buttons that carry them continue nothing and say the prompt was
-// answered until the states expire.
-func (a *Adapter) dropConnectorCompletions(stateIDs []string) {
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	for _, id := range stateIDs {
-		if stored, ok := a.connectorCompletions[id]; ok {
-			stored.value.consented = true
-			a.connectorCompletions[id] = stored
-		}
-	}
-}
-
-// deadPromptNotice is what a Done or Not now of slackUser's that continued
-// nothing tells them: "" for a prompt that is not theirs, which they cannot
-// see anyway.
-func (a *Adapter) deadPromptNotice(slackUser, stateID string) string {
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	stored, found := a.connectorCompletions[stateID]
-	switch {
-	case !found || time.Now().After(stored.expires):
-		return promptGoneNotice
-	case stored.value.slackUser != slackUser:
-		return ""
-	case stored.value.consented:
-		return promptAlreadyContinuedNotice
-	}
-	return promptGoneNotice
-}
-
 // tellDeadPrompt answers a Done or Not now click that continued nothing with
 // why: an ephemeral prompt is rewritten to the notice through the click's
 // response_url, any other prompt (a card, a real message) gets it as an
 // ephemeral note under it, the card left alone.
 func (a *Adapter) tellDeadPrompt(ctx context.Context, click promptClick) {
-	notice := a.deadPromptNotice(click.slackUser, click.stateID)
+	notice := a.deadPromptNotice(ctx, click.slackUser, click.promptID)
 	if notice == "" || click.responseURL == "" {
 		return
 	}
@@ -149,7 +86,7 @@ func (a *Adapter) tellDeadPrompt(ctx context.Context, click promptClick) {
 
 // promptClick is a click on a URL elicitation prompt's Done or Not now.
 type promptClick struct {
-	slackUser, stateID string
+	slackUser, promptID string
 	// responseURL is the click's response_url; ephemeral says whether the
 	// prompt is an ephemeral message, rewritten through it, or a card, a real
 	// message its own flow rewrites; threadTS is the prompt's thread.
@@ -167,39 +104,25 @@ func (c promptClick) continuationURL() string {
 	return c.responseURL
 }
 
-// takeConnectorAnswer records slackUser's answer to stateID's link, their
-// consent or their decline. ok is true only for the first click of the person
-// the prompt is for, on a state that is still alive.
-func (a *Adapter) takeConnectorAnswer(slackUser, stateID string) (connectorCompletion, bool) {
-	now := time.Now()
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	stored, found := a.connectorCompletions[stateID]
-	if !found || now.After(stored.expires) || stored.value.slackUser != slackUser || stored.value.consented {
-		return connectorCompletion{}, false
-	}
-	stored.value.consented = true
-	a.connectorCompletions[stateID] = stored
-	return stored.value, true
-}
-
 // handleConnectorDecline is a click on a Connect prompt's Not now: the person
 // will not open the link. The first click of the person the prompt is for
 // declines the elicitation to muster and drops what the prompt holds; any
 // other continues nothing and says why (tellDeadPrompt).
 func (a *Adapter) handleConnectorDecline(ctx context.Context, click promptClick) {
-	entry, ok := a.takeConnectorAnswer(click.slackUser, click.stateID)
-	if !ok {
-		a.tellDeadPrompt(ctx, click)
-		return
-	}
-	a.background(func(ctx context.Context) { a.dropAfterDecline(ctx, entry, click.continuationURL()) })
+	a.background(func(ctx context.Context) {
+		entry, ok := a.takePromptAnswer(ctx, click.slackUser, click.promptID)
+		if !ok {
+			a.tellDeadPrompt(ctx, click)
+			return
+		}
+		a.dropAfterDecline(ctx, entry, click.continuationURL())
+	})
 }
 
 // dropAfterDecline answers muster's sign-in with decline, then settles what
 // the prompt held: a held Session start is not sent, and a decision or a team
 // review loses the status line naming the person signing in.
-func (a *Adapter) dropAfterDecline(ctx context.Context, entry connectorCompletion, responseURL string) {
+func (a *Adapter) dropAfterDecline(ctx context.Context, entry elicitationContinuation, responseURL string) {
 	if a.SignIns != nil && a.OBO != nil && entry.signIn != nil {
 		if token, err := a.OBO.TokenFor(ctx, entry.slackUser); err != nil {
 			a.Logger.Warn("slack: token to decline an elicitation unavailable", "user", entry.slackUser, "error", err)
@@ -227,7 +150,7 @@ func (a *Adapter) dropAfterDecline(ctx context.Context, entry connectorCompletio
 	}
 }
 
-// continueAfterConsent runs what a URL elicitation prompt holds once its
+// continueAfterElicitation runs what a URL elicitation prompt holds once its
 // person is done at the link (Done, or muster's return). The prompt is
 // replaced at once, since Done says nothing of the outcome: each continuation
 // reports it on its own surface, from muster's answer to the retried call. A
@@ -236,19 +159,19 @@ func (a *Adapter) dropAfterDecline(ctx context.Context, entry connectorCompletio
 // when what it asked for is done (a sign-in it waits for, an approval it
 // matches) or asks again. Blocking, so it runs on the adapter lifecycle
 // context via background.
-func (a *Adapter) continueAfterConsent(ctx context.Context, entry connectorCompletion, responseURL string) {
+func (a *Adapter) continueAfterElicitation(ctx context.Context, entry elicitationContinuation, responseURL string) {
 	notice := connectorContinuingNotice
-	if entry.signInTask != "" {
+	if entry.taskID != "" {
 		notice = signInContinuingNotice
 	}
 	if responseURL != "" {
 		if err := respondURL(ctx, responseURL, entry.threadTS, notice); err != nil {
-			a.Logger.Warn("slack: rewrite connect prompt after consent failed", "thread", entry.threadTS, "error", err)
+			a.Logger.Warn("slack: rewrite connect prompt after Done failed", "thread", entry.threadTS, "error", err)
 		}
 	}
 	switch {
-	case entry.signInTask != "":
-		a.resumeSignInTask(ctx, entry)
+	case entry.taskID != "":
+		a.resumeElicitationTask(ctx, entry)
 	case entry.conversation != "":
 		a.resumeConversationReply(ctx, entry)
 	case entry.answer != nil:
@@ -264,7 +187,7 @@ func (a *Adapter) continueAfterConsent(ctx context.Context, entry connectorCompl
 // sign-in, then runs the call it was asked for. ok is false when there was
 // nothing to accept or the person's token or the call failed; the failure is
 // logged.
-func (a *Adapter) acceptSignIn(ctx context.Context, entry connectorCompletion) (muster.Result, bool) {
+func (a *Adapter) acceptSignIn(ctx context.Context, entry elicitationContinuation) (muster.Result, bool) {
 	if a.SignIns == nil || a.OBO == nil || entry.signIn == nil {
 		return muster.Result{}, false
 	}
@@ -292,7 +215,7 @@ func (a *Adapter) acceptSignIn(ctx context.Context, entry connectorCompletion) (
 // approval) settles them as not sent, with muster's words, and the held
 // message is dropped. When the accept failed, the replayed start settles them
 // or refreshes them with a new prompt.
-func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion) {
+func (a *Adapter) resumeHeldStart(ctx context.Context, entry elicitationContinuation) {
 	res, ok := a.acceptSignIn(ctx, entry)
 	switch {
 	case ok && res.SignIn == nil && res.IsError:
@@ -308,9 +231,6 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion
 		}
 		return
 	case ok && res.SignIn != nil:
-		// Still asked (an approval not decided yet): the person gets the
-		// prompt again for the elicitation muster answered the retry with.
-		// A replay would only call the start again to be asked the same.
 		a.promptSessionConnect(ctx, entry.held.Msg, entry.held.SlackChannel, entry.slackUser, "", false, &pkga2a.ConnectRequiredError{SignIn: res.SignIn})
 		return
 	case ok:
@@ -322,21 +242,20 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry connectorCompletion
 	}
 }
 
-// resumeSignInTask resumes a task paused on a runtime's sign-in with accept,
-// if it is still paused on it.
-func (a *Adapter) resumeSignInTask(ctx context.Context, entry connectorCompletion) {
-	task, err := a.interruptedOnURLElicitation(ctx, entry.channel, entry.threadTS, entry.signInTask)
+// resumeElicitationTask accepts only the URL elicitation the A2A task still awaits.
+func (a *Adapter) resumeElicitationTask(ctx context.Context, entry elicitationContinuation) {
+	task, err := a.interruptedOnURLElicitation(ctx, entry.channel, entry.threadTS, entry.taskID)
 	if err != nil {
 		a.Logger.Warn("slack: URL elicitation state unavailable, accept not sent", "thread", entry.threadTS, "error", err)
 		a.postResumeFailureNote(ctx, a.apiClient(), entry.channel, entry.threadTS, err)
 		return
 	}
 	if task == nil {
-		a.Logger.Info("slack: Done for a task no longer paused on it", "user", entry.slackUser, "thread", entry.threadTS, "task", entry.signInTask)
+		a.Logger.Info("slack: Done for a task no longer paused on it", "user", entry.slackUser, "thread", entry.threadTS, "task", entry.taskID)
 		return
 	}
 	if entry.requestID == "" || entry.requestID != task.Prompt.RequestID || entry.elicitationID != task.Prompt.SignIn.ElicitationID {
-		a.Logger.Info("slack: Done for a superseded URL elicitation", "thread", entry.threadTS, "task", entry.signInTask)
+		a.Logger.Info("slack: Done for a superseded URL elicitation", "thread", entry.threadTS, "task", entry.taskID)
 		return
 	}
 	msg := channels.InboundMessage{

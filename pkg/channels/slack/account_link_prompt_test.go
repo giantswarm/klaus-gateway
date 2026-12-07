@@ -463,7 +463,7 @@ func TestAccountLinkLostOwnershipAndStaleReferenceCannotCommit(t *testing.T) {
 	held, err = a.readHeld(t.Context(), "D1", "T1")
 	require.NoError(t, err)
 	require.Contains(t, held.AccountLinkPrompts, "U1")
-	a.accountLinkMu.Lock()
-	require.Empty(t, a.accountLinkLocks)
-	a.accountLinkMu.Unlock()
+	a.promptPresentationMu.Lock()
+	require.Empty(t, a.promptPresentationLocks)
+	a.promptPresentationMu.Unlock()
 }

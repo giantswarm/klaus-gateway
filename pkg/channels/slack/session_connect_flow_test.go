@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -19,6 +20,54 @@ import (
 )
 
 const sessionConnectLink = "https://muster.example/oauth/proxy/start?state=abc"
+
+func TestSessionConnect_ReturnOnAnotherAdapterRunsOriginalMessage(t *testing.T) {
+	shared := reviewStores(t)["valkey"]
+	sent := &dispatches{}
+	gateway := &stubGateway{dispatchErr: sessionConnectChallenge(), deltas: []channels.OutboundDelta{{Content: "finished"}, {Done: true}}, onDispatch: sent.record}
+	accepter := &fakeAccepter{}
+	var first *slackadapter.Adapter
+	configure := func(adapter *slackadapter.Adapter) {
+		adapter.OBO = &fakeOBO{linkedUser: "U1", token: "person-token"}
+		adapter.SignIns = accepter
+		adapter.ConnectorPrompts = true
+		adapter.Prompts = shared
+		adapter.MusterURL = "https://muster.example"
+		adapter.ElicitationReturnURL = gatewayReturnURL
+	}
+	fake, server, _ := sessionConnectAdapter(t, gateway, accepter, configure, func(adapter *slackadapter.Adapter) { first = adapter })
+	gateway.openConversation(t, "C1", "181.000", "U1", "test-agent")
+	sendEvent(t, server, mention("U1", "preserve this original message", "181.000", ""))
+	var link string
+	require.Eventually(t, func() bool {
+		var found bool
+		link, _, found = connectButton(fake)
+		return found
+	}, flowWait, 10*time.Millisecond)
+	restart(t, first, server)
+	gateway.mu.Lock()
+	gateway.dispatchErr = nil
+	gateway.mu.Unlock()
+	second, _ := newEventsAdapter(t, gateway, fake.server(t).URL, channelMode, configure)
+	response := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, mustersReturn(t, link, nil), nil)
+	second.HandleElicitationReturn(response, request)
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Eventually(t, func() bool { return gateway.dispatchCount() == 2 }, flowWait, 10*time.Millisecond)
+	sent.mu.Lock()
+	replayed := sent.msgs[len(sent.msgs)-1]
+	sent.mu.Unlock()
+	require.Equal(t, "preserve this original message", replayed.Text)
+	require.Equal(t, "U1", replayed.SenderID)
+	require.Eventually(t, func() bool {
+		return strings.Contains(allText(updatesIn(fake, "U1")), "Your message is on its way") &&
+			strings.Contains(allText(updatesIn(fake, "C1")), "<@U1> is done.")
+	}, flowWait, 10*time.Millisecond)
+	entry, found, err := gateway.ThreadRecord(t.Context(), "slack", "C1", "181.000")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotContains(t, string(entry.Held), "session_connects")
+}
 
 func sessionConnectChallenge() *pkga2a.ConnectRequiredError {
 	return &pkga2a.ConnectRequiredError{SignIn: &muster.SignIn{Message: "Sign in to agent-manager to continue.", URL: sessionConnectLink}}
@@ -130,10 +179,10 @@ func TestSessionConnect_ChannelThreadPromptsEverywhereAndRunsTheHeldMessage(t *t
 	gw.openConversation(t, "C1", "140.000", "U1", "test-agent")
 	sendEvent(t, srv, mention("U1", "how many nodes in example?", "140.000", ""))
 
-	var buttonURL, stateID string
+	var buttonURL, promptID string
 	var ok bool
 	require.Eventually(t, func() bool {
-		buttonURL, stateID, ok = connectButton(fake)
+		buttonURL, promptID, ok = connectButton(fake)
 		return ok
 	}, flowWait, 20*time.Millisecond, "the ephemeral Connect prompt is posted")
 	ephemeral := allText(fake.pathCalls("chat.postEphemeral"))
@@ -141,12 +190,12 @@ func TestSessionConnect_ChannelThreadPromptsEverywhereAndRunsTheHeldMessage(t *t
 	require.Contains(t, ephemeral, "Opens *muster.example*\n`"+sessionConnectLink+"`", "the whole link, its domain in bold")
 	require.Contains(t, ephemeral, "Open it, then choose *Done*: your message goes to the agent.")
 	require.Equal(t, sessionConnectLink, buttonURL, "muster's link, unchanged")
-	require.NotEmpty(t, stateID, "the button value is the completion state")
+	require.NotEmpty(t, promptID, "the button value is the completion state")
 
 	dmURL, dmValue, dmCard, ok := connectButtonIn(postsTo(fake, "U1"))
 	require.True(t, ok, "the same card goes to the person's DM")
 	require.Equal(t, sessionConnectLink, dmURL)
-	require.Equal(t, stateID, dmValue, "the card's button carries the same completion state")
+	require.Equal(t, promptID, dmValue, "the card's button carries the same completion state")
 	require.Contains(t, fmt.Sprint(dmCard.params["blocks"]), "Asked in a thread in <#C1>.", "the card says where it was asked")
 	require.Equal(t, false, dmCard.params["unfurl_links"], "Slack does not fetch the sign-in link")
 	require.Equal(t, false, dmCard.params["unfurl_media"])
@@ -176,7 +225,7 @@ func TestSessionConnect_ChannelThreadPromptsEverywhereAndRunsTheHeldMessage(t *t
 	gw.mu.Lock()
 	gw.dispatchErr = nil
 	gw.mu.Unlock()
-	sendConnectorInteractionURL(t, srv, "elicitation_done", stateID, responseSrv.URL)
+	sendConnectorInteractionURL(t, srv, "elicitation_done", promptID, responseSrv.URL)
 
 	require.Eventually(t, func() bool { return accepter.count() == 1 }, flowWait, 20*time.Millisecond, "the click accepts the sign-in")
 	accepter.mu.Lock()
@@ -207,7 +256,7 @@ func TestSessionConnect_ChannelThreadPromptsEverywhereAndRunsTheHeldMessage(t *t
 	}, flowWait, 20*time.Millisecond, "the agent's answer lands in the thread")
 	require.Len(t, updatesIn(fake, "C1"), 1, "the replayed turn finds nothing left to settle")
 
-	sendConnectorInteractionURL(t, srv, "elicitation_done", stateID, responseSrv.URL)
+	sendConnectorInteractionURL(t, srv, "elicitation_done", promptID, responseSrv.URL)
 	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, 1, accepter.count(), "a second click accepts nothing more")
 	require.Equal(t, 2, gw.dispatchCount(), "and runs the held message no second time")
@@ -255,10 +304,10 @@ func TestSessionConnect_NextTurnSettlesTheSurfaces(t *testing.T) {
 
 	gw.openConversation(t, "C1", "170.000", "U1", "test-agent")
 	sendEvent(t, srv, mention("U1", "how many nodes in example?", "170.000", ""))
-	var stateID string
+	var promptID string
 	require.Eventually(t, func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	}, flowWait, 20*time.Millisecond, "the prompt is posted")
 
@@ -274,7 +323,7 @@ func TestSessionConnect_NextTurnSettlesTheSurfaces(t *testing.T) {
 	require.Eventually(t, func() bool { return strings.Contains(fake.streamedText(), "ok") },
 		flowWait, 20*time.Millisecond, "the agent answers")
 
-	sendConnectorInteractionURL(t, srv, "elicitation_done", stateID, "")
+	sendConnectorInteractionURL(t, srv, "elicitation_done", promptID, "")
 	time.Sleep(100 * time.Millisecond)
 	require.Zero(t, accepter.count(), "the stale prompt's state is gone")
 	require.Equal(t, 2, gw.dispatchCount(), "the held message is not run after the fact")
@@ -321,15 +370,15 @@ func TestSessionConnect_DMPostsTheCardAsAMessage(t *testing.T) {
 	}, flowWait, 20*time.Millisecond, "the earlier card loses its button")
 	_, _, _, hasButton := connectButtonIn(updatesIn(fake, "D1"))
 	require.False(t, hasButton)
-	secondURL, stateID, _, ok := connectButtonIn(postsTo(fake, "D1")[1:])
+	secondURL, promptID, _, ok := connectButtonIn(postsTo(fake, "D1")[1:])
 	require.True(t, ok)
 	require.Equal(t, sessionConnectLink, secondURL)
-	require.NotEqual(t, firstState, stateID)
+	require.NotEqual(t, firstState, promptID)
 
 	gw.mu.Lock()
 	gw.dispatchErr = nil
 	gw.mu.Unlock()
-	sendClick(t, srv, "elicitation_done", stateID, responseSrv.URL, false)
+	sendClick(t, srv, "elicitation_done", promptID, responseSrv.URL, false)
 	require.Eventually(t, func() bool {
 		return strings.Contains(allText(updatesIn(fake, "D1")), "Done. Your message is on its way to the agent.")
 	}, flowWait, 20*time.Millisecond, "the card is rewritten in place")
@@ -394,15 +443,15 @@ func TestSessionConnect_NotNowDeclinesAndDropsTheHeldMessage(t *testing.T) {
 	gw.openConversation(t, "C1", "141.000", "U1", "test-agent")
 	sendEvent(t, srv, mention("U1", "how many nodes in example?", "141.000", ""))
 
-	var stateID string
+	var promptID string
 	require.Eventually(t, func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	}, flowWait, 20*time.Millisecond, "the ephemeral Connect prompt is posted")
 	require.Contains(t, fmt.Sprint(fake.pathCalls("chat.postEphemeral")[0].params["blocks"]), "action_id:connector_decline", "the prompt offers Not now")
 
-	sendConnectorInteractionURL(t, srv, "connector_decline", stateID, responseSrv.URL)
+	sendConnectorInteractionURL(t, srv, "connector_decline", promptID, responseSrv.URL)
 	require.Eventually(t, func() bool { return accepter.declines() == 1 }, flowWait, 20*time.Millisecond, "Not now declines the sign-in")
 	accepter.mu.Lock()
 	require.Equal(t, sessionConnectLink, accepter.declined[0].URL)
@@ -418,7 +467,7 @@ func TestSessionConnect_NotNowDeclinesAndDropsTheHeldMessage(t *testing.T) {
 	gw.mu.Lock()
 	gw.dispatchErr = nil
 	gw.mu.Unlock()
-	sendConnectorInteractionURL(t, srv, "elicitation_done", stateID, responseSrv.URL)
+	sendConnectorInteractionURL(t, srv, "elicitation_done", promptID, responseSrv.URL)
 	time.Sleep(100 * time.Millisecond)
 	require.Zero(t, accepter.count(), "the declined prompt's Sign in accepts nothing")
 	require.Equal(t, 1, gw.dispatchCount(), "and the held message never runs")
@@ -434,18 +483,18 @@ func TestSessionConnect_FailedAcceptDoesNotClaimTheSignIn(t *testing.T) {
 
 	gw.openConversation(t, "C1", "180.000", "U1", "test-agent")
 	sendEvent(t, srv, mention("U1", "how many nodes in example?", "180.000", ""))
-	var stateID string
+	var promptID string
 	require.Eventually(t, func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	}, flowWait, 20*time.Millisecond, "the prompt is posted")
 
-	sendConnectorInteractionURL(t, srv, "elicitation_done", stateID, "")
+	sendConnectorInteractionURL(t, srv, "elicitation_done", promptID, "")
 	require.Eventually(t, func() bool { return gw.dispatchCount() == 2 }, flowWait, 20*time.Millisecond, "the held message is replayed")
 	require.Eventually(t, func() bool {
 		_, refreshed, _, ok := connectButtonIn(updatesIn(fake, "U1"))
-		return ok && refreshed != stateID
+		return ok && refreshed != promptID
 	}, flowWait, 20*time.Millisecond, "the replayed start refreshes the DM card with a fresh prompt")
 	require.NotContains(t, allText(updatesIn(fake, "U1")), "Done. Your message", "the card claims nothing done")
 	require.NotContains(t, allText(updatesIn(fake, "C1")), "is done", "nor does the thread's line")
@@ -464,14 +513,14 @@ func TestSessionConnect_RefusedRetryIsNotDelivered(t *testing.T) {
 
 	gw.openConversation(t, "C1", "181.000", "U1", "test-agent")
 	sendEvent(t, srv, mention("U1", "how many nodes in example?", "181.000", ""))
-	var stateID string
+	var promptID string
 	require.Eventually(t, func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	}, flowWait, 20*time.Millisecond, "the prompt is posted")
 
-	sendConnectorInteractionURL(t, srv, "elicitation_done", stateID, "")
+	sendConnectorInteractionURL(t, srv, "elicitation_done", promptID, "")
 	require.Eventually(t, func() bool { return accepter.count() == 1 }, flowWait, 20*time.Millisecond)
 	require.Eventually(t, func() bool {
 		return strings.Contains(allText(updatesIn(fake, "U1")), "Your message was not sent: declined: the person declined x_agentmanager_start_session. It did not run.")
@@ -498,14 +547,14 @@ func TestSessionConnect_StillAskedAfterDonePromptsAgainWithoutReplay(t *testing.
 
 	gw.openConversation(t, "C1", "182.000", "U1", "test-agent")
 	sendEvent(t, srv, mention("U1", "how many nodes in example?", "182.000", ""))
-	var stateID string
+	var promptID string
 	require.Eventually(t, func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	}, flowWait, 20*time.Millisecond, "the prompt is posted")
 
-	sendConnectorInteractionURL(t, srv, "elicitation_done", stateID, "")
+	sendConnectorInteractionURL(t, srv, "elicitation_done", promptID, "")
 	require.Eventually(t, func() bool {
 		return strings.Contains(allText(fake.pathCalls("chat.postEphemeral")), "Confirm Start session in agent-manager.")
 	}, flowWait, 20*time.Millisecond, "the prompt is posted again for the elicitation muster still asks")
@@ -514,10 +563,10 @@ func TestSessionConnect_StillAskedAfterDonePromptsAgainWithoutReplay(t *testing.
 
 	_, againState, ok := lastConnectButton(fake)
 	require.True(t, ok)
-	require.NotEqual(t, stateID, againState)
+	require.NotEqual(t, promptID, againState)
 	sendConnectorInteractionURL(t, srv, "elicitation_done", againState, "")
 	require.Eventually(t, func() bool { return accepter.count() == 2 }, flowWait, 20*time.Millisecond)
 	accepter.mu.Lock()
 	defer accepter.mu.Unlock()
-	require.Same(t, again, accepter.accepted[1], "the new prompt answers the elicitation muster still asks")
+	require.Equal(t, again, accepter.accepted[1], "the new prompt answers the elicitation muster still asks")
 }

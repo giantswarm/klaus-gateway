@@ -38,6 +38,9 @@ type heldState struct {
 	// Inbox keeps the messages that wait for the thread's turn, in arrival
 	// order.
 	Inbox []queuedMessage `json:"inbox,omitempty"`
+	// SessionConnects are, per person, the surfaces of the Connect prompt a
+	// Session start of theirs waits on.
+	SessionConnects map[string]sessionConnectSurfaces `json:"session_connects,omitempty"`
 }
 
 // parkedBySender is a held section's parked messages by sender, each sender's
@@ -166,7 +169,7 @@ func (h heldState) interrupted(now time.Time) *interruptedTask {
 }
 
 func (h heldState) empty() bool {
-	return len(h.AccountLinkPrompts) == 0 && h.AccountLinkNotice == nil && len(h.AwaitingLink) == 0 && len(h.AwaitingAccess) == 0 && h.Interrupted == nil && h.AwaitingWorkspace == nil && len(h.AwaitingWorkspaceAccess) == 0 && len(h.Inbox) == 0
+	return len(h.AccountLinkPrompts) == 0 && h.AccountLinkNotice == nil && len(h.AwaitingLink) == 0 && len(h.AwaitingAccess) == 0 && h.Interrupted == nil && h.AwaitingWorkspace == nil && len(h.AwaitingWorkspaceAccess) == 0 && len(h.Inbox) == 0 && len(h.SessionConnects) == 0
 }
 
 // heldOf decodes held state for inspection; unreadable state is treated as empty.
@@ -413,13 +416,20 @@ func (a *Adapter) reconcileHeldState(ctx context.Context, now time.Time) {
 	a.reconcileAccountLinkPrompts(ctx, rows, "", false)
 }
 
-// expireParked drops from h the parked messages older than heldTTL and
-// reports whether it dropped any.
+// expireParked drops from h the parked messages and Connect prompt surfaces
+// older than heldTTL and reports whether it dropped any.
 func (h *heldState) expireParked(now time.Time) bool {
 	link := h.AwaitingLink.expire(now)
 	access := h.AwaitingAccess.expire(now)
 	workspace := h.AwaitingWorkspaceAccess.expire(now)
-	return link || access || workspace
+	surfaces := false
+	for user, s := range h.SessionConnects {
+		if !s.live(now) {
+			delete(h.SessionConnects, user)
+			surfaces = true
+		}
+	}
+	return link || access || workspace || surfaces
 }
 
 func (a *Adapter) expireParkedMessages(ctx context.Context, key store.Key, now time.Time) {

@@ -330,8 +330,9 @@ approvals). A click that continues nothing says why: "This prompt was already an
 prompt can no longer continue: ..." (state lost, see below).
 
 **Return.** A link on muster's origin (origin of `obo.musterUrl`, default port written or not)
-gets `redirect=<obo.callbackBaseUrl>/auth/slack/return?prompt=<key>` (random 128-bit key per
-prompt; an existing `redirect` is replaced). With that URL in muster's
+gets `redirect=<obo.callbackBaseUrl>/auth/slack/return?prompt=<id>.<key>` (the prompt's id and
+a random 128-bit key per prompt, of which the store keeps only the SHA-256; an existing
+`redirect` is replaced). With that URL in muster's
 `oauth.mcpClient.postLoginRedirectAllowlist` (prefix match, query free), muster sends the browser
 back with the query kept (`elicitationId` appended after an approval, `server=<name>` after a
 sign-in). The return continues only the prompt its key names, if still waiting and within its
@@ -343,10 +344,21 @@ cannot rewrite the ephemeral, so its buttons stay; a later *Done* says it was al
 `obo.musterUrl` must be muster's public origin (`aggregator.oauth.mcpClient.publicUrl`); an
 in-cluster address gets no return.
 
-**One process holds a prompt.** Completion states live in the posting process's memory for 30
-minutes (muster's longest `approval.ttl`). After a restart, or when a click or return reaches
-another replica, nothing continues: *Done* says the prompt can no longer continue. The chart runs
-one replica by default.
+**The store holds a prompt.** Completion states are prompt records in the routing store for 30
+minutes (muster's longest `approval.ttl`), so a click or return continues the prompt on any
+process, the first one only. Past the 30 minutes, or after a restart on `routing.store: memory`,
+nothing continues: *Done* says the prompt can no longer continue.
+
+A prompt record is local application state, not an OAuth grant. *Done* and the browser return
+request a retry; the server decides whether the out-of-band interaction succeeded. MCP
+[2026-07-28 URL elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#example-request-sensitive-data)
+uses an `accept` input response and echoes `requestState`; the
+[2025-11-25 fallback](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation#url-elicitation-required-error)
+retries the original call after `URLElicitationRequiredError`. The browser return's `prompt`
+parameter and muster's `redirect` parameter are application conventions, not OAuth `state`
+or `redirect_uri`, nor `notifications/elicitation/complete`. `HEAD` reads only response headers.
+The atomic answer permits one continuation attempt. A crash after that write can interrupt
+the attempt; it is not automatically replayed because arbitrary tool calls may have side effects.
 
 **Not now.** The gateway's own prompts (Session start, decision, team review, conversation reply)
 also carry *Not now* (`connector_decline`, `value` the completion state). The first click by the
@@ -388,11 +400,11 @@ Buttons carry the completion state in `value`; *Done* on the ephemeral replaces 
 ```json
 {
   "blocks": [
-    { "type": "section", "text": { "type": "mrkdwn", "verbatim": true, "text": "*Sign in to agent-manager to continue.*\nAsked by *muster* before the conversation can start.\nOpens *muster.example*\n`https://muster.example/oauth/proxy/start?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<key>&amp;state=abc`\nOpen it, then choose *Done*: your message goes to the agent." } },
+    { "type": "section", "text": { "type": "mrkdwn", "verbatim": true, "text": "*Sign in to agent-manager to continue.*\nAsked by *muster* before the conversation can start.\nOpens *muster.example*\n`https://muster.example/oauth/proxy/start?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<id>.<key>&amp;state=abc`\nOpen it, then choose *Done*: your message goes to the agent." } },
     {
       "type": "actions",
       "elements": [
-        { "type": "button", "text": { "type": "plain_text", "text": "Open ↗ muster.example" }, "style": "primary", "action_id": "connector_connect", "value": "<completion state>", "url": "https://muster.example/oauth/proxy/start?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<key>&state=abc" },
+        { "type": "button", "text": { "type": "plain_text", "text": "Open ↗ muster.example" }, "style": "primary", "action_id": "connector_connect", "value": "<completion state>", "url": "https://muster.example/oauth/proxy/start?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<id>.<key>&state=abc" },
         { "type": "button", "text": { "type": "plain_text", "text": "Done" }, "action_id": "elicitation_done", "value": "<completion state>" },
         { "type": "button", "text": { "type": "plain_text", "text": "Not now" }, "action_id": "connector_decline", "value": "<completion state>" }
       ]
@@ -429,11 +441,11 @@ the agent."; an approval or question answered elsewhere ends the same way.
 ```json
 {
   "blocks": [
-    { "type": "section", "text": { "type": "mrkdwn", "verbatim": true, "text": "*Alert Review wants to acknowledge an incident in PagerDuty.*\nAsked by *muster*.\nOpens *muster.example*\n`https://muster.example/approvals/0f3a9c?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<key>`\nOpen it, then choose *Done* here: the agent continues." } },
+    { "type": "section", "text": { "type": "mrkdwn", "verbatim": true, "text": "*Alert Review wants to acknowledge an incident in PagerDuty.*\nAsked by *muster*.\nOpens *muster.example*\n`https://muster.example/approvals/0f3a9c?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<id>.<key>`\nOpen it, then choose *Done* here: the agent continues." } },
     {
       "type": "actions",
       "elements": [
-        { "type": "button", "text": { "type": "plain_text", "text": "Open ↗ muster.example" }, "style": "primary", "action_id": "connector_connect", "value": "<completion state>", "url": "https://muster.example/approvals/0f3a9c?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<key>" },
+        { "type": "button", "text": { "type": "plain_text", "text": "Open ↗ muster.example" }, "style": "primary", "action_id": "connector_connect", "value": "<completion state>", "url": "https://muster.example/approvals/0f3a9c?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<id>.<key>" },
         { "type": "button", "text": { "type": "plain_text", "text": "Done" }, "action_id": "elicitation_done", "value": "<completion state>" },
         { "type": "button", "text": { "type": "plain_text", "text": "Not now" }, "action_id": "sign_in_decline", "value": "{\"t\":\"<thread>\",\"id\":\"<task>\"}" }
       ]
@@ -650,8 +662,11 @@ with `<url|Open PR>` as a context block. The review is a record in the gateway's
 for seven days (see [`POST /reviews`](api.md#post-reviews)): on a store that outlives the process
 a gateway restart changes nothing for the team, and a click on a review the gateway no longer
 holds — seven days passed, or `routing.store: memory` restarted — rewrites the message to say it
-expired. The completion state behind a review's *Done* button is the process's own: after a
-restart its click says the prompt can no longer continue, and the person clicks *Approve* again.
+expired. The completion state behind a review's *Done* button is a prompt record in the same
+store for 30 minutes: on `valkey` its click reaches any replica; on `bolt` it continues after
+restarting on the same file;
+past the 30 minutes, or after a restart on `memory`, it says the prompt can no longer continue,
+and the person clicks *Approve* again.
 
 ## 11. Team notice (no decision)
 

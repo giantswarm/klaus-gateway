@@ -498,3 +498,118 @@ func TestCallTool_FallsBackToTheInitializeHandshake(t *testing.T) {
 		})
 	}
 }
+
+// A sign-in encoded by one process and decoded by another is accepted and
+// declined as the original would be: the same call, the same answer.
+func TestSignIn_JSONRoundTripRetriesTheSameCall(t *testing.T) {
+	fake := mustertest.New(nil)
+	defer fake.Close()
+	fake.CallTools = map[string]func(mustertest.Call) mustertest.Answer{
+		"x_tool": func(call mustertest.Call) mustertest.Answer {
+			if !call.Accepted {
+				return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in.", URL: "https://muster.example/s"}}
+			}
+			return mustertest.Answer{Text: "done"}
+		},
+	}
+	upstreamURL, err := url.Parse(fake.URL)
+	require.NoError(t, err)
+	proxy := httputil.NewSingleHostReverseProxy(upstreamURL)
+	var requestsMu sync.Mutex
+	var requestIDs []string
+	recording := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodPost {
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				http.Error(writer, "read request", http.StatusBadRequest)
+				return
+			}
+			var envelope struct {
+				Method string          `json:"method"`
+				ID     json.RawMessage `json:"id"`
+			}
+			if json.Unmarshal(body, &envelope) == nil && envelope.Method == "tools/call" {
+				requestsMu.Lock()
+				requestIDs = append(requestIDs, string(envelope.ID))
+				requestsMu.Unlock()
+			}
+			request.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		proxy.ServeHTTP(writer, request)
+	}))
+	t.Cleanup(recording.Close)
+	client := muster.NewClient(recording.URL)
+	res, err := client.CallTool(t.Context(), personToken, "x_tool", map[string]any{"a": "b"})
+	require.NoError(t, err)
+	require.NotNil(t, res.SignIn)
+
+	encoded, err := json.Marshal(res.SignIn)
+	require.NoError(t, err)
+	var decoded muster.SignIn
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Equal(t, *res.SignIn, decoded)
+
+	accepted, err := muster.NewClient(recording.URL).Accept(t.Context(), personToken, &decoded)
+	require.NoError(t, err)
+	require.Equal(t, muster.Result{Text: "done", Dispatched: true}, accepted)
+	require.NoError(t, client.Decline(t.Context(), personToken, &decoded))
+
+	calls := fake.Calls()
+	require.Len(t, calls, 3)
+	require.True(t, calls[1].Accepted)
+	require.True(t, calls[2].Declined)
+	for _, call := range calls[1:] {
+		require.Equal(t, "x_tool", call.Tool)
+		require.Equal(t, map[string]any{"a": "b"}, call.Args)
+	}
+	requestsMu.Lock()
+	defer requestsMu.Unlock()
+	require.Len(t, requestIDs, 3)
+	require.NotEqual(t, requestIDs[0], requestIDs[1], "an independent MRTR retry must have a different JSON-RPC ID")
+	require.NotEqual(t, requestIDs[1], requestIDs[2])
+}
+
+// A -32042 sign-in keeps what makes its retry the bare call again across an
+// encoding.
+func TestSignIn_JSONRoundTripKeepsURLElicitationRequired(t *testing.T) {
+	fake := mustertest.New(map[string]func(map[string]any) mustertest.Answer{
+		"x_pagerduty_acknowledge_incident": func(map[string]any) mustertest.Answer { return mustertest.Answer{Text: "acknowledged"} },
+	})
+	defer fake.Close()
+	client := muster.NewClient(legacyAsking(t, fake).URL)
+	res, err := client.CallTool(t.Context(), personToken, "x_pagerduty_acknowledge_incident", map[string]any{"incident": "P123"})
+	require.NoError(t, err)
+	require.NotNil(t, res.SignIn)
+
+	encoded, err := json.Marshal(res.SignIn)
+	require.NoError(t, err)
+	var decoded muster.SignIn
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Equal(t, *res.SignIn, decoded)
+	require.NoError(t, client.Decline(t.Context(), personToken, &decoded))
+	require.Empty(t, fake.Calls(), "a decline of a -32042 sign-in sends nothing")
+}
+
+func TestSignIn_JSONRoundTripPreservesArgumentNumbers(t *testing.T) {
+	fake := mustertest.New(nil)
+	defer fake.Close()
+	fake.CallTools = map[string]func(mustertest.Call) mustertest.Answer{
+		"x_tool": func(mustertest.Call) mustertest.Answer {
+			return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Open the link.", URL: "https://muster.example/s"}}
+		},
+	}
+	arguments := map[string]any{
+		"id":     int64(9007199254740993),
+		"nested": map[string]any{"values": []any{json.Number("9223372036854775807"), json.Number("1.234567890123456789")}},
+	}
+	result, err := muster.NewClient(fake.URL).CallTool(t.Context(), personToken, "x_tool", arguments)
+	require.NoError(t, err)
+	require.NotNil(t, result.SignIn)
+	encoded, err := json.Marshal(result.SignIn)
+	require.NoError(t, err)
+	var restored muster.SignIn
+	require.NoError(t, json.Unmarshal(encoded, &restored))
+	reencoded, err := json.Marshal(restored)
+	require.NoError(t, err)
+	require.Equal(t, string(encoded), string(reencoded), "persisted arguments retain their numeric values")
+}

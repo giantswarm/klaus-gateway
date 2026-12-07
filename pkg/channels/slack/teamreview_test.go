@@ -732,10 +732,10 @@ func TestTeamReview_SignInThenApproves(t *testing.T) {
 
 	clickApprove(t, srv, "U1", receipt.ID, receipt.TS)
 
-	var buttonURL, stateID string
+	var buttonURL, promptID string
 	waitFor(t, "a Connect prompt is posted to the clicker", func() bool {
 		var ok bool
-		buttonURL, stateID, ok = connectButton(fake)
+		buttonURL, promptID, ok = connectButton(fake)
 		return ok
 	})
 	prompts := fake.pathCalls("chat.postEphemeral")
@@ -756,7 +756,7 @@ func TestTeamReview_SignInThenApproves(t *testing.T) {
 	require.Len(t, tools.recorded(), 1)
 
 	responseSrv, capturedBody := newResponseURLCapture(t)
-	sendClick(t, srv, "elicitation_done", stateID, responseSrv.URL, true)
+	sendClick(t, srv, "elicitation_done", promptID, responseSrv.URL, true)
 
 	waitFor(t, "the approval is submitted again as the person, accepting the sign-in", func() bool { return len(tools.recorded()) == 2 })
 	calls := tools.recorded()
@@ -770,7 +770,7 @@ func TestTeamReview_SignInThenApproves(t *testing.T) {
 	waitFor(t, "the prompt says what the click started", func() bool { return strings.Contains(capturedBody(), "Done. What waited for it goes ahead.") })
 
 	// A second click only opens the link again.
-	sendClick(t, srv, "elicitation_done", stateID, responseSrv.URL, true)
+	sendClick(t, srv, "elicitation_done", promptID, responseSrv.URL, true)
 	time.Sleep(50 * time.Millisecond)
 	require.Len(t, tools.recorded(), 2)
 }
@@ -784,10 +784,10 @@ func TestTeamReview_NotNowDeclines(t *testing.T) {
 	require.NoError(t, err)
 
 	clickApprove(t, srv, "U1", receipt.ID, receipt.TS)
-	var stateID string
+	var promptID string
 	waitFor(t, "a Connect prompt is posted", func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	})
 	waitFor(t, "the team sees who is signing in", func() bool {
@@ -795,7 +795,7 @@ func TestTeamReview_NotNowDeclines(t *testing.T) {
 	})
 
 	responseSrv, capturedBody := newResponseURLCapture(t)
-	sendClick(t, srv, "connector_decline", stateID, responseSrv.URL, true)
+	sendClick(t, srv, "connector_decline", promptID, responseSrv.URL, true)
 	waitFor(t, "the sign-in is declined as the person", func() bool { return len(tools.recorded()) == 2 })
 	calls := tools.recorded()
 	require.Equal(t, "id-token-U1", calls[1].bearer)
@@ -805,7 +805,7 @@ func TestTeamReview_NotNowDeclines(t *testing.T) {
 	waitFor(t, "the status line is gone", func() bool { return !strings.Contains(statusLine(fake, receipt.TS), "finishing a step") })
 	require.Equal(t, []string{"team_review_approve", "team_review_open"}, latestButtons(fake, receipt.TS), "the review stays open")
 
-	sendClick(t, srv, "elicitation_done", stateID, responseSrv.URL, true)
+	sendClick(t, srv, "elicitation_done", promptID, responseSrv.URL, true)
 	time.Sleep(50 * time.Millisecond)
 	require.Len(t, tools.recorded(), 2, "the declined prompt's Sign in submits nothing")
 }
@@ -838,14 +838,14 @@ func TestTeamReview_StillAskedAfterDoneIsPromptedAgain(t *testing.T) {
 	require.NoError(t, err)
 
 	clickApprove(t, srv, "U1", receipt.ID, receipt.TS)
-	var stateID string
+	var promptID string
 	waitFor(t, "a prompt is posted", func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	})
 	responseSrv, capturedBody := newResponseURLCapture(t)
-	sendClick(t, srv, "elicitation_done", stateID, responseSrv.URL, true)
+	sendClick(t, srv, "elicitation_done", promptID, responseSrv.URL, true)
 
 	waitFor(t, "the prompt is posted again", func() bool { return len(fake.pathCalls("chat.postEphemeral")) == 2 })
 	again := fake.pathCalls("chat.postEphemeral")[1]
@@ -861,7 +861,7 @@ func TestTeamReview_StillAskedAfterDoneIsPromptedAgain(t *testing.T) {
 
 	_, againState, ok := lastConnectButton(fake)
 	require.True(t, ok)
-	require.NotEqual(t, stateID, againState)
+	require.NotEqual(t, promptID, againState)
 	sendClick(t, srv, "elicitation_done", againState, responseSrv.URL, true)
 	waitFor(t, "the new prompt's Done submits the decision", func() bool {
 		return updatedWith(fake, receipt.TS, "Approved", "<@U1>") && detailedWith(fake, receipt.TS, "review submitted")
@@ -882,16 +882,16 @@ func TestTeamReview_DecidedWhileSigningIn(t *testing.T) {
 	require.NoError(t, err)
 
 	clickApprove(t, srv, "U1", receipt.ID, receipt.TS)
-	var stateID string
+	var promptID string
 	waitFor(t, "a Connect prompt is posted", func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	})
 	clickApprove(t, srv, "U2", receipt.ID, receipt.TS)
 	waitFor(t, "U2's approval lands", func() bool { return updatedWith(fake, receipt.TS, "Approved", "<@U2>") })
 
-	sendClick(t, srv, "elicitation_done", stateID, "", true)
+	sendClick(t, srv, "elicitation_done", promptID, "", true)
 	waitFor(t, "U1 is told who decided", func() bool { return ephemeralTo(fake, "U1", "already approved by <@U2>") })
 	require.Len(t, tools.recorded(), 2, "the consent calls no tool")
 }
@@ -972,10 +972,10 @@ func TestTeamReview_DecisionSurvivesRestart(t *testing.T) {
 	}
 }
 
-// The completion state behind a review's Connect button is the process's
-// alone (it lives minutes); the review is not. After a restart the click on
-// the link continues nothing, and a click on Approve approves: the person
-// signed in meanwhile.
+// On an adapter given no prompt store, the completion state behind a
+// review's Connect button is the process's alone (it lives minutes); the
+// review is not. After a restart the click on the link continues nothing, and
+// a click on Approve approves: the person signed in meanwhile.
 func TestTeamReview_ConsentGoneAfterRestartClickApproves(t *testing.T) {
 	reviews := reviewStores(t)["valkey"]
 	tools := &recordingTools{results: []muster.Result{
@@ -989,10 +989,10 @@ func TestTeamReview_ConsentGoneAfterRestartClickApproves(t *testing.T) {
 	receipt, err := a1.PostTeamReview(context.Background(), archiveReview())
 	require.NoError(t, err)
 	clickApprove(t, srv1, "U1", receipt.ID, receipt.TS)
-	var stateID string
+	var promptID string
 	waitFor(t, "a Connect prompt is posted", func() bool {
 		var ok bool
-		_, stateID, ok = connectButton(fake)
+		_, promptID, ok = connectButton(fake)
 		return ok
 	})
 	waitFor(t, "the team sees who is signing in", func() bool {
@@ -1001,13 +1001,47 @@ func TestTeamReview_ConsentGoneAfterRestartClickApproves(t *testing.T) {
 	restart(t, a1, srv1)
 
 	_, srv2 := teamReviewAdapter(t, apiURL, tools, withReviews(reviews))
-	sendClick(t, srv2, "elicitation_done", stateID, "", true)
+	sendClick(t, srv2, "elicitation_done", promptID, "", true)
 	time.Sleep(50 * time.Millisecond)
 	require.Len(t, tools.recorded(), 1, "the click submits nothing: the state it stood for is gone")
 
 	clickApprove(t, srv2, "U1", receipt.ID, receipt.TS)
 	waitFor(t, "the click approves on the new process", func() bool { return updatedWith(fake, receipt.TS, "Approved", "<@U1>") })
 	require.Len(t, tools.recorded(), 2)
+}
+
+// With the prompts in the shared store, Done on another process continues the
+// prompt the first one posted: the decision is submitted as the person.
+func TestTeamReview_DoneContinuesOnAnotherProcess(t *testing.T) {
+	shared := reviewStores(t)["valkey"]
+	tools := &recordingTools{results: []muster.Result{
+		reviewSignIn(),
+		{Text: "review submitted"},
+	}}
+	fake := newFakeSlackAPI()
+	apiURL := fake.server(t).URL
+	withShared := func(a *slackadapter.Adapter) { a.Reviews, a.Prompts = shared, shared }
+
+	a1, srv1 := teamReviewAdapter(t, apiURL, tools, withShared)
+	receipt, err := a1.PostTeamReview(context.Background(), archiveReview())
+	require.NoError(t, err)
+	clickApprove(t, srv1, "U1", receipt.ID, receipt.TS)
+	var promptID string
+	waitFor(t, "a Connect prompt is posted", func() bool {
+		var ok bool
+		_, promptID, ok = connectButton(fake)
+		return ok
+	})
+	restart(t, a1, srv1)
+
+	_, srv2 := teamReviewAdapter(t, apiURL, tools, withShared)
+	sendClick(t, srv2, "elicitation_done", promptID, "", true)
+	waitFor(t, "Done on the new process approves", func() bool { return updatedWith(fake, receipt.TS, "Approved", "<@U1>") })
+	require.Len(t, tools.recorded(), 2, "the sign-in's accept submitted the decision once")
+
+	sendClick(t, srv2, "elicitation_done", promptID, "", true)
+	time.Sleep(50 * time.Millisecond)
+	require.Len(t, tools.recorded(), 2, "a second Done submits nothing")
 }
 
 // A store that does not answer is not "expired": the clicker is told to try

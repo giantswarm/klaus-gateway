@@ -480,8 +480,45 @@ type DedupStore interface {
 	UpdateDedup(ctx context.Context, key string, mutate func(record *DedupRecord, found bool) bool) error
 }
 
-// Store is the routing-table backend, and the review and deduplication stores
-// with it: one durable state for the gateway.
+// PromptRecord is a prompt a channel adapter posted and the person it asked:
+// what answering it continues, and whether it was answered. It is application
+// state, not an OAuth grant or an MCP elicitation: the adapter's continuation
+// carries those as it got them.
+type PromptRecord struct {
+	// UserID is the channel user the prompt asks; only their answer counts.
+	UserID string `json:"user_id"`
+	// Answered is set by the first answer that counts. The record stays until
+	// it expires so a later answer is told the prompt was answered.
+	Answered bool `json:"answered,omitempty"`
+	// ReturnKeySHA256 is the SHA-256 of the random key the prompt's link
+	// carries back to the gateway; empty when the link carries none. The key
+	// itself is never stored.
+	ReturnKeySHA256 []byte `json:"return_key_sha256,omitempty"`
+	// Continuation is what answering the prompt runs, in the adapter's own
+	// encoding.
+	Continuation json.RawMessage `json:"continuation,omitempty"`
+	// ExpiresAt ends the prompt: after it no answer continues anything.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Expired reports whether the record has expired; the zero record is expired.
+func (p PromptRecord) Expired(now time.Time) bool {
+	return !now.Before(p.ExpiresAt)
+}
+
+// PromptStore keeps prompt records by the prompt's id.
+type PromptStore interface {
+	// UpdatePrompt applies mutate to the record at id, the zero PromptRecord
+	// when none is live, and writes the result when mutate returns true; a
+	// record mutate leaves expired is removed. The read-modify-write is
+	// atomic against every other writer of the id, replicas included, as
+	// UpdateDedup's is: mutate may run more than once and must derive what it
+	// reports from the record it is given.
+	UpdatePrompt(ctx context.Context, id string, mutate func(record *PromptRecord, found bool) bool) error
+}
+
+// Store is the routing-table backend, and the review, deduplication and prompt
+// stores with it: one durable state for the gateway.
 type Store interface {
 	Get(ctx context.Context, k Key) (Entry, bool, error)
 	List(ctx context.Context) ([]KeyEntry, error)
@@ -496,5 +533,6 @@ type Store interface {
 	Update(ctx context.Context, k Key, mutate func(e *Entry, found bool) bool) error
 	ReviewStore
 	DedupStore
+	PromptStore
 	Close() error
 }

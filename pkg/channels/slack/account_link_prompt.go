@@ -64,7 +64,7 @@ type accountLinkResponse struct {
 	ExpiresAt time.Time
 }
 
-type accountLinkLock struct {
+type promptPresentationLock struct {
 	mutex sync.Mutex
 	users int
 }
@@ -72,30 +72,33 @@ type accountLinkLock struct {
 func (a *Adapter) lockAccountLink(ctx context.Context, channelID, threadID string) (context.Context, context.CancelFunc, error) {
 	// Presentation can run while the caller owns the turn lock.
 	name := "account-link:" + slackThreadKey(channelID, threadID).String()
+	return a.lockPromptPresentation(ctx, name)
+}
+
+func (a *Adapter) lockPromptPresentation(ctx context.Context, name string) (context.Context, context.CancelFunc, error) {
 	if a.Locker != nil {
 		return a.Locker.WithContext(ctx, name)
 	}
-	key := slackThreadKey(channelID, threadID)
-	a.accountLinkMu.Lock()
-	if a.accountLinkLocks == nil {
-		a.accountLinkLocks = make(map[store.Key]*accountLinkLock)
+	a.promptPresentationMu.Lock()
+	if a.promptPresentationLocks == nil {
+		a.promptPresentationLocks = make(map[string]*promptPresentationLock)
 	}
-	mutex := a.accountLinkLocks[key]
+	mutex := a.promptPresentationLocks[name]
 	if mutex == nil {
-		mutex = &accountLinkLock{}
-		a.accountLinkLocks[key] = mutex
+		mutex = &promptPresentationLock{}
+		a.promptPresentationLocks[name] = mutex
 	}
 	mutex.users++
-	a.accountLinkMu.Unlock()
+	a.promptPresentationMu.Unlock()
 	mutex.mutex.Lock()
 	release := func() {
 		mutex.mutex.Unlock()
-		a.accountLinkMu.Lock()
+		a.promptPresentationMu.Lock()
 		mutex.users--
 		if mutex.users == 0 {
-			delete(a.accountLinkLocks, key)
+			delete(a.promptPresentationLocks, name)
 		}
-		a.accountLinkMu.Unlock()
+		a.promptPresentationMu.Unlock()
 	}
 	if err := ctx.Err(); err != nil {
 		release()
@@ -371,8 +374,8 @@ func (a *Adapter) recordSignInClick(ctx context.Context, channelID, userID, valu
 		return
 	}
 	// Only Slack response capabilities are process-local; they are never serialized.
-	a.accountLinkMu.Lock()
-	defer a.accountLinkMu.Unlock()
+	a.promptPresentationMu.Lock()
+	defer a.promptPresentationMu.Unlock()
 	if a.accountLinkResponses == nil {
 		a.accountLinkResponses = make(map[userThread]accountLinkResponse)
 	}
@@ -391,10 +394,10 @@ func (a *Adapter) confirmAccountLinkEphemeral(ctx context.Context, channelID, th
 		return
 	}
 	key := userThreadKey(channelID, threadID, userID)
-	a.accountLinkMu.Lock()
+	a.promptPresentationMu.Lock()
 	response := a.accountLinkResponses[key]
 	delete(a.accountLinkResponses, key)
-	a.accountLinkMu.Unlock()
+	a.promptPresentationMu.Unlock()
 	if response.PromptID == prompt.PromptID && time.Now().Before(response.ExpiresAt) {
 		if err := respondURL(ctx, response.URL, threadID, signedInNotice); err == nil {
 			return

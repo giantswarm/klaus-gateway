@@ -59,13 +59,16 @@ func (a *Adapter) postMCPSignInPrompt(ctx context.Context, client *slackAPIClien
 		return client.postConnectEphemeral(ctx, slackChannel, threadID, slackUser, text, blocks)
 	}
 
-	stateID, link := a.mintPrompt(connectorCompletion{slackUser: slackUser, channel: slackChannel, threadTS: threadID, signInTask: pd.TaskID, elicitationID: signIn.ElicitationID, requestID: pd.Prompt.RequestID}, signIn.URL)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: slackUser, channel: slackChannel, threadTS: threadID, taskID: pd.TaskID, elicitationID: signIn.ElicitationID, requestID: pd.Prompt.RequestID}, signIn.URL)
+	if err != nil {
+		return err
+	}
 	text := lead + "\n" + fmt.Sprintf(signInAskedBy, shownServerName(server)) + "\n" + signInLinkText(link) + "\n" + signInPromptTail
-	blocks := connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, stateID, false, client.authorizeAll)
+	blocks := connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, promptID, false, client.authorizeAll)
 	actions, _ := blocks[len(blocks)-1].(map[string]any)
 	elements := actions[bkElements].([]any)
 	// Open, Done, Not now, then Authorize all when offered.
-	actions[bkElements] = append([]any{elements[0], elicitationDoneButton(stateID), decline}, elements[1:]...)
+	actions[bkElements] = append([]any{elements[0], elicitationDoneButton(promptID), decline}, elements[1:]...)
 	return client.postConnectEphemeral(ctx, slackChannel, threadID, slackUser, text, blocks)
 }
 
