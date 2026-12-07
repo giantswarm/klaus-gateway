@@ -167,24 +167,25 @@ or `helm/`. Add a line when a review finds a new one.
   messages into the inbox in one compare-and-set. Only the workspace name is stored;
   dispatch obtains a fresh grant before starting its Session. A collaborator passing the
   workspace check moves their messages and the triggering input into the inbox atomically (#677).
-- **A URL elicitation prompt is one record in the prompt store.** Its continuation (the
-  person, muster's sign-in with the call it answers, and what the prompt holds: a Session start
-  message, a paused task, a review decision, a decision answer or a conversation reply) is a
-  `store.PromptRecord` under the prompt's id, `klaus-gateway:prompt:` on Valkey, for 30 minutes.
+- **A URL elicitation prompt is one record in the prompt store.** The record
+  (`store.PromptRecord`, `klaus-gateway:prompt:<id>` on Valkey, 30 minutes) holds the person it
+  asks and its continuation: muster's elicitation with the call it answers, plus the Session
+  start message, paused task, review decision, decision answer or conversation reply it holds.
   *Done*, *Not now* and muster's return mark it answered with one compare-and-set, so of two
-  answers on any processes one continues it. The return link's `prompt` value is the id and a
-  random key; the record keeps only the key's SHA-256, compared in constant time. The
-  surfaces of a Session start's prompt (its waiting line, DM card and prompt ids) are in the
-  thread row's `held`, taken in one write when the start settles (#650).
-  Prompt claiming runs inside admitted lifecycle work; a stopped adapter leaves it unanswered.
-  This guarantees one continuation attempt per prompt, not delivery after a crash between
-  claiming and execution. Arbitrary tool calls are not automatically replayed.
-  Session prompt presentation is serialized under `session-connect:<thread key>`, so a
-  stale posting snapshot cannot overwrite another process's settlement. The continuation
-  remains usable even if its presentation could not be recorded. Distinct prompts hold
-  distinct messages; the atomic answer guarantee applies to each prompt.
-  MCP retries echo the exact `requestState` and use distinct JSON-RPC request IDs, including
-  across process restarts; the SDK integration and its upstream exit are in `docs/development.md`.
+  answers on any processes one continues it (#650).
+  - The return link's `prompt` value is the id and a random key; the record keeps only the
+    key's SHA-256, compared in constant time.
+  - Claiming runs as adapter lifecycle work: a stopped adapter claims nothing. One answer allows
+    one continuation attempt; a crash during it is not replayed, since tool calls can have side
+    effects.
+  - A Session start's surfaces (waiting line, DM card, prompt ids) live in the thread row's
+    `held`. Posting and settling them hold the lock `session-connect:<thread key>`, so a stale
+    post cannot overwrite another process's settlement. If the lock is unavailable, no prompt is
+    posted and the person is told to try again; if only the surfaces cannot be written, the
+    posted prompt still works and the failure is logged.
+  - muster retries send `requestState` back unchanged and use a fresh random JSON-RPC id, so
+    the original call and its retry from another process never share one; the SDK workaround
+    and its upstream exit are in `docs/development.md`.
 - **An inbox snapshot is rechecked under the turn lock.** Two processes can read the same
   next message; only one may dispatch it. A stale reader cannot park input that has already
   left the inbox. Thread access is checked again when parking, and an access decision checks

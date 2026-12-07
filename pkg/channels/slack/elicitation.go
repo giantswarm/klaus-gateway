@@ -77,7 +77,7 @@ func elicitationOpenButtonLabel(link string) string {
 }
 
 // elicitationDoneButton is a URL elicitation prompt's Done button carrying the
-// prompt's completion state.
+// prompt's id.
 func elicitationDoneButton(promptID string) map[string]any {
 	return map[string]any{
 		bkType:     bkButton,

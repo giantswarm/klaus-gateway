@@ -231,6 +231,9 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry elicitationContinua
 		}
 		return
 	case ok && res.SignIn != nil:
+		// Still asked (an approval not decided yet): the person gets the
+		// prompt again for the elicitation muster answered the retry with.
+		// A replay would only call the start again to be asked the same.
 		a.promptSessionConnect(ctx, entry.held.Msg, entry.held.SlackChannel, entry.slackUser, "", false, &pkga2a.ConnectRequiredError{SignIn: res.SignIn})
 		return
 	case ok:

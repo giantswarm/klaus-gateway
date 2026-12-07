@@ -101,8 +101,8 @@ func returnKeySum(key string) []byte {
 // prompt parameter. randomToken never contains it.
 const returnValueSeparator = "."
 
-// mintPrompt stores entry's completion state for a prompt opening link, for
-// elicitationPromptTTL, and returns the state's ID, which the prompt's
+// mintPrompt stores entry's continuation for a prompt opening link, for
+// elicitationPromptTTL, and returns the prompt's id, which its
 // buttons carry, and the link the prompt shows (promptLink).
 func (a *Adapter) mintPrompt(ctx context.Context, entry elicitationContinuation, link string) (promptID, shown string, err error) {
 	promptID = randomToken()
@@ -128,7 +128,7 @@ func (a *Adapter) mintPrompt(ctx context.Context, entry elicitationContinuation,
 }
 
 // answerPrompt marks the live, unanswered prompt promptID answered when
-// counts says the answer counts, and returns its completion state. ok is
+// counts says the answer counts, and returns its continuation. ok is
 // false when nothing was marked; a store or decoding failure is logged.
 func (a *Adapter) answerPrompt(ctx context.Context, promptID string, counts func(p store.PromptRecord, entry elicitationContinuation) bool) (elicitationContinuation, bool) {
 	if promptID == "" || ctx.Err() != nil {

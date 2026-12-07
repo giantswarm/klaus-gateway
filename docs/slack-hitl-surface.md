@@ -322,7 +322,7 @@ continues nothing. A link that is not https (http only on loopback), carries cre
 2000 bytes (each `&` counted as `&amp;`) or cannot be shown as written (spaces, control and format
 characters, backticks, `<`, `>`) is not offered.
 
-**Done.** Every prompt carries *Done* (`elicitation_done`, `value` the completion state). The
+**Done.** Every prompt carries *Done* (`elicitation_done`, `value` the prompt's id). The
 first click by the prompt's person is the `accept`: what the prompt holds continues and muster
 decides on the retried call (runs it after a completed sign-in or granted approval, refuses a
 declined or expired one, asks again for an approval not yet decided: muster does not wait for
@@ -344,24 +344,35 @@ cannot rewrite the ephemeral, so its buttons stay; a later *Done* says it was al
 `obo.musterUrl` must be muster's public origin (`aggregator.oauth.mcpClient.publicUrl`); an
 in-cluster address gets no return.
 
-**The store holds a prompt.** Completion states are prompt records in the routing store for 30
-minutes (muster's longest `approval.ttl`), so a click or return continues the prompt on any
-process, the first one only. Past the 30 minutes, or after a restart on `routing.store: memory`,
-nothing continues: *Done* says the prompt can no longer continue.
+**The store holds a prompt.** Each prompt is a record in the routing store for 30 minutes
+(muster's longest `approval.ttl`): the person it asks, what it continues and the hash of its
+return key. A click or a return reaching any process continues it, and only the first one
+counts. Past the 30 minutes, or after a restart on `routing.store: memory`, nothing continues:
+*Done* says the prompt can no longer continue. When the store does not answer, the person is
+told to try again in a moment instead.
 
-A prompt record is local application state, not an OAuth grant. *Done* and the browser return
-request a retry; the server decides whether the out-of-band interaction succeeded. MCP
-[2026-07-28 URL elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#example-request-sensitive-data)
-uses an `accept` input response and echoes `requestState`; the
-[2025-11-25 fallback](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation#url-elicitation-required-error)
-retries the original call after `URLElicitationRequiredError`. The browser return's `prompt`
-parameter and muster's `redirect` parameter are application conventions, not OAuth `state`
-or `redirect_uri`, nor `notifications/elicitation/complete`. `HEAD` reads only response headers.
-The atomic answer permits one continuation attempt. A crash after that write can interrupt
-the attempt; it is not automatically replayed because arbitrary tool calls may have side effects.
+What a prompt is not:
+
+- **Not proof the person finished.** *Done* and the return only ask the gateway to retry. The
+  server decides on the retried call whether what it asked for happened. With MCP
+  [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)
+  the retry answers the elicitation with `accept` and sends muster's `requestState` back as it
+  came; with
+  [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation#url-elicitation-required-error)
+  (`URLElicitationRequiredError`) it is the original call again.
+- **Not OAuth.** The return's `prompt` value and muster's `redirect` are this gateway's own
+  convention, not OAuth `state` or `redirect_uri`, and not MCP's
+  `notifications/elicitation/complete` (muster sends that only to the MCP session that got the
+  elicitation, which the gateway has already closed).
+- **Not replayed.** Answering a prompt allows one attempt. If the process dies during it, the
+  call is not retried on its own, because a tool call can have side effects; the person asks
+  again.
+
+A `HEAD` request on the return reads headers only and continues nothing, so a link preview
+cannot use a prompt up.
 
 **Not now.** The gateway's own prompts (Session start, decision, team review, conversation reply)
-also carry *Not now* (`connector_decline`, `value` the completion state). The first click by the
+also carry *Not now* (`connector_decline`, `value` the prompt's id). The first click by the
 prompt's person declines to muster (`decline`; nothing is sent on a `-32042` elicitation), drops
 what the prompt held and rewrites it to "Not now. What waited for it was not sent; try again when
 you're ready."; *Done* then continues nothing. A held Session start's thread line reads "@Jose
@@ -394,7 +405,7 @@ with the thread line "Waiting for @Jose at *muster*'s link (the prompt is in a d
 from the app)"; later messages refresh the DM card. Once the start ran the line reads "@Jose is
 done." and the card confirms: "Done. Your message is on its way to the agent." (*Done* ran the
 held message) or "Done." (the next turn found nothing to ask; the held message stays unsent).
-Buttons carry the completion state in `value`; *Done* on the ephemeral replaces it through
+Buttons carry the prompt's id in `value`; *Done* on the ephemeral replaces it through
 `response_url` with "Done. What waited for it goes ahead.".
 
 ```json
@@ -404,9 +415,9 @@ Buttons carry the completion state in `value`; *Done* on the ephemeral replaces 
     {
       "type": "actions",
       "elements": [
-        { "type": "button", "text": { "type": "plain_text", "text": "Open ↗ muster.example" }, "style": "primary", "action_id": "connector_connect", "value": "<completion state>", "url": "https://muster.example/oauth/proxy/start?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<id>.<key>&state=abc" },
-        { "type": "button", "text": { "type": "plain_text", "text": "Done" }, "action_id": "elicitation_done", "value": "<completion state>" },
-        { "type": "button", "text": { "type": "plain_text", "text": "Not now" }, "action_id": "connector_decline", "value": "<completion state>" }
+        { "type": "button", "text": { "type": "plain_text", "text": "Open ↗ muster.example" }, "style": "primary", "action_id": "connector_connect", "value": "<prompt id>", "url": "https://muster.example/oauth/proxy/start?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<id>.<key>&state=abc" },
+        { "type": "button", "text": { "type": "plain_text", "text": "Done" }, "action_id": "elicitation_done", "value": "<prompt id>" },
+        { "type": "button", "text": { "type": "plain_text", "text": "Not now" }, "action_id": "connector_decline", "value": "<prompt id>" }
       ]
     }
   ]
@@ -445,8 +456,8 @@ the agent."; an approval or question answered elsewhere ends the same way.
     {
       "type": "actions",
       "elements": [
-        { "type": "button", "text": { "type": "plain_text", "text": "Open ↗ muster.example" }, "style": "primary", "action_id": "connector_connect", "value": "<completion state>", "url": "https://muster.example/approvals/0f3a9c?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<id>.<key>" },
-        { "type": "button", "text": { "type": "plain_text", "text": "Done" }, "action_id": "elicitation_done", "value": "<completion state>" },
+        { "type": "button", "text": { "type": "plain_text", "text": "Open ↗ muster.example" }, "style": "primary", "action_id": "connector_connect", "value": "<prompt id>", "url": "https://muster.example/approvals/0f3a9c?redirect=https%3A%2F%2Fgateway.example%2Fauth%2Fslack%2Freturn%3Fprompt%3D<id>.<key>" },
+        { "type": "button", "text": { "type": "plain_text", "text": "Done" }, "action_id": "elicitation_done", "value": "<prompt id>" },
         { "type": "button", "text": { "type": "plain_text", "text": "Not now" }, "action_id": "sign_in_decline", "value": "{\"t\":\"<thread>\",\"id\":\"<task>\"}" }
       ]
     }
@@ -662,7 +673,7 @@ with `<url|Open PR>` as a context block. The review is a record in the gateway's
 for seven days (see [`POST /reviews`](api.md#post-reviews)): on a store that outlives the process
 a gateway restart changes nothing for the team, and a click on a review the gateway no longer
 holds — seven days passed, or `routing.store: memory` restarted — rewrites the message to say it
-expired. The completion state behind a review's *Done* button is a prompt record in the same
+expired. The prompt behind a review's *Done* button is a record in the same
 store for 30 minutes: on `valkey` its click reaches any replica; on `bolt` it continues after
 restarting on the same file;
 past the 30 minutes, or after a restart on `memory`, it says the prompt can no longer continue,

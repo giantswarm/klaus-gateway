@@ -2945,7 +2945,7 @@ const slackOptionTextMax = 75
 // postConnectPrompt posts an ephemeral (target-user-only) prompt for a URL
 // elicitation muster answered one of the gateway's own calls with: text over
 // an Open URL button opening link, in threadID when set, then Done and Not
-// now. connectValue is the buttons' value, the prompt's completion state.
+// now. connectValue is the buttons' value, the prompt's id.
 func (c *slackAPIClient) postConnectPrompt(ctx context.Context, channel, threadID, user, text, link, connectValue string) error {
 	return c.postConnectEphemeral(ctx, channel, threadID, user, text, connectPromptBlocks(text, elicitationOpenButtonLabel(link), link, connectValue, connectValue != "", c.authorizeAll))
 }
@@ -2982,7 +2982,7 @@ func (c *slackAPIClient) postConnectEphemeral(ctx context.Context, channel, thre
 // links no URL in it but the button's, over a URL button
 // labelled label opening link exactly as given, with connectValue as its
 // value, Done and Not now buttons carrying the same value when declinable
-// (the value is then the prompt's completion state: the prompt is a URL
+// (the value is then the prompt's id: the prompt is a URL
 // elicitation's), and an "Authorize all" button opening the authorize modal
 // when authorizeAll is set.
 func connectPromptBlocks(text, label, link, connectValue string, declinable, authorizeAll bool) []any {

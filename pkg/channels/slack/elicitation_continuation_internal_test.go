@@ -284,7 +284,7 @@ func TestElicitationHeading(t *testing.T) {
 }
 
 // A declinable prompt is a URL elicitation's: Open, Done and Not now, Done and
-// Not now carrying the completion state.
+// Not now carrying the prompt's id.
 func TestConnectPromptBlocks_DeclinableHasDone(t *testing.T) {
 	blocks := connectPromptBlocks("text", elicitationOpenButtonLabel("https://muster.example/s"), "https://muster.example/s", "state", true, false)
 	elements := blocks[1].(map[string]any)[bkElements].([]any)

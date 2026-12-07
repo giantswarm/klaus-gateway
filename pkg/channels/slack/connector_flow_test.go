@@ -121,7 +121,7 @@ func newResponseURLCapture(t *testing.T) (*httptest.Server, func() string) {
 	}
 }
 
-// A Connect click whose value is no completion state (a conversation's or a
+// A Connect click whose value is no prompt id (a conversation's or a
 // provider's prompt, or one minted before a restart) stays a no-op.
 func TestConnectorConnect_LegacyValueNoOp(t *testing.T) {
 	gw := &stubGateway{deltas: []channels.OutboundDelta{{Content: "ok"}, {Done: true}}}
