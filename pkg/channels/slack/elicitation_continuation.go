@@ -239,6 +239,12 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry elicitationContinua
 	case ok:
 		a.settleSessionConnect(ctx, entry.channel, entry.slackUser, entry.threadTS, sessionConnectDelivered)
 	}
+	a.runHeldStart(ctx, entry)
+}
+
+// runHeldStart runs the message entry held as the person in its thread; a
+// failure is logged and told in the thread.
+func (a *Adapter) runHeldStart(ctx context.Context, entry elicitationContinuation) {
 	if err := a.replayDispatch(ctx, entry.held.Msg, entry.held.SlackChannel); err != nil && !errors.Is(err, context.Canceled) {
 		a.Logger.Log(ctx, failureLogLevel(err), "slack: held message after Done failed", "user", entry.slackUser, "thread", entry.threadTS, "failure_class", channels.ClassifyFailure(err), "error", err)
 		a.postReplayFailureNote(ctx, entry.held.SlackChannel, entry.threadTS, err)

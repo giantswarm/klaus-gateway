@@ -602,3 +602,182 @@ func TestSessionConnect_PresentationLockFailureTellsThePerson(t *testing.T) {
 	_, _, ok := connectButton(fake)
 	require.False(t, ok, "no prompt is posted")
 }
+
+// heldStartThreads has U1 mention the agent in two threads and U2 in a third
+// while muster asks each start for a sign-in, and returns each thread's
+// prompt id.
+func heldStartThreads(t *testing.T, gw *stubGateway, fake *fakeSlackAPI, srv *httptest.Server) map[string]string {
+	t.Helper()
+	for i, m := range []struct{ user, text, thread string }{
+		{"U1", "how many nodes in gazelle?", "300.000"},
+		{"U1", "and in glean?", "310.000"},
+		{"U2", "who is on call?", "330.000"},
+	} {
+		gw.openConversation(t, "C1", m.thread, m.user, "test-agent")
+		sendEvent(t, srv, mention(m.user, m.text, m.thread, ""))
+		require.Eventually(t, func() bool { return len(fake.pathCalls("chat.postEphemeral")) == i+1 },
+			flowWait, 20*time.Millisecond, "the prompt of thread %s is posted", m.thread)
+	}
+	prompts := map[string]string{}
+	for _, c := range fake.pathCalls("chat.postEphemeral") {
+		_, value, _, ok := connectButtonIn([]recordedCall{c})
+		require.True(t, ok)
+		thread, _ := c.params["thread_ts"].(string)
+		prompts[thread] = value
+	}
+	return prompts
+}
+
+// What muster asked one thread's start for may be the person's, not the
+// thread's: once the Done of one prompt ran its start, the person's other
+// thread waiting on a Session start runs its held message as a new call, once,
+// as the person, and its line and card settle as on a turn that went through.
+// Its own Done then continues nothing. Only the clicked prompt's elicitation is
+// accepted, and another person's thread is not touched.
+func TestSessionConnect_DoneRetriesThePersonsOtherHeldStarts(t *testing.T) {
+	var dispatched struct {
+		mu   sync.Mutex
+		msgs []channels.InboundMessage
+	}
+	gw := &stubGateway{deltas: []channels.OutboundDelta{{Content: "ok"}, {Done: true}}}
+	gw.dispatchErr = sessionConnectChallenge()
+	gw.onDispatch = func(msg channels.InboundMessage) {
+		dispatched.mu.Lock()
+		dispatched.msgs = append(dispatched.msgs, msg)
+		dispatched.mu.Unlock()
+	}
+	accepter := &fakeAccepter{}
+	fake, srv, _ := sessionConnectAdapter(t, gw, accepter, func(a *slackadapter.Adapter) {
+		a.OBO = perUserOBO{tokens: map[string]string{"U1": "tok", "U2": "tok-2"}}
+	})
+	prompts := heldStartThreads(t, gw, fake, srv)
+
+	gw.mu.Lock()
+	gw.dispatchErr = nil
+	gw.mu.Unlock()
+	sendConnectorInteractionURL(t, srv, "elicitation_done", prompts["300.000"], "")
+
+	require.Eventually(t, func() bool {
+		dispatched.mu.Lock()
+		defer dispatched.mu.Unlock()
+		return len(dispatched.msgs) == 5
+	}, flowWait, 20*time.Millisecond, "both of the person's held messages run")
+	dispatched.mu.Lock()
+	replays := map[string]channels.InboundMessage{}
+	for _, msg := range dispatched.msgs[3:] {
+		replays[msg.ThreadID] = msg
+	}
+	dispatched.mu.Unlock()
+	require.Len(t, replays, 2, "each held message once, in its own thread")
+	require.Equal(t, "how many nodes in gazelle?", replays["300.000"].Text)
+	require.Equal(t, "and in glean?", replays["310.000"].Text)
+	for _, msg := range replays {
+		require.Equal(t, "U1", msg.SenderID, "run as the person")
+	}
+	require.Equal(t, 1, accepter.count(), "only the clicked prompt's elicitation is accepted")
+	accepter.mu.Lock()
+	require.Equal(t, "tok", accepter.bearers[0])
+	accepter.mu.Unlock()
+
+	require.Eventually(t, func() bool {
+		return strings.Count(allText(updatesIn(fake, "C1")), "<@U1> is done.") == 2 &&
+			strings.Contains(allText(updatesIn(fake, "U1")), "Done. Your message is on its way to the agent.")
+	}, flowWait, 20*time.Millisecond, "both lines settle, and both cards")
+	require.Len(t, updatesIn(fake, "U1"), 2, "each card once")
+
+	sendConnectorInteractionURL(t, srv, "elicitation_done", prompts["310.000"], "")
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, 1, accepter.count(), "the other thread's own Done accepts nothing")
+	require.Equal(t, 5, gw.dispatchCount(), "and runs nothing")
+	require.Empty(t, updatesIn(fake, "U2"), "another person's card is not touched")
+	require.Len(t, updatesIn(fake, "C1"), 2, "nor their line")
+}
+
+// muster answers the other thread's new call with an elicitation of its own
+// (an approval of that call, say): that thread is prompted again for it, and
+// its held message waits behind the new prompt.
+func TestSessionConnect_OtherHeldStartStillAskedIsPromptedAgain(t *testing.T) {
+	gw := &stubGateway{deltas: []channels.OutboundDelta{{Content: "ok"}, {Done: true}}}
+	gw.dispatchErr = sessionConnectChallenge()
+	accepter := &fakeAccepter{}
+	fake, srv, _ := sessionConnectAdapter(t, gw, accepter, func(a *slackadapter.Adapter) {
+		a.OBO = perUserOBO{tokens: map[string]string{"U1": "tok", "U2": "tok-2"}}
+	})
+	prompts := heldStartThreads(t, gw, fake, srv)
+
+	sendConnectorInteractionURL(t, srv, "elicitation_done", prompts["300.000"], "")
+	promptsIn := func(thread string) int {
+		n := 0
+		for _, c := range fake.pathCalls("chat.postEphemeral") {
+			if c.params["thread_ts"] == thread {
+				n++
+			}
+		}
+		return n
+	}
+	require.Eventually(t, func() bool { return promptsIn("310.000") == 2 },
+		flowWait, 20*time.Millisecond, "the other thread is prompted again")
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, 2, promptsIn("310.000"), "once")
+	require.Equal(t, 1, promptsIn("330.000"), "another person's thread is not retried")
+
+	var again string
+	for _, c := range fake.pathCalls("chat.postEphemeral") {
+		if _, value, _, ok := connectButtonIn([]recordedCall{c}); ok && c.params["thread_ts"] == "310.000" {
+			again = value
+		}
+	}
+	require.NotEqual(t, prompts["310.000"], again, "a new prompt")
+	sendConnectorInteractionURL(t, srv, "elicitation_done", prompts["310.000"], "")
+	sendConnectorInteractionURL(t, srv, "elicitation_done", again, "")
+	require.Eventually(t, func() bool { return accepter.count() == 2 }, flowWait, 20*time.Millisecond,
+		"the new prompt's Done accepts, the earlier one's does not")
+}
+
+// The person's next turn in one thread goes through without a Done (they
+// signed in elsewhere): that thread's held message stays unsent, and the
+// person's other thread waiting on a Session start runs its held message as a
+// new call, with no elicitation accepted.
+func TestSessionConnect_NextTurnRetriesThePersonsOtherHeldStarts(t *testing.T) {
+	var dispatched struct {
+		mu   sync.Mutex
+		msgs []channels.InboundMessage
+	}
+	gw := &stubGateway{deltas: []channels.OutboundDelta{{Content: "ok"}, {Done: true}}}
+	gw.dispatchErr = sessionConnectChallenge()
+	gw.onDispatch = func(msg channels.InboundMessage) {
+		dispatched.mu.Lock()
+		dispatched.msgs = append(dispatched.msgs, msg)
+		dispatched.mu.Unlock()
+	}
+	accepter := &fakeAccepter{}
+	fake, srv, _ := sessionConnectAdapter(t, gw, accepter, func(a *slackadapter.Adapter) {
+		a.OBO = perUserOBO{tokens: map[string]string{"U1": "tok", "U2": "tok-2"}}
+	})
+	heldStartThreads(t, gw, fake, srv)
+
+	gw.mu.Lock()
+	gw.dispatchErr = nil
+	gw.mu.Unlock()
+	sendEvent(t, srv, mention("U1", "and now?", "301.000", "300.000"))
+
+	require.Eventually(t, func() bool {
+		dispatched.mu.Lock()
+		defer dispatched.mu.Unlock()
+		return len(dispatched.msgs) == 5
+	}, flowWait, 20*time.Millisecond, "the new turn and the other thread's held message run")
+	time.Sleep(100 * time.Millisecond)
+	dispatched.mu.Lock()
+	texts := map[string]string{}
+	for _, msg := range dispatched.msgs[3:] {
+		texts[msg.ThreadID] = msg.Text
+	}
+	dispatched.mu.Unlock()
+	require.Equal(t, map[string]string{"300.000": "and now?", "310.000": "and in glean?"}, texts)
+	require.Equal(t, 5, gw.dispatchCount(), "the first thread's held message stays unsent")
+	require.Zero(t, accepter.count(), "no elicitation is accepted")
+	require.Eventually(t, func() bool {
+		return strings.Count(allText(updatesIn(fake, "C1")), "<@U1> is done.") == 2
+	}, flowWait, 20*time.Millisecond, "both lines settle")
+	require.Empty(t, updatesIn(fake, "U2"), "another person's card is not touched")
+}
