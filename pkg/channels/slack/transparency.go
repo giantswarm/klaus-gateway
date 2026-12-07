@@ -2,9 +2,12 @@ package slack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
@@ -56,6 +59,10 @@ const usageGuidance = "No token usage recorded for this thread yet. `usage` coun
 
 const usageUnavailableNotice = "Token usage is unavailable right now: the agent controller did not answer. Try again in a moment."
 
+// usageNotPermittedNotice answers a usage the controller refuses: the
+// Session's tasks are readable only by its creator and those it is shared with.
+const usageNotPermittedNotice = "Token usage of this thread's Session is not available to you: the agent controller shows it only to the person who started the conversation and those it is shared with."
+
 // usageSignInNotice answers a usage from someone with no account link: the
 // controller serves a Session's tasks only to a signed-in person.
 const usageSignInNotice = "`usage` reads the thread's token usage as you, so it needs your Giant Swarm sign-in. Mention the bot with `login` to sign in."
@@ -76,7 +83,10 @@ func (a *Adapter) usageReport(ctx context.Context, slackUser, threadID, channelI
 	}
 	a.applySessionOwner(ctx, &msg, threadID, slackUser)
 	usage, ok, err := a.gw.SessionUsage(ctx, msg)
-	if err != nil {
+	switch {
+	case errors.Is(err, a2apkg.ErrUnauthorized):
+		return usageNotPermittedNotice
+	case err != nil:
 		a.Logger.Warn("slack: session usage read failed", "thread", threadID, "error", err)
 		return usageUnavailableNotice
 	}

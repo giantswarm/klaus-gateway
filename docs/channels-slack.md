@@ -1097,7 +1097,8 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
   gateway keeps no usage of its own, so every replica answers the same and a restart loses
   nothing. A message in a thread with no Session, a top-level DM message among them, is told
   which thread the command reads. Someone with no account link is told, ephemerally, to
-  `login`. A controller that does not answer gets a try-again note.
+  `login`; someone the controller refuses the Session to is told so. A controller that does
+  not answer gets a try-again note.
 - **Every command is a plain word.** `usage`, `help`, `mute`, `agents`, `login` and `logout` are read
   from a
   message that is that word alone, in any case and with trailing punctuation (`Login.`), so they

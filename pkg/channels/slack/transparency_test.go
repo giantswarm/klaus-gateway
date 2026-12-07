@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/stretchr/testify/require"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
@@ -87,6 +88,8 @@ func TestUsageReport_NoSessionOrNoAnswer(t *testing.T) {
 	}
 	a := newUsageAdapter(&usageGateway{err: errors.New("controller unavailable")})
 	require.Equal(t, usageUnavailableNotice, a.usageReport(t.Context(), "U1", "T1", "C1"))
+	a = newUsageAdapter(&usageGateway{err: fmt.Errorf("channels: list session tasks: %w", a2apkg.ErrUnauthorized)})
+	require.Equal(t, usageNotPermittedNotice, a.usageReport(t.Context(), "U1", "T1", "C1"), "a refusal is not an outage")
 }
 
 // TestBatchedWriter_SumsUsageAcrossTurn verifies the run loop sums the per-call
