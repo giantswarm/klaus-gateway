@@ -54,6 +54,10 @@ spec:
       - name: klaus-gateway
         image: "{{ .Values.image.registry }}/{{ .Values.image.name }}:{{ include "image.tag" . }}"
         imagePullPolicy: "{{ .Values.image.pullPolicy }}"
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sleep", "10"]
         args:
         - --listen-address=:{{ .Values.server.port }}
         - --admin-address=:{{ .Values.admin.port }}

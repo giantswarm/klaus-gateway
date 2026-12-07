@@ -11,6 +11,15 @@ set:
     musterUrl: https://muster.example
     callbackBaseUrl: https://gateway.example
 tests:
+  - it: keeps serving during endpoint removal and reserves time for shutdown
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].lifecycle.preStop.exec.command
+          value: ["/bin/sleep", "10"]
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 55
+
   - it: rolls one Slack pod on the memory store with Recreate
     set:
       slack.enabled: true

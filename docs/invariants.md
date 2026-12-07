@@ -230,6 +230,9 @@ or `helm/`. Add a line when a review finds a new one.
   and a Valkey failover that loses lock keys can admit two holders. Slack delivery and the
   cursor write are separate operations, so exactly-once delivery is not guaranteed. Memory and bolt serve one
   process, whose slot is the lock (#647).
+- **Pod shutdown leaves time for endpoint removal.** Kubernetes removes a terminating pod's
+  endpoint asynchronously. The pod's pre-stop hook keeps serving for 10 s before SIGTERM;
+  its grace period also covers HTTP draining and the adapter's stop budget.
 - **Several Slack replicas need Valkey and the Secret link store.** The chart refuses
   `replicaCount` above 1 with Slack on any other stores, and rolls with `RollingUpdate` only on
   those two and with no link-store claim mounted; otherwise `Recreate`, so pods that do not
