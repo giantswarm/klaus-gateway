@@ -212,6 +212,11 @@ or `helm/`. Add a line when a review finds a new one.
   deduplication for that delivery with a warning; durable inbox insertion must still succeed.
   This is best-effort deduplication: an outage, expired reservation or crash between an
   acknowledgement and its command's execution can still duplicate or lose that command (#649).
+- **Bolt has one writer, and a write fsyncs.** A streaming turn writes its delivery progress
+  once a second. On a busy disk one commit can take seconds, and every write waits behind
+  it, including an inbound event's preparation. The bolt store stops waiting for its turn
+  when the caller's context ends. A commit already running finishes regardless, so an error
+  means the write did not happen (#687).
 - **A thread's turn is held through its turn lock on Valkey.** Taking a thread's turn takes the
   lock `turn:<routing key>` (valkeylock under `klaus-gateway:lock:`, 5 s validity, extended every
   2.5 s) along with the process's own slot; a lock another process holds is a busy thread. A lost

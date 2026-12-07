@@ -34,6 +34,11 @@ var (
 // Store is a bbolt-backed routing store.
 type Store struct {
 	db *bolt.DB
+	// writer admits one write transaction at a time. bbolt's own writer lock
+	// cannot be left once waited on, and a commit fsyncs, so on a busy disk a
+	// write may queue for seconds behind others: waiting here instead ends
+	// with the caller's context.
+	writer chan struct{}
 
 	stopOnce  sync.Once
 	stopEvict chan struct{}
@@ -62,6 +67,7 @@ func Open(path string) (*Store, error) {
 	}
 	s := &Store{
 		db:        db,
+		writer:    make(chan struct{}, 1),
 		stopEvict: make(chan struct{}),
 		evictDone: make(chan struct{}),
 	}
@@ -100,8 +106,8 @@ func (s *Store) Get(_ context.Context, k store.Key) (store.Entry, bool, error) {
 // Update applies mutate to the entry at k inside one write transaction, so two
 // writers of the same row cannot lose each other's fields. An expired entry is
 // presented as absent.
-func (s *Store) Update(_ context.Context, k store.Key, mutate func(e *store.Entry, found bool) bool) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+func (s *Store) Update(ctx context.Context, k store.Key, mutate func(e *store.Entry, found bool) bool) error {
+	return s.update(ctx, func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketName)
 		var e store.Entry
 		found := false
@@ -154,9 +160,9 @@ func (s *Store) List(_ context.Context) ([]store.KeyEntry, error) {
 }
 
 // PutReview upserts a review record; an expired one is removed instead.
-func (s *Store) PutReview(_ context.Context, r store.Review) error {
+func (s *Store) PutReview(ctx context.Context, r store.Review) error {
 	if r.Expired(time.Now()) {
-		return s.db.Update(func(tx *bolt.Tx) error {
+		return s.update(ctx, func(tx *bolt.Tx) error {
 			return tx.Bucket(reviewsBucket).Delete([]byte(r.ID))
 		})
 	}
@@ -164,7 +170,7 @@ func (s *Store) PutReview(_ context.Context, r store.Review) error {
 	if err != nil {
 		return err
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(ctx, func(tx *bolt.Tx) error {
 		return tx.Bucket(reviewsBucket).Put([]byte(r.ID), buf)
 	})
 }
@@ -192,9 +198,9 @@ func (s *Store) GetReview(_ context.Context, id string) (store.Review, bool, err
 
 // UpdateReview applies mutate to the record at id inside one write
 // transaction, so no two writers interleave. An expired record is absent.
-func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.Review) bool) (bool, error) {
+func (s *Store) UpdateReview(ctx context.Context, id string, mutate func(r *store.Review) bool) (bool, error) {
 	found := false
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(ctx, func(tx *bolt.Tx) error {
 		b := tx.Bucket(reviewsBucket)
 		v := b.Get([]byte(id))
 		if v == nil {
@@ -221,13 +227,13 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 }
 
 // UpdateDedup atomically updates a delivery record, deleting expired records.
-func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
-	return updateExpiring(s, dedupBucket, key, mutate)
+func (s *Store) UpdateDedup(ctx context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, dedupBucket, key, mutate)
 }
 
 // UpdateElicitationPrompt atomically updates an elicitation prompt record, deleting expired records.
-func (s *Store) UpdateElicitationPrompt(_ context.Context, id string, mutate func(p *store.ElicitationPromptRecord, found bool) bool) error {
-	return updateExpiring(s, elicitationsBucket, id, mutate)
+func (s *Store) UpdateElicitationPrompt(ctx context.Context, id string, mutate func(p *store.ElicitationPromptRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, elicitationsBucket, id, mutate)
 }
 
 // expiring is a record that ends at a time of its own.
@@ -237,8 +243,8 @@ type expiring interface {
 
 // updateExpiring is UpdateDedup and UpdateElicitationPrompt on bucket, one of the
 // buckets of records that expire.
-func updateExpiring[R expiring](s *Store, bucket []byte, key string, mutate func(r *R, found bool) bool) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+func updateExpiring[R expiring](ctx context.Context, s *Store, bucket []byte, key string, mutate func(r *R, found bool) bool) error {
+	return s.update(ctx, func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucket)
 		now := time.Now()
 		var r R
@@ -265,6 +271,22 @@ func updateExpiring[R expiring](s *Store, bucket []byte, key string, mutate func
 		}
 		return b.Put([]byte(key), buf)
 	})
+}
+
+// update runs fn in one write transaction once no other write of this store
+// runs. ctx bounds only the wait: a transaction that has begun commits
+// whatever ctx does, so an error means the write did not happen.
+func (s *Store) update(ctx context.Context, fn func(tx *bolt.Tx) error) error {
+	select {
+	case s.writer <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("bolt: waiting for the write: %w", ctx.Err())
+	}
+	defer func() { <-s.writer }()
+	if ctx.Err() != nil {
+		return fmt.Errorf("bolt: waiting for the write: %w", ctx.Err())
+	}
+	return s.db.Update(fn)
 }
 
 // Close stops the eviction goroutine and closes the database.
@@ -316,7 +338,7 @@ func expiredRecord[R expiring](now time.Time) func(v []byte) (bool, error) {
 
 // evictBucket deletes the keys of bucket whose value expired reports stale.
 func (s *Store) evictBucket(bucket []byte, expired func(v []byte) (bool, error)) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(context.Background(), func(tx *bolt.Tx) error {
 		var toDelete [][]byte
 		b := tx.Bucket(bucket)
 		if err := b.ForEach(func(k, v []byte) error {

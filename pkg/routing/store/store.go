@@ -519,6 +519,9 @@ type ElicitationPromptStore interface {
 
 // Store is the routing-table backend, and the review, deduplication and
 // elicitation prompt stores with it: one durable state for the gateway.
+// A call that waits (for another writer, for the network) gives up when its
+// ctx is done: a caller answering inside a deadline, such as Slack's
+// acknowledgement, relies on it.
 type Store interface {
 	Get(ctx context.Context, k Key) (Entry, bool, error)
 	List(ctx context.Context) ([]KeyEntry, error)
