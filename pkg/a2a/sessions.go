@@ -143,7 +143,9 @@ func (c *Client) awaitReady(ctx context.Context, session Session) (Session, erro
 }
 
 // GetSession returns the session, or ErrSessionNotFound when the controller
-// no longer knows it (deleted, or created by someone else).
+// no longer knows it (deleted, or created by someone else) or is deleting it:
+// the controller hides a DELETED Session but still returns one in DELETING,
+// which accepts no task.
 func (c *Client) GetSession(ctx context.Context, id string) (Session, error) {
 	callCtx, err := c.serviceCtx(ctx)
 	if err != nil {
@@ -156,7 +158,12 @@ func (c *Client) GetSession(ctx context.Context, id string) (Session, error) {
 		}
 		return Session{}, fmt.Errorf("a2a: get Session %s: %w", id, err)
 	}
-	return fromProtoSession(resp.GetSession()), nil
+	session := fromProtoSession(resp.GetSession())
+	switch session.State {
+	case apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETING.String(), apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETED.String():
+		return Session{}, fmt.Errorf("%w: %s is %s", ErrSessionNotFound, id, session.State)
+	}
+	return session, nil
 }
 
 // ResumeSession resumes a SUSPENDED session and returns once it is READY. A

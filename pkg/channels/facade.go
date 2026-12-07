@@ -144,28 +144,24 @@ func (f *Facade) reconcileBinding(ctx context.Context, msg InboundMessage) Bindi
 		if !pkga2a.IsNotFound(err) {
 			return BindingUnverified
 		}
-		// The row is cleared only while it still binds the Session found gone:
-		// it may have been cleared, or bound to another Session, since it was
-		// read.
-		result := BindingUnverified
-		clear := clearBinding(key)
+		var result BindingResult
+		clearSession := clearBinding(key, entry.AgentInstanceID)
 		if err := f.Routes.Update(ctx, key, func(e *store.Entry, found bool) bool {
 			switch {
 			case !found || e.AgentInstanceID == "":
 				result = BindingAbsent
-				return false
 			case e.AgentInstanceID != entry.AgentInstanceID:
 				result = BindingUnverified
-				return false
+			default:
+				result = BindingCleared
 			}
-			result = BindingCleared
-			return clear(e, found)
+			return clearSession(e, found)
 		}); err != nil {
 			return BindingUnverified
 		}
 		return result
 	}
-	return BindingLive
+	return BindingConfirmed
 }
 
 // sessionCheckTimeout bounds the controller lookup of ReconcileBinding and
@@ -204,7 +200,7 @@ func (f *Facade) ResetSession(ctx context.Context, msg InboundMessage) (bool, er
 	if err := f.Agent.DeleteSession(ctx, entry.AgentInstanceID); err != nil {
 		return false, err
 	}
-	if err := f.Routes.Update(ctx, key, clearBinding(key)); err != nil {
+	if err := f.Routes.Update(ctx, key, clearBinding(key, entry.AgentInstanceID)); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -331,27 +327,26 @@ func noteStreamLost(ctx context.Context, key store.Key, taskID a2apkg.TaskID, er
 		"task_id", string(taskID), "failure_class", ClassifyFailure(err), "error", err)
 }
 
-// clearBinding is the update of key's thread that drops its binding to a
-// Session the controller no longer has (deleted by a reset, or from another
-// surface), and anything that only makes sense with it, keeping the rest of
-// the thread's row. The share goes with the session: it is gone at the
-// controller once the session is. The request id the Session was started
+// clearBinding is the update of key's thread that drops its binding to
+// sessionID, a Session the controller no longer has (deleted by a reset, or
+// from another surface), and anything that only makes sense with it, keeping
+// the rest of the thread's row. A row that binds no Session or another one
+// since it was read is left as it is. The share goes with the session: it is
+// gone at the controller once the session is. The request id the Session was started
 // under goes too: the controller keeps a deleted Session's request id and
 // refuses a start under it ("request_id belongs to a deleted Session"), so the
 // row records it as spent (spendGeneration) and the thread's next start of
 // that agent and workspace takes the next generation. The base and its
 // generation are the row's own, read before the binding is cleared: an update
 // that runs again on the row as stored (Valkey's compare-and-set) spends it
-// once, and a row without a binding (a second reset) spends nothing.
-func clearBinding(key store.Key) func(e *store.Entry, found bool) bool {
+// once, and a row without that binding (a second reset) spends nothing.
+func clearBinding(key store.Key, sessionID string) func(e *store.Entry, found bool) bool {
 	return func(e *store.Entry, found bool) bool {
-		if !found {
+		if !found || sessionID == "" || e.AgentInstanceID != sessionID {
 			return false
 		}
-		if e.AgentInstanceID != "" {
-			base := SynthesizeContextID(key.Channel, key.ChannelID, "", key.ThreadID, e.AgentRef, e.Workspace)
-			spendGeneration(e, base, e.RequestGenerations[base])
-		}
+		base := SynthesizeContextID(key.Channel, key.ChannelID, "", key.ThreadID, e.AgentRef, e.Workspace)
+		spendGeneration(e, base, e.RequestGenerations[base])
 		e.AgentInstanceID, e.TaskID, e.Recovery, e.Share, e.ShareRefusal, e.InstanceCreator, e.Workspace, e.WorkspaceReaders = "", "", nil, nil, nil, "", nil, nil
 		return true
 	}

@@ -273,7 +273,7 @@ sends the message again, once.
 
 **"Starting fresh" and resets.** Before each reply that continues a conversation the gateway
 reconciles the thread's binding (`ReconcileBinding`): a binding whose session the controller no
-longer has (`GetSession` → not found) is cleared, and the reply whose write cleared it gets the
+longer has (`GetSession` → not found, or a Session in `DELETING`) is cleared, and the reply whose write cleared it gets the
 channel's starting-fresh notice. The clear is the row's compare-and-set, so one reply clears a
 lost session's binding across the processes sharing the store. A reply in a thread with no
 binding, such as a thread from before the cut-over to Sessions, starts a new session without

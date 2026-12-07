@@ -31,6 +31,10 @@ _Avoid_: Thread access, elicitation completion
 Permission to instruct the agent in one thread, held by its initiator and the senders they approve. It is an application permission, separate from an OAuth authorization grant.
 _Avoid_: OAuth grant, workspace access
 
+**Session binding**:
+The thread row's record of the kagent Session its turns run on, the A2A `contextId` of every message the thread sends (the row's `agent_instance_id`). Reconciling it asks the controller whether it still has that Session and clears the binding when it does not; the reply whose write clears it gets the starting-fresh notice.
+_Avoid_: Resume, for the binding or its check: kagent's ResumeSession takes a SUSPENDED Session back to READY, and an A2A resume answers an interrupted task
+
 **Parked message**:
 A sender's message awaiting account linking, thread access, a workspace choice, or workspace access before it can run.
 _Avoid_: Paused task, pending authorization

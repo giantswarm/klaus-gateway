@@ -330,7 +330,7 @@ func TestFacade_ReconcileBindingThroughTheStoredShare(t *testing.T) {
 	runTurn(t, f, initiatorMsg("open"))
 	runTurn(t, f, collaboratorMsg("join", ownerJWT))
 
-	require.Equal(t, channels.BindingLive, f.ReconcileBinding(t.Context(), collaboratorMsg("again", "")))
+	require.Equal(t, channels.BindingConfirmed, f.ReconcileBinding(t.Context(), collaboratorMsg("again", "")))
 	require.Equal(t, 1, agent.gotIns)
 }
 

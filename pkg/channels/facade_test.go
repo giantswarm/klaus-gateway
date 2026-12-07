@@ -780,12 +780,12 @@ func TestFacade_ReconcileBinding(t *testing.T) {
 		require.Equal(t, channels.BindingAbsent, f.ReconcileBinding(t.Context(), msg))
 	})
 
-	t.Run("a binding to a live Session stays", func(t *testing.T) {
+	t.Run("a binding to a Session the controller has stays", func(t *testing.T) {
 		agent := newFakeAgent()
 		agent.sessions["inst-1"] = pkga2a.Session{ID: "inst-1", State: "RUNTIME_STATE_SUSPENDED"}
 		f, routes := newA2AFacade(agent)
 		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-1"}))
-		require.Equal(t, channels.BindingLive, f.ReconcileBinding(t.Context(), msg))
+		require.Equal(t, channels.BindingConfirmed, f.ReconcileBinding(t.Context(), msg))
 	})
 
 	t.Run("a binding to a deleted Session is cleared once and the thread kept", func(t *testing.T) {

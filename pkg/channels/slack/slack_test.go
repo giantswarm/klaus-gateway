@@ -2735,7 +2735,7 @@ func startingFreshNotices(fake *fakeSlackAPI) int {
 func TestStartingFresh_PostedOnlyWhenTheBindingIsCleared(t *testing.T) {
 	for result, notices := range map[channels.BindingResult]int{
 		channels.BindingCleared:    1,
-		channels.BindingLive:       0,
+		channels.BindingConfirmed:  0,
 		channels.BindingAbsent:     0,
 		channels.BindingUnverified: 0,
 	} {
@@ -2761,7 +2761,7 @@ func TestStartingFresh_PostedOnlyWhenTheBindingIsCleared(t *testing.T) {
 func TestStartingFresh_EveryReplyReconcilesTheBinding(t *testing.T) {
 	for name, results := range map[string][]channels.BindingResult{
 		"unverified, then cleared": {channels.BindingUnverified, channels.BindingCleared},
-		"lost mid-conversation":    {channels.BindingLive, channels.BindingLive, channels.BindingCleared},
+		"lost mid-conversation":    {channels.BindingConfirmed, channels.BindingConfirmed, channels.BindingCleared},
 		"cleared, then absent":     {channels.BindingCleared, channels.BindingAbsent},
 	} {
 		t.Run(name, func(t *testing.T) {

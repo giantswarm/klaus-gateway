@@ -97,8 +97,9 @@ const (
 	// the caller cannot see the Session, or the thread was bound to another
 	// Session meanwhile; the binding is left as it was.
 	BindingUnverified BindingResult = iota
-	// BindingLive: the controller has the bound Session.
-	BindingLive
+	// BindingConfirmed: the controller still has the bound Session, in any
+	// state but DELETING.
+	BindingConfirmed
 	// BindingCleared: the controller no longer has the bound Session, and this
 	// call cleared the binding.
 	BindingCleared
@@ -109,8 +110,8 @@ const (
 
 func (r BindingResult) String() string {
 	switch r {
-	case BindingLive:
-		return "live"
+	case BindingConfirmed:
+		return "confirmed"
 	case BindingCleared:
 		return "cleared"
 	case BindingAbsent:
