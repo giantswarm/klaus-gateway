@@ -111,7 +111,7 @@ func shouldPostAccountLinkPrompt(prompt accountLinkPrompt, now time.Time) bool {
 	return prompt.PromptID == "" || !now.Before(prompt.ExpiresAt) || prompt.Linked || prompt.DeliveredRevision != prompt.Revision || now.Sub(prompt.NudgedAt) >= signInNudgeTTL || prompt.Ephemeral && now.Sub(prompt.NudgedAt) >= signInReissueAfter
 }
 
-func (a *Adapter) postSignIn(ctx context.Context, channelID, threadID, userID string, supersedes bool, trigger signInTrigger) {
+func (a *Adapter) promptAccountLink(ctx context.Context, channelID, threadID, userID string, supersedes bool, trigger signInTrigger) {
 	if a.postAccountLinkPrompt(ctx, channelID, threadID, userID, supersedes, trigger, false) && a.OBO != nil {
 		if _, err := a.OBO.TokenFor(ctx, userID); err == nil {
 			a.reconcileLinkedAccountPrompts(ctx, userID)
@@ -119,11 +119,7 @@ func (a *Adapter) postSignIn(ctx context.Context, channelID, threadID, userID st
 	}
 }
 
-func (a *Adapter) postSignInCard(ctx context.Context, channelID, threadID, userID string, supersedes bool, trigger signInTrigger) bool {
-	return a.postAccountLinkPrompt(ctx, channelID, threadID, userID, supersedes, trigger, false)
-}
-
-func (a *Adapter) maybePostSignIn(ctx context.Context, channelID, threadID, userID string, trigger signInTrigger) {
+func (a *Adapter) promptAccountLinkUnlessCurrent(ctx context.Context, channelID, threadID, userID string, trigger signInTrigger) {
 	if a.postAccountLinkPrompt(ctx, channelID, threadID, userID, false, trigger, true) && a.OBO != nil {
 		if _, err := a.OBO.TokenFor(ctx, userID); err == nil {
 			a.reconcileLinkedAccountPrompts(ctx, userID)
@@ -376,17 +372,17 @@ func (a *Adapter) recordSignInClick(ctx context.Context, channelID, userID, valu
 	// Only Slack response capabilities are process-local; they are never serialized.
 	a.promptPresentationMu.Lock()
 	defer a.promptPresentationMu.Unlock()
-	if a.accountLinkResponses == nil {
-		a.accountLinkResponses = make(map[userThread]accountLinkResponse)
+	if a.accountLinkResponseURLs == nil {
+		a.accountLinkResponseURLs = make(map[userThread]accountLinkResponse)
 	}
 	now := time.Now()
-	for key, response := range a.accountLinkResponses {
+	for key, response := range a.accountLinkResponseURLs {
 		if !now.Before(response.ExpiresAt) {
-			delete(a.accountLinkResponses, key)
+			delete(a.accountLinkResponseURLs, key)
 		}
 	}
 	key := userThreadKey(channelID, threadID, userID)
-	a.accountLinkResponses[key] = accountLinkResponse{promptID, responseURL, now.Add(30 * time.Minute)}
+	a.accountLinkResponseURLs[key] = accountLinkResponse{promptID, responseURL, now.Add(30 * time.Minute)}
 }
 
 func (a *Adapter) confirmAccountLinkEphemeral(ctx context.Context, channelID, threadID, userID string, prompt accountLinkPrompt) {
@@ -395,8 +391,8 @@ func (a *Adapter) confirmAccountLinkEphemeral(ctx context.Context, channelID, th
 	}
 	key := userThreadKey(channelID, threadID, userID)
 	a.promptPresentationMu.Lock()
-	response := a.accountLinkResponses[key]
-	delete(a.accountLinkResponses, key)
+	response := a.accountLinkResponseURLs[key]
+	delete(a.accountLinkResponseURLs, key)
 	a.promptPresentationMu.Unlock()
 	if response.PromptID == prompt.PromptID && time.Now().Before(response.ExpiresAt) {
 		if err := respondURL(ctx, response.URL, threadID, signedInNotice); err == nil {

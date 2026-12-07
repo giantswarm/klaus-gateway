@@ -381,7 +381,7 @@ func (a *Adapter) handleDecisionOwnWordsClick(ctx context.Context, channel, ts, 
 	}
 	_, ok, signIn := a.humanToken(ctx, rv.Channel, "", clicker)
 	if signIn {
-		a.postSignIn(ctx, rv.Channel, "", clicker, false, signInForClick)
+		a.promptAccountLink(ctx, rv.Channel, "", clicker, false, signInForClick)
 	}
 	if !ok {
 		return
@@ -525,7 +525,7 @@ func (a *Adapter) decisionFor(ctx context.Context, id, user string) (store.Revie
 func (a *Adapter) answerDecision(ctx context.Context, rv store.Review, user string, ans decisionAnswer, trigger signInTrigger, accepted *muster.SignIn) {
 	token, ok, signIn := a.humanToken(ctx, rv.Channel, "", user)
 	if signIn {
-		a.postSignIn(ctx, rv.Channel, "", user, false, trigger)
+		a.promptAccountLink(ctx, rv.Channel, "", user, false, trigger)
 	}
 	if !ok || a.tellIfDecided(ctx, rv, user) {
 		return

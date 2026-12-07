@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,13 @@ import (
 // sequence.
 type fakeAgent struct {
 	mu sync.Mutex
+
+	// taskPages are the ListTasks pages, in order; listErr fails every
+	// listing.
+	taskPages [][]*a2apkg.Task
+	listErr   error
+	listed    []a2apkg.ListTasksRequest
+	listedAs  []string
 
 	events    []a2apkg.Event
 	streamErr error // yielded as the stream's first item
@@ -190,6 +198,32 @@ func (a *fakeAgent) CancelTask(ctx context.Context, taskID a2apkg.TaskID) (*a2ap
 	a.canceled = append(a.canceled, taskID)
 	a.canceledOn = append(a.canceledOn, pkga2a.AgentRefFromContext(ctx))
 	return &a2apkg.Task{ID: taskID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCanceled}}, nil
+}
+
+func (a *fakeAgent) ListTasks(ctx context.Context, req *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.listed = append(a.listed, *req)
+	a.listedAs = append(a.listedAs, pkga2a.ForwardedTokenFromContext(ctx))
+	if a.listErr != nil {
+		return nil, a.listErr
+	}
+	page := 0
+	if req.PageToken != "" {
+		page, _ = strconv.Atoi(req.PageToken)
+	}
+	if page >= len(a.taskPages) {
+		return &a2apkg.ListTasksResponse{}, nil
+	}
+	total := 0
+	for _, tasks := range a.taskPages {
+		total += len(tasks)
+	}
+	response := &a2apkg.ListTasksResponse{Tasks: a.taskPages[page], TotalSize: total}
+	if page+1 < len(a.taskPages) {
+		response.NextPageToken = strconv.Itoa(page + 1)
+	}
+	return response, nil
 }
 
 func (a *fakeAgent) StartSession(ctx context.Context, agentRef, requestID, name string, grant workspaces.Grant) (pkga2a.Session, error) {
@@ -1384,13 +1418,13 @@ func TestFacade_RecoverTurnDeliveryDeliversAFinishedTask(t *testing.T) {
 		ch, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
 		deltas := drain(t, ch)
-		var usages []channels.TurnUsage
+		var usages []channels.TokenUsage
 		for _, d := range deltas {
 			if d.Usage != nil {
 				usages = append(usages, *d.Usage)
 			}
 		}
-		require.ElementsMatch(t, []channels.TurnUsage{
+		require.ElementsMatch(t, []channels.TokenUsage{
 			{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
 			{InputTokens: 200, OutputTokens: 40, TotalTokens: 240},
 		}, usages)

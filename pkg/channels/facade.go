@@ -37,6 +37,9 @@ type AgentClient interface {
 	GetTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error)
 	// CancelTask requests cancellation and returns the task's updated state.
 	CancelTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Task, error)
+	// ListTasks lists the agent's tasks the caller may read, filtered and
+	// paged as req asks.
+	ListTasks(ctx context.Context, req *a2apkg.ListTasksRequest) (*a2apkg.ListTasksResponse, error)
 	// StartSession starts (idempotently per requestID) the session for a
 	// conversation with agentRef, named name, through agent-manager's
 	// start_session as the caller, and returns it once it is ready. An empty
@@ -1247,7 +1250,7 @@ func (m *eventMapper) deltas(event a2apkg.Event) []OutboundDelta {
 			deltas = textDeltaOf(m.artifacts.delta(ev))
 		}
 		deltas = append(deltas, toolActivityDeltas(ev.Artifact.Parts)...)
-		if usage := parseTurnUsage(ev.Artifact.Metadata); usage != nil {
+		if usage := parseTokenUsage(ev.Artifact.Metadata); usage != nil {
 			m.counted[ev.Artifact.ID] = true
 			deltas = append(deltas, OutboundDelta{Usage: usage})
 		}
@@ -1349,7 +1352,7 @@ func (m *eventMapper) taskUsageDeltas(task *a2apkg.Task) []OutboundDelta {
 		if artifact == nil || m.counted[artifact.ID] {
 			continue
 		}
-		if usage := parseTurnUsage(artifact.Metadata); usage != nil {
+		if usage := parseTokenUsage(artifact.Metadata); usage != nil {
 			m.counted[artifact.ID] = true
 			deltas = append(deltas, OutboundDelta{Usage: usage})
 		}

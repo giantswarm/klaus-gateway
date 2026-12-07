@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
 func TestToolLog_CapsEntriesAndCountsDropped(t *testing.T) {
@@ -389,13 +390,16 @@ func TestRouteInteraction_MessageActionTopLevelMessage(t *testing.T) {
 }
 
 // An empty or evicted log answers with honest guidance in the modal. A thread
-// this process has other traces of gets the "no longer kept" wording; an
-// unknown thread the generic guidance.
+// whose row binds a Session gets the "another replica" wording; an unknown
+// thread the generic guidance.
 func TestRouteInteraction_MessageActionEmptyLog(t *testing.T) {
 	a, srv := newInspectTestAdapter(t)
 
 	a.routeInteraction(t.Context(), inspectPayload("300.000", ""))
-	a.recordTurnUsage("400.000", "C1", channels.TurnUsage{TotalTokens: 1})
+	require.NoError(t, a.gw.UpdateThreadRecord(t.Context(), ChannelName, "C1", "400.000", func(entry *store.Entry, _ bool) bool {
+		entry.AgentInstanceID = "session-1"
+		return true
+	}))
 	a.routeInteraction(t.Context(), inspectPayload("400.000", ""))
 
 	views := srv.viewBodies()
@@ -403,7 +407,7 @@ func TestRouteInteraction_MessageActionEmptyLog(t *testing.T) {
 	first, _ := json.Marshal(views[0]["view"])
 	require.Contains(t, string(first), "No tool activity is kept")
 	second, _ := json.Marshal(views[1]["view"])
-	require.Contains(t, string(second), "no longer kept")
+	require.Contains(t, string(second), "keeps no tool log of those turns")
 	require.Empty(t, srv.ephemeralBodies())
 	require.Equal(t, int32(0), srv.posts.Load(), "nothing is ever posted to the thread itself")
 }

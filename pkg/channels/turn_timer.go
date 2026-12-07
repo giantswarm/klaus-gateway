@@ -100,7 +100,7 @@ type TurnTimer struct {
 	toolCalls int
 	chars     int
 	retries   int
-	usage     TurnUsage
+	usage     TokenUsage
 }
 
 // newTurnTimer starts a timeline at start (the moment the channel received
@@ -195,7 +195,7 @@ func (t *TurnTimer) AddChars(n int) {
 }
 
 // AddUsage adds the token usage one LLM call of the turn reported.
-func (t *TurnTimer) AddUsage(u TurnUsage) {
+func (t *TurnTimer) AddUsage(u TokenUsage) {
 	if t == nil {
 		return
 	}
@@ -208,9 +208,9 @@ func (t *TurnTimer) AddUsage(u TurnUsage) {
 
 // Usage is the token usage the turn's LLM calls reported so far; zero when
 // the runtime reports none.
-func (t *TurnTimer) Usage() TurnUsage {
+func (t *TurnTimer) Usage() TokenUsage {
 	if t == nil {
-		return TurnUsage{}
+		return TokenUsage{}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()

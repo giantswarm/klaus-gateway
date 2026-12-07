@@ -382,9 +382,23 @@ func (a *Adapter) handleCommand(ctx context.Context, cmd *command, slackUser, sl
 		if !permittedOnly() {
 			return true
 		}
-		// The model line is read from the kagent controller as the caller: the
-		// controller serves nothing to the gateway's own identity.
-		reply(a.usageReport(a.withCallerToken(ctx, slackUser), threadID, slackChannel))
+		// The usage and the model line are read from the kagent controller as
+		// the caller: the controller serves nothing to the gateway's own
+		// identity.
+		if a.OBO != nil {
+			token, err := a.OBO.TokenFor(ctx, slackUser)
+			switch {
+			case errors.Is(err, musterlink.ErrNotLinked):
+				ephemeralReply(usageSignInNotice)
+				return true
+			case err != nil:
+				a.Logger.Warn("slack: usage token lookup failed", "user", slackUser, "error", err)
+				ephemeralReply(tokenErrorNotice)
+				return true
+			}
+			ctx = pkga2a.WithForwardedToken(ctx, token)
+		}
+		reply(a.usageReport(ctx, slackUser, threadID, slackChannel))
 		return true
 	}
 
@@ -413,7 +427,7 @@ func (a *Adapter) handleLoginCommand(ctx context.Context, slackUser, slackChanne
 		if errors.Is(err, musterlink.ErrRefreshFailed) {
 			a.Logger.Warn("slack: login probe could not refresh, prompting sign-in", "user", slackUser, "error", err)
 			reply(loginRefreshFailedNotice)
-			a.postSignInCard(ctx, slackChannel, threadID, slackUser, false, signInForLogin)
+			a.postAccountLinkPrompt(ctx, slackChannel, threadID, slackUser, false, signInForLogin, false)
 			return true
 		}
 		if !errors.Is(err, musterlink.ErrNotLinked) {
@@ -422,7 +436,7 @@ func (a *Adapter) handleLoginCommand(ctx context.Context, slackUser, slackChanne
 			return true
 		}
 		// Explicit request: post the sign-in prompt without the nudge throttle.
-		a.postSignIn(ctx, slackChannel, threadID, slackUser, false, signInForLogin)
+		a.promptAccountLink(ctx, slackChannel, threadID, slackUser, false, signInForLogin)
 		return true
 	}
 	if email := a.linkedEmail(slackUser); email != "" {

@@ -99,18 +99,16 @@ func TestThreadIdentity_PromptAnchorsAndSessionConnectsAreIndependent(t *testing
 	require.Equal(t, "C2", second.Channel)
 }
 
-func TestThreadIdentity_UsageTitlesAndToolLogsAreIndependent(t *testing.T) {
+func TestThreadIdentity_TitlesAndToolLogsAreIndependent(t *testing.T) {
 	adapter := &Adapter{}
 	const thread = "100.000"
-	for index, channel := range []string{"C1", "C2"} {
-		adapter.recordTurnUsage(thread, channel, channels.TurnUsage{TotalTokens: index + 1})
-		adapter.storeSessionTitle(channel, thread, "title-"+channel)
+	for _, channel := range []string{"C1", "C2"} {
+		adapter.storeAgentSessionTitle(channel, thread, "title-"+channel)
 		require.Equal(t, 1, adapter.beginToolLogTurn(channel, thread))
 		adapter.appendToolLog(channel, thread, toolLogEntry{name: channel, turn: 1})
 	}
-	for index, channel := range []string{"C1", "C2"} {
-		require.Equal(t, index+1, adapter.threadUsage[slackThreadKey(channel, thread)].value.session.TotalTokens)
-		require.Equal(t, "title-"+channel, adapter.takeSessionTitle(channel, thread))
+	for _, channel := range []string{"C1", "C2"} {
+		require.Equal(t, "title-"+channel, adapter.takeAgentSessionTitle(channel, thread))
 		entries, _ := adapter.toolLogSnapshot(channel, thread)
 		require.Len(t, entries, 1)
 		require.Equal(t, channel, entries[0].name)

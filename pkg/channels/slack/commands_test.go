@@ -398,6 +398,29 @@ func TestHandleCommand_LoginStoreDownRepliesTransientNotice(t *testing.T) {
 	require.NotContains(t, srv.ephemeralTexts[0], "*Sign in to Giant Swarm*")
 }
 
+// usage reads the Session as the person asking: without a working link it
+// tells them, and only them, what to do instead of blaming the controller.
+func TestHandleCommand_UsageWithoutSignIn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		obo  OBOTokenSource
+		want string
+	}{
+		"not linked":      {deadLinkOBO{}, usageSignInNotice},
+		"link store down": {storeDownOBO{}, tokenErrorNotice},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, srv := newTestAdapter(t)
+			a.OBO = tc.obo
+
+			require.True(t, a.handleCommand(t.Context(), &command{Name: "usage"}, "U1", "C1", "T1"))
+			require.Equal(t, int32(0), srv.posts.Load(), "sign-in state is caller-only information")
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			require.Equal(t, []string{tc.want}, srv.ephemeralTexts)
+		})
+	}
+}
+
 // refreshFailedOBO is a linked identity whose stored refresh token muster's
 // token endpoint will not renew (a 503, say): retrying gives the same answer.
 type refreshFailedOBO struct {

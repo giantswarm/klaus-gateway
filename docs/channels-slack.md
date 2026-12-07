@@ -34,8 +34,7 @@ DMs and channels are two independent surfaces, gated separately:
 For an **Agent-type Slack app** the DM surface *is* the assistant pane: Slack
 replaces the top-level DM composer, so every user message arrives threaded
 (`thread_ts` is always set) and plain top-level DMs do not occur. The
-per-message-thread DM path (and the channel `usage` fallback that goes with it)
-applies only to non-Agent deployments.
+per-message-thread DM path applies only to non-Agent deployments.
 
 While a turn runs, the thread carries Slack's **native working indicator**. It
 is driven by the agent session's lifecycle status
@@ -1088,6 +1087,18 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
   The gateway's own notes (a stop, a failure, a refusal, a busy thread) are one short context
   line in Slack's small muted text, written in the third person without emoji: they name what
   happened and the one thing to do next, apart from the agent's answer.
+- **`usage` reads the thread's Session from the controller.** It lists the Session's tasks
+  with A2A `ListTasks` (the Session as `contextId`, with artifacts), as the person asking, and
+  sums the `kagent.dev/a2a/usage` their artifacts record: **Last turn** is the most recently
+  updated task that records usage, **Session** every task. It reads up to 20 pages of 100
+  tasks. A Session with more shows its total as a lower bound, with how many of its tasks
+  were read, and no last turn: A2A lists the most recently updated tasks first (§3.1.4) but
+  kagent lists the oldest first (kagent-dev/kagent#3789), so the unread tasks may hold it. The
+  gateway keeps no usage of its own, so every replica answers the same and a restart loses
+  nothing. A message in a thread with no Session, a top-level DM message among them, is told
+  which thread the command reads. Someone with no account link is told, ephemerally, to
+  `login`; someone the controller refuses the Session to is told so. A controller that does
+  not answer gets a try-again note.
 - **Every command is a plain word.** `usage`, `help`, `mute`, `agents`, `login` and `logout` are read
   from a
   message that is that word alone, in any case and with trailing punctuation (`Login.`), so they
@@ -1134,8 +1145,11 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
   call id; one the stream gave no id closes the oldest running call of the tool it names (for a
   `call_tool` result, the tool muster reports it dispatched; one that names none closes the
   oldest call muster ran). The log
-  is in-memory and bounded: the last 100 calls per thread, kept for up to 24 hours and not
-  surviving a gateway restart; a log of many short turns shows its most recent calls, as
+  is in-memory and bounded: the last 100 calls per thread, kept for up to 24 hours by the
+  replica that ran the turn and not surviving its restart. On several replicas the shortcut
+  shows the turns the replica that answers it ran; when the thread's row binds a Session but
+  that replica holds no log, the modal says the log is with the replica that ran those turns.
+  A log of many short turns shows its most recent calls, as
   many as a modal's 100 blocks hold, and says how many it leaves out. When nothing is
   retained the modal says so. Should Slack refuse the modal (its `trigger_id` lives 3
   seconds), the log goes out as ephemeral messages in the thread instead, every call with its

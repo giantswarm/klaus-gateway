@@ -63,6 +63,10 @@ type Gateway interface {
 	// AcknowledgeDelivery clears the matching record after the adapter settles
 	// delivery: rendering, persisted prompt handoff, cancellation, or permanent refusal.
 	AcknowledgeDelivery(ctx context.Context, msg InboundMessage, taskID string) error
+	// SessionUsage reads the token usage of msg's thread's Session from the
+	// controller, as msg's caller; false when the thread has no Session or
+	// none of its tasks records usage.
+	SessionUsage(ctx context.Context, msg InboundMessage) (SessionUsage, bool, error)
 
 	// ReconcileBinding compares msg's thread's binding with the controller,
 	// clears it when the controller no longer has its Session, and reports
@@ -225,12 +229,12 @@ const (
 	DeltaNarration                     // interim prose the agent wrote before firing its tool calls
 )
 
-// TurnUsage holds the token counts reported for a turn, in provider-neutral
+// TokenUsage holds token counts (one LLM call's, a turn's or a Session's), in provider-neutral
 // terms aligned with the OpenTelemetry GenAI semantic conventions
 // (gen_ai.usage.input_tokens / gen_ai.usage.output_tokens). Each producer maps
 // its own vocabulary in (kagent/genai candidatesTokenCount, OpenAI
 // completion_tokens, ...). Any field the provider does not report stays zero.
-type TurnUsage struct {
+type TokenUsage struct {
 	InputTokens  int // gen_ai.usage.input_tokens
 	OutputTokens int // gen_ai.usage.output_tokens
 	TotalTokens  int // provider-reported total; no OTel semconv key (usually input+output)
@@ -276,7 +280,7 @@ type OutboundDelta struct {
 	Prompt *HitlPrompt
 	// Usage is set on a usage-only delta, one for each LLM call whose artifact
 	// carries usage; nil otherwise.
-	Usage *TurnUsage
+	Usage *TokenUsage
 	// Tool is populated on DeltaToolActivity deltas with the tool call or result;
 	// nil otherwise.
 	Tool *ToolActivity

@@ -14,7 +14,7 @@ func TestAccountLinkRecoveryFromStoredPrompt(t *testing.T) {
 	first.APIBase, second.APIBase = server.URL, server.URL
 	first.OBO = deadLinkOBO{}
 	second.OBO = linkedOBO{user: "U1", token: "human-token"}
-	first.postSignIn(t.Context(), "D1", "T1", "U1", false, signInForMessage)
+	first.promptAccountLink(t.Context(), "D1", "T1", "U1", false, signInForMessage)
 	require.NoError(t, first.Stop(context.WithoutCancel(t.Context())))
 	second.OnUserLinked(t.Context(), "U1", "")
 	require.Eventually(t, func() bool {

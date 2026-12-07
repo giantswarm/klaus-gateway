@@ -121,11 +121,7 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// aborted consumer releases the producer goroutine. The branding client is
 	// resolved under the turn's forwarded identity: the roster it reads is
 	// served by the kagent controller as the person, never as the gateway.
-	var carried channels.TurnUsage
-	if task != nil {
-		carried = task.Usage
-	}
-	return a.streamResponse(ctx, a.agentClient(pkga2a.WithForwardedToken(ctx, msg.BearerToken), msg.AgentRef), deltas, msg, slackUser, slackChannel, msg.ThreadID, triggerTS, initiator, carried, store.DeliveryProgress{}, approvedCalls(task, msg.Decision))
+	return a.streamResponse(ctx, a.agentClient(pkga2a.WithForwardedToken(ctx, msg.BearerToken), msg.AgentRef), deltas, msg, slackUser, slackChannel, msg.ThreadID, triggerTS, initiator, store.DeliveryProgress{}, approvedCalls(task, msg.Decision))
 }
 
 // approvedCalls returns the tool calls a decision approves, which run in the

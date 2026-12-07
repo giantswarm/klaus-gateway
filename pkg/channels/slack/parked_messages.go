@@ -146,7 +146,7 @@ func (a *Adapter) parkUntilLinked(ctx context.Context, msg channels.InboundMessa
 	if isBareAuthUtterance(msg.Text) {
 		trigger = signInForLogin
 	}
-	a.maybePostSignIn(ctx, slackChannel, msg.ThreadID, slackUser, trigger)
+	a.promptAccountLinkUnlessCurrent(ctx, slackChannel, msg.ThreadID, slackUser, trigger)
 	return errInputMoved
 }
 

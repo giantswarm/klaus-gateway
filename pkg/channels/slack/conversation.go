@@ -138,7 +138,7 @@ func (a *Adapter) relayConversationReply(ctx context.Context, rv store.Review, i
 	}
 	token, ok, signIn := a.humanToken(ctx, rv.Channel, rv.TS, inner.User)
 	if signIn {
-		a.postSignIn(ctx, rv.Channel, rv.TS, inner.User, false, signInForReply)
+		a.promptAccountLink(ctx, rv.Channel, rv.TS, inner.User, false, signInForReply)
 	}
 	if !ok {
 		return

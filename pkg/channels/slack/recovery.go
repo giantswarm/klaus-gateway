@@ -263,7 +263,7 @@ func (a *Adapter) deliverRecordedTurn(ctx context.Context, turn channels.TurnDel
 		"record", "turn_resume", "agent", msg.AgentRef, "slack_user", slackUser,
 		"channel_id", msg.ChannelID, "thread_id", threadID, "task_id", turn.TaskID,
 		"delivered_text_len", turn.DeliveryProgress.TextLen)
-	err = a.streamResponse(ctx, client, deltas, msg, slackUser, slackChannel, threadID, triggerTS, initiator, channels.TurnUsage{}, turn.DeliveryProgress, nil)
+	err = a.streamResponse(ctx, client, deltas, msg, slackUser, slackChannel, threadID, triggerTS, initiator, turn.DeliveryProgress, nil)
 	if channels.PreserveDeliveryRecord(ctx) {
 		return recoverRetry
 	}
