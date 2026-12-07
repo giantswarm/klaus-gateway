@@ -519,5 +519,5 @@ func TestSessionConnect_StillAskedAfterDonePromptsAgainWithoutReplay(t *testing.
 	require.Eventually(t, func() bool { return accepter.count() == 2 }, flowWait, 20*time.Millisecond)
 	accepter.mu.Lock()
 	defer accepter.mu.Unlock()
-	require.Same(t, again, accepter.accepted[1], "the new prompt answers the elicitation muster still asks")
+	require.Equal(t, again, accepter.accepted[1], "the new prompt answers the elicitation muster still asks")
 }

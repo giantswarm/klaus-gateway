@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"time"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
@@ -59,32 +58,7 @@ type connectorCompletion struct {
 	// elicitationID is the elicitation's id, which muster appends to the
 	// return after an approval; empty when it gave none.
 	elicitationID string
-	// returnKey is the random value the prompt's link carries in the
-	// gateway's return (promptLink); "" when the link got no return, and the
-	// prompt then continues on Done alone.
-	returnKey string
-	consented bool
-}
-
-// mintConnectorCompletion stores fresh completion state for a Connect prompt
-// and returns its opaque ID, which the prompt's link button carries as its
-// value.
-func (a *Adapter) mintConnectorCompletion(entry connectorCompletion) string {
-	stateID := randomToken()
-	entry.consented = false
-	if entry.elicitationID == "" && entry.signIn != nil {
-		entry.elicitationID = entry.signIn.ElicitationID
-	}
-
-	now := time.Now()
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	if a.connectorCompletions == nil {
-		a.connectorCompletions = make(map[string]ttlEntry[connectorCompletion])
-	}
-	sweepExpired(a.connectorCompletions, now)
-	a.connectorCompletions[stateID] = ttlEntry[connectorCompletion]{value: entry, expires: now.Add(connectorCompletionTTL)}
-	return stateID
+	consented     bool
 }
 
 // randomToken is 128 random bits, URL-safe.
@@ -95,44 +69,12 @@ func randomToken() string {
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-// dropConnectorCompletions marks the completion states named answered, so
-// the buttons that carry them continue nothing and say the prompt was
-// answered until the states expire.
-func (a *Adapter) dropConnectorCompletions(stateIDs []string) {
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	for _, id := range stateIDs {
-		if stored, ok := a.connectorCompletions[id]; ok {
-			stored.value.consented = true
-			a.connectorCompletions[id] = stored
-		}
-	}
-}
-
-// deadPromptNotice is what a Done or Not now of slackUser's that continued
-// nothing tells them: "" for a prompt that is not theirs, which they cannot
-// see anyway.
-func (a *Adapter) deadPromptNotice(slackUser, stateID string) string {
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	stored, found := a.connectorCompletions[stateID]
-	switch {
-	case !found || time.Now().After(stored.expires):
-		return promptGoneNotice
-	case stored.value.slackUser != slackUser:
-		return ""
-	case stored.value.consented:
-		return promptAlreadyContinuedNotice
-	}
-	return promptGoneNotice
-}
-
 // tellDeadPrompt answers a Done or Not now click that continued nothing with
 // why: an ephemeral prompt is rewritten to the notice through the click's
 // response_url, any other prompt (a card, a real message) gets it as an
 // ephemeral note under it, the card left alone.
 func (a *Adapter) tellDeadPrompt(ctx context.Context, click promptClick) {
-	notice := a.deadPromptNotice(click.slackUser, click.stateID)
+	notice := a.deadPromptNotice(ctx, click.slackUser, click.stateID)
 	if notice == "" || click.responseURL == "" {
 		return
 	}
@@ -167,28 +109,12 @@ func (c promptClick) continuationURL() string {
 	return c.responseURL
 }
 
-// takeConnectorAnswer records slackUser's answer to stateID's link, their
-// consent or their decline. ok is true only for the first click of the person
-// the prompt is for, on a state that is still alive.
-func (a *Adapter) takeConnectorAnswer(slackUser, stateID string) (connectorCompletion, bool) {
-	now := time.Now()
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	stored, found := a.connectorCompletions[stateID]
-	if !found || now.After(stored.expires) || stored.value.slackUser != slackUser || stored.value.consented {
-		return connectorCompletion{}, false
-	}
-	stored.value.consented = true
-	a.connectorCompletions[stateID] = stored
-	return stored.value, true
-}
-
 // handleConnectorDecline is a click on a Connect prompt's Not now: the person
 // will not open the link. The first click of the person the prompt is for
 // declines the elicitation to muster and drops what the prompt holds; any
 // other continues nothing and says why (tellDeadPrompt).
 func (a *Adapter) handleConnectorDecline(ctx context.Context, click promptClick) {
-	entry, ok := a.takeConnectorAnswer(click.slackUser, click.stateID)
+	entry, ok := a.takeConnectorAnswer(ctx, click.slackUser, click.stateID)
 	if !ok {
 		a.tellDeadPrompt(ctx, click)
 		return

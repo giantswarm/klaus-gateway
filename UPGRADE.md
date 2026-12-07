@@ -9,6 +9,21 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next - URL elicitation prompts continue on any process
+
+A URL elicitation prompt (a sign-in or an approval at muster's link, before a Session starts, on
+a paused task, a team review, a decision or a conversation reply) now keeps what its *Done*,
+*Not now* or muster's return continues in the routing store instead of process memory, for its
+30 minutes. On `valkey` each prompt adds a key under `klaus-gateway:prompt:` (the routing prefix
+with `route:` swapped for `prompt:`); the Valkey user needs the commands it has on
+`klaus-gateway:dedup:` (`GET`, `EVAL`, and `SET` and `DEL` from the update script) on those keys. On `bolt` the prompts go into a new `prompts` bucket. The
+record keeps the SHA-256 of the prompt link's return key, never the key.
+
+The return link's `prompt` parameter now carries the prompt's id and its key. A prompt posted
+by an older gateway continues nothing after the upgrade: its *Done* says the prompt can no
+longer continue and the person asks again. The chart still runs the Slack adapter as one
+replica.
+
 ## 4.22.2 - account-link prompt recovery
 
 Ordinary account-link cards and thread notices now persist in the routing row and retry

@@ -87,6 +87,57 @@ type SignIn struct {
 	idempotent bool
 }
 
+// signInJSON is SignIn as MarshalJSON writes it.
+type signInJSON struct {
+	Message       string         `json:"message,omitempty"`
+	URL           string         `json:"url"`
+	ElicitationID string         `json:"elicitation_id,omitempty"`
+	Tool          string         `json:"tool"`
+	Args          map[string]any `json:"args,omitempty"`
+	InputKey      string         `json:"input_key,omitempty"`
+	RequestState  string         `json:"request_state,omitempty"`
+	Required      bool           `json:"required,omitempty"`
+	Idempotent    bool           `json:"idempotent,omitempty"`
+}
+
+// MarshalJSON encodes the sign-in with the call it answers, so a process that
+// decodes it can Accept or Decline it as the one that got it would. muster's
+// request state and the call's arguments are kept as muster and the caller
+// gave them.
+func (s SignIn) MarshalJSON() ([]byte, error) {
+	return json.Marshal(signInJSON{
+		Message:       s.Message,
+		URL:           s.URL,
+		ElicitationID: s.ElicitationID,
+		Tool:          s.tool,
+		Args:          s.args,
+		InputKey:      s.inputKey,
+		RequestState:  s.requestState,
+		Required:      s.required,
+		Idempotent:    s.idempotent,
+	})
+}
+
+// UnmarshalJSON decodes what MarshalJSON wrote.
+func (s *SignIn) UnmarshalJSON(data []byte) error {
+	var v signInJSON
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*s = SignIn{
+		Message:       v.Message,
+		URL:           v.URL,
+		ElicitationID: v.ElicitationID,
+		tool:          v.Tool,
+		args:          v.Args,
+		inputKey:      v.InputKey,
+		requestState:  v.RequestState,
+		required:      v.Required,
+		idempotent:    v.Idempotent,
+	}
+	return nil
+}
+
 // ErrUnusableSignIn is a sign-in muster asked for that the gateway will not
 // show: not one URL mode elicitation, or a link that is not https (http only
 // on a loopback host) or that carries credentials.

@@ -21,6 +21,7 @@ type Store struct {
 	data    map[string]store.Entry
 	reviews map[string]store.Review
 	dedup   map[string]store.DedupRecord
+	prompts map[string]store.PromptRecord
 	now     func() time.Time
 
 	evictOnce sync.Once
@@ -34,6 +35,7 @@ func New() *Store {
 		data:      make(map[string]store.Entry),
 		reviews:   make(map[string]store.Review),
 		dedup:     make(map[string]store.DedupRecord),
+		prompts:   make(map[string]store.PromptRecord),
 		now:       time.Now,
 		stopEvict: make(chan struct{}),
 		evictDone: make(chan struct{}),
@@ -140,25 +142,43 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 
 // UpdateDedup atomically updates a delivery record, deleting expired records.
 func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	updateExpiring(s, s.dedup, key, mutate)
+	return nil
+}
+
+// UpdatePrompt atomically updates a prompt record, deleting expired records.
+func (s *Store) UpdatePrompt(_ context.Context, id string, mutate func(p *store.PromptRecord, found bool) bool) error {
+	updateExpiring(s, s.prompts, id, mutate)
+	return nil
+}
+
+// expiring is a record that ends at a time of its own.
+type expiring interface {
+	Expired(now time.Time) bool
+}
+
+// updateExpiring is UpdateDedup and UpdatePrompt on records, one of the
+// store's maps of records that expire.
+func updateExpiring[R expiring](s *Store, records map[string]R, key string, mutate func(r *R, found bool) bool) {
 	s.mu.Lock()
 	now := s.now()
-	a, found := s.dedup[key]
-	if found && a.Expired(now) {
-		a, found = store.DedupRecord{}, false
+	r, found := records[key]
+	if found && r.Expired(now) {
+		var zero R
+		r, found = zero, false
 	}
-	changed := mutate(&a, found)
+	changed := mutate(&r, found)
 	if changed {
-		if a.Expired(now) {
-			delete(s.dedup, key)
+		if r.Expired(now) {
+			delete(records, key)
 		} else {
-			s.dedup[key] = a
+			records[key] = r
 		}
 	}
 	s.mu.Unlock()
 	if changed {
 		s.evictOnce.Do(s.startEvict)
 	}
-	return nil
 }
 
 // Close stops the eviction goroutine and releases resources.
@@ -208,9 +228,14 @@ func (s *Store) evict() {
 			delete(s.reviews, id)
 		}
 	}
-	for key, a := range s.dedup {
-		if a.Expired(now) {
-			delete(s.dedup, key)
+	evictExpired(s.dedup, now)
+	evictExpired(s.prompts, now)
+}
+
+func evictExpired[R expiring](records map[string]R, now time.Time) {
+	for key, r := range records {
+		if r.Expired(now) {
+			delete(records, key)
 		}
 	}
 }

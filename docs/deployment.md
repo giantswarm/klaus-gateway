@@ -170,10 +170,11 @@ expires server-side. Team reviews sit next to them under `klaus-gateway:review:`
 (the seven days as the key's expiry; the prefix follows `keyPrefix`, `route:` swapped for
 `review:`), and their updates are a compare-and-set, so replicas sharing the server cannot both
 approve one review. A thread's row is updated the same way, so two processes writing one row
-keep each other's fields. The gateway needs no volume and no API-server access. A thread's
-turn and its prompts are still held inside the one process that runs the Slack adapter, so with
-`slack.enabled` the chart keeps `replicaCount` at 1 and rolls the pod with the `Recreate`
-strategy. The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`,
+keep each other's fields. A URL elicitation prompt (a sign-in or an approval at muster's link)
+keeps what its *Done*, *Not now* or muster's return continues under `klaus-gateway:prompt:` +
+the prompt's id for 30 minutes, so any process continues it, once. The gateway needs no volume
+and no API-server access. Until the chart lifts its replica limit, with `slack.enabled` it keeps
+`replicaCount` at 1 and rolls the pod with the `Recreate` strategy. The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`,
 password under `valkey-password` in the platform Secret), which the gateway can share:
 
 ```yaml

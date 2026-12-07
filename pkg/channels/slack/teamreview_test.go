@@ -972,10 +972,10 @@ func TestTeamReview_DecisionSurvivesRestart(t *testing.T) {
 	}
 }
 
-// The completion state behind a review's Connect button is the process's
-// alone (it lives minutes); the review is not. After a restart the click on
-// the link continues nothing, and a click on Approve approves: the person
-// signed in meanwhile.
+// On an adapter given no prompt store, the completion state behind a
+// review's Connect button is the process's alone (it lives minutes); the
+// review is not. After a restart the click on the link continues nothing, and
+// a click on Approve approves: the person signed in meanwhile.
 func TestTeamReview_ConsentGoneAfterRestartClickApproves(t *testing.T) {
 	reviews := reviewStores(t)["valkey"]
 	tools := &recordingTools{results: []muster.Result{
@@ -1008,6 +1008,40 @@ func TestTeamReview_ConsentGoneAfterRestartClickApproves(t *testing.T) {
 	clickApprove(t, srv2, "U1", receipt.ID, receipt.TS)
 	waitFor(t, "the click approves on the new process", func() bool { return updatedWith(fake, receipt.TS, "Approved", "<@U1>") })
 	require.Len(t, tools.recorded(), 2)
+}
+
+// With the prompts in the shared store, Done on another process continues the
+// prompt the first one posted: the decision is submitted as the person.
+func TestTeamReview_DoneContinuesOnAnotherProcess(t *testing.T) {
+	shared := reviewStores(t)["valkey"]
+	tools := &recordingTools{results: []muster.Result{
+		reviewSignIn(),
+		{Text: "review submitted"},
+	}}
+	fake := newFakeSlackAPI()
+	apiURL := fake.server(t).URL
+	withShared := func(a *slackadapter.Adapter) { a.Reviews, a.Prompts = shared, shared }
+
+	a1, srv1 := teamReviewAdapter(t, apiURL, tools, withShared)
+	receipt, err := a1.PostTeamReview(context.Background(), archiveReview())
+	require.NoError(t, err)
+	clickApprove(t, srv1, "U1", receipt.ID, receipt.TS)
+	var stateID string
+	waitFor(t, "a Connect prompt is posted", func() bool {
+		var ok bool
+		_, stateID, ok = connectButton(fake)
+		return ok
+	})
+	restart(t, a1, srv1)
+
+	_, srv2 := teamReviewAdapter(t, apiURL, tools, withShared)
+	sendClick(t, srv2, "elicitation_done", stateID, "", true)
+	waitFor(t, "Done on the new process approves", func() bool { return updatedWith(fake, receipt.TS, "Approved", "<@U1>") })
+	require.Len(t, tools.recorded(), 2, "the sign-in's accept submitted the decision once")
+
+	sendClick(t, srv2, "elicitation_done", stateID, "", true)
+	time.Sleep(50 * time.Millisecond)
+	require.Len(t, tools.recorded(), 2, "a second Done submits nothing")
 }
 
 // A store that does not answer is not "expired": the clicker is told to try

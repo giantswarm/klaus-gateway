@@ -1,54 +1,156 @@
 package slack
 
 import (
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 
+	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
+
+// promptAdapter is an adapter whose prompts live in prompts, with muster's
+// return configured.
+func promptAdapter(prompts store.PromptStore) *Adapter {
+	return &Adapter{
+		Logger:               slog.New(slog.DiscardHandler),
+		MusterURL:            "https://muster.example",
+		ElicitationReturnURL: "https://gw.example" + ElicitationReturnPath,
+		Prompts:              prompts,
+	}
+}
+
+// returnValue is the prompt value the gateway's return on link carries.
+func returnValue(t *testing.T, link string) string {
+	t.Helper()
+	u, err := url.Parse(link)
+	require.NoError(t, err)
+	back, err := url.Parse(u.Query().Get(muster.ReturnLinkParam))
+	require.NoError(t, err)
+	return back.Query().Get(returnPromptParam)
+}
+
+func mint(t *testing.T, a *Adapter, entry connectorCompletion, link string) (stateID, shown string) {
+	t.Helper()
+	stateID, shown, err := a.mintPrompt(t.Context(), entry, link)
+	require.NoError(t, err)
+	return stateID, shown
+}
 
 // The first click of the person a prompt is for is their consent; another
 // person's click, a second click, an unknown or an expired state continue
 // nothing.
 func TestConnectorConsent_FirstClickOfThePersonOnly(t *testing.T) {
-	a := &Adapter{}
-	stateID := a.mintConnectorCompletion(connectorCompletion{slackUser: "U1", channel: "C1", threadTS: "1.0", review: "rv-1"})
+	ctx := t.Context()
+	a := promptAdapter(memory.New())
+	stateID, _ := mint(t, a, connectorCompletion{slackUser: "U1", channel: "C1", threadTS: "1.0", review: "rv-1"}, "https://muster.example/s")
 
-	_, ok := a.takeConnectorAnswer("U2", stateID)
+	_, ok := a.takeConnectorAnswer(ctx, "U2", stateID)
 	require.False(t, ok, "another person's click is not the consent")
 
-	entry, ok := a.takeConnectorAnswer("U1", stateID)
+	entry, ok := a.takeConnectorAnswer(ctx, "U1", stateID)
 	require.True(t, ok)
 	require.Equal(t, "rv-1", entry.review)
 
-	_, ok = a.takeConnectorAnswer("U1", stateID)
+	_, ok = a.takeConnectorAnswer(ctx, "U1", stateID)
 	require.False(t, ok, "a second click only opens the link again")
 
-	_, ok = a.takeConnectorAnswer("U1", "unknown")
+	_, ok = a.takeConnectorAnswer(ctx, "U1", "unknown")
 	require.False(t, ok)
 
-	expired := a.mintConnectorCompletion(connectorCompletion{slackUser: "U1"})
-	a.connectorCompletionsMu.Lock()
-	stored := a.connectorCompletions[expired]
-	stored.expires = time.Now().Add(-time.Second)
-	a.connectorCompletions[expired] = stored
-	a.connectorCompletionsMu.Unlock()
-	_, ok = a.takeConnectorAnswer("U1", expired)
+	expired, _ := mint(t, a, connectorCompletion{slackUser: "U1"}, "https://muster.example/s")
+	require.NoError(t, a.prompts().UpdatePrompt(ctx, expired, func(p *store.PromptRecord, _ bool) bool {
+		p.ExpiresAt = time.Now().Add(-time.Second)
+		return true
+	}))
+	_, ok = a.takeConnectorAnswer(ctx, "U1", expired)
 	require.False(t, ok, "an expired state continues nothing")
 }
 
 func TestConnectorConsent_DroppedStateContinuesNothing(t *testing.T) {
-	a := &Adapter{}
-	stateID := a.mintConnectorCompletion(connectorCompletion{slackUser: "U1"})
-	a.dropConnectorCompletions([]string{stateID})
-	_, ok := a.takeConnectorAnswer("U1", stateID)
+	a := promptAdapter(memory.New())
+	stateID, _ := mint(t, a, connectorCompletion{slackUser: "U1"}, "https://muster.example/s")
+	a.dropConnectorCompletions(t.Context(), []string{stateID})
+	_, ok := a.takeConnectorAnswer(t.Context(), "U1", stateID)
 	require.False(t, ok)
+	require.Equal(t, promptAlreadyContinuedNotice, a.deadPromptNotice(t.Context(), "U1", stateID))
+}
+
+// The record keeps the return key's hash, never the key.
+func TestMintPrompt_StoresOnlyTheReturnKeysHash(t *testing.T) {
+	prompts := memory.New()
+	a := promptAdapter(prompts)
+	stateID, link := mint(t, a, connectorCompletion{slackUser: "U1", channel: "C1"}, "https://muster.example/s")
+	id, key, found := strings.Cut(returnValue(t, link), returnValueSeparator)
+	require.True(t, found)
+	require.Equal(t, stateID, id)
+	require.NoError(t, prompts.UpdatePrompt(t.Context(), stateID, func(p *store.PromptRecord, ok bool) bool {
+		require.True(t, ok)
+		require.Equal(t, returnKeySum(key), p.ReturnKeySHA256)
+		require.NotContains(t, string(p.Continuation), key)
+		return false
+	}))
+}
+
+// A prompt posted by one replica continues on another sharing the store, by
+// Done or by muster's return, with everything it holds; of two answers on
+// two replicas one counts and the other is told the prompt was answered.
+func TestConnectorConsent_ContinuesOnAnotherReplica(t *testing.T) {
+	signIn := &muster.SignIn{}
+	require.NoError(t, json.Unmarshal([]byte(`{"url":"https://muster.example/s","elicitation_id":"e1","tool":"x_agent-manager_start_session","args":{"requestId":"r1"},"input_key":"k","request_state":"rs"}`), signIn))
+	held := heldMessageOf(channels.InboundMessage{Channel: ChannelName, ChannelID: "C1", ThreadID: "1.0", SenderID: "U1", Text: "hello"}, "C1", time.Now().UTC().Truncate(time.Second))
+	posted := connectorCompletion{
+		slackUser: "U1", channel: "C1", threadTS: "1.0", signIn: signIn, held: &held,
+		answer:   &decisionAnswer{choice: 2, text: "why"},
+		decision: teamReviewDecision{deny: true, reason: "no"},
+		reply:    conversationReply{channel: "C9", ts: "9.9"},
+	}
+	want := posted
+	want.elicitationID = "e1"
+
+	stores := map[string]func(t *testing.T) (store.PromptStore, store.PromptStore){
+		"memory": func(*testing.T) (store.PromptStore, store.PromptStore) {
+			shared := memory.New()
+			return shared, shared
+		},
+		"valkey": func(t *testing.T) (store.PromptStore, store.PromptStore) {
+			server := miniredis.RunT(t)
+			return newValkeyStore(t, server.Addr()), newValkeyStore(t, server.Addr())
+		},
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			first, second := open(t)
+			a, b := promptAdapter(first), promptAdapter(second)
+
+			done, _ := mint(t, a, posted, "https://muster.example/s")
+			entry, ok := b.takeConnectorAnswer(ctx, "U1", done)
+			require.True(t, ok, "Done on the other replica continues the prompt")
+			entry.consented = false
+			require.Equal(t, want, entry)
+			_, ok = a.takeConnectorAnswer(ctx, "U1", done)
+			require.False(t, ok)
+			require.Equal(t, promptAlreadyContinuedNotice, a.deadPromptNotice(ctx, "U1", done))
+
+			_, link := mint(t, a, posted, "https://muster.example/s")
+			entry, ok = b.takeElicitationReturn(ctx, returnValue(t, link), "e1")
+			require.True(t, ok, "muster's return to the other replica continues the prompt")
+			require.Equal(t, "U1", entry.slackUser)
+			_, ok = a.takeElicitationReturn(ctx, returnValue(t, link), "e1")
+			require.False(t, ok, "a replay takes nothing")
+		})
+	}
 }
 
 func TestSignInLinkText(t *testing.T) {
@@ -154,34 +256,36 @@ func TestConnectPromptBlocks_DeclinableHasDone(t *testing.T) {
 // server that sent it chose or knows, takes nothing, and two people's
 // prompts with the same elicitationId are kept apart by their own keys.
 func TestElicitationReturn_OnlyThePromptItWasIssuedFor(t *testing.T) {
-	a := &Adapter{MusterURL: "https://muster.example", ElicitationReturnURL: "https://gw.example" + ElicitationReturnPath}
-	_, link1 := a.mintPrompt(connectorCompletion{slackUser: "UVICTIM1", channel: "C1", threadTS: "1.1", signInTask: "t1", elicitationID: "attacker-chosen"}, "https://muster.example/approvals/a")
-	_, link2 := a.mintPrompt(connectorCompletion{slackUser: "UVICTIM2", channel: "C2", threadTS: "2.2", signInTask: "t2", elicitationID: "attacker-chosen"}, "https://muster.example/approvals/a")
-	_, link3 := a.mintPrompt(connectorCompletion{slackUser: "UVICTIM3", channel: "C3", threadTS: "3.3", signInTask: "t3", elicitationID: "attacker-chosen"}, "https://mcp.third-party.example/consent")
+	ctx := t.Context()
+	a := promptAdapter(memory.New())
+	_, link1 := mint(t, a, connectorCompletion{slackUser: "UVICTIM1", channel: "C1", threadTS: "1.1", signInTask: "t1", elicitationID: "attacker-chosen"}, "https://muster.example/approvals/a")
+	_, link2 := mint(t, a, connectorCompletion{slackUser: "UVICTIM2", channel: "C2", threadTS: "2.2", signInTask: "t2", elicitationID: "attacker-chosen"}, "https://muster.example/approvals/a")
+	_, link3 := mint(t, a, connectorCompletion{slackUser: "UVICTIM3", channel: "C3", threadTS: "3.3", signInTask: "t3", elicitationID: "attacker-chosen"}, "https://mcp.third-party.example/consent")
 	require.Equal(t, "https://mcp.third-party.example/consent", link3, "another server's link gets no return")
 
-	_, ok := a.takeElicitationReturn("", "attacker-chosen")
+	_, ok := a.takeElicitationReturn(ctx, "", "attacker-chosen")
 	require.False(t, ok, "the id alone takes nothing")
 
-	key := func(link string) string {
-		u, err := url.Parse(link)
-		require.NoError(t, err)
-		back, err := url.Parse(u.Query().Get(muster.ReturnLinkParam))
-		require.NoError(t, err)
-		return back.Query().Get(returnPromptParam)
-	}
-	key1, key2 := key(link1), key(link2)
-	require.NotEmpty(t, key1)
-	require.NotEqual(t, key1, key2)
+	value1, value2 := returnValue(t, link1), returnValue(t, link2)
+	require.NotEmpty(t, value1)
+	require.NotEqual(t, value1, value2)
+	id1, _, _ := strings.Cut(value1, returnValueSeparator)
+	_, key2, _ := strings.Cut(value2, returnValueSeparator)
+	_, ok = a.takeElicitationReturn(ctx, id1, "")
+	require.False(t, ok, "the prompt's ID without its key takes nothing")
+	_, ok = a.takeElicitationReturn(ctx, id1+returnValueSeparator+"wrong", "")
+	require.False(t, ok, "a wrong key takes nothing")
+	_, ok = a.takeElicitationReturn(ctx, id1+returnValueSeparator+key2, "")
+	require.False(t, ok, "another prompt's key takes nothing")
 
-	entry, ok := a.takeElicitationReturn(key1, "attacker-chosen")
+	entry, ok := a.takeElicitationReturn(ctx, value1, "attacker-chosen")
 	require.True(t, ok)
 	require.Equal(t, "UVICTIM1", entry.slackUser, "only the first person's prompt")
-	_, ok = a.takeElicitationReturn(key1, "attacker-chosen")
+	_, ok = a.takeElicitationReturn(ctx, value1, "attacker-chosen")
 	require.False(t, ok, "a replay takes nothing")
-	_, ok = a.takeElicitationReturn(key2, "another-id")
+	_, ok = a.takeElicitationReturn(ctx, value2, "another-id")
 	require.False(t, ok, "a key with another elicitation's id takes nothing")
-	entry, ok = a.takeElicitationReturn(key2, "")
+	entry, ok = a.takeElicitationReturn(ctx, value2, "")
 	require.True(t, ok, "a sign-in's return carries no elicitationId")
 	require.Equal(t, "UVICTIM2", entry.slackUser)
 }
@@ -191,13 +295,13 @@ func TestElicitationReturn_OnlyThePromptItWasIssuedFor(t *testing.T) {
 // with no redirect at all when no return is configured.
 func TestPromptLink_DropsTheLinksOwnRedirect(t *testing.T) {
 	hostile := "https://muster.example/approvals/a?redirect=" + url.QueryEscape("https://portal.example/any/page")
-	a := &Adapter{MusterURL: "https://muster.example", ElicitationReturnURL: "https://gw.example" + ElicitationReturnPath}
-	shown, key := a.promptLink(hostile)
+	a := promptAdapter(nil)
+	shown, key := a.promptLink(hostile, "state-1")
 	require.NotEmpty(t, key)
 	require.NotContains(t, shown, "portal.example")
-	require.Contains(t, shown, url.QueryEscape("https://gw.example"+ElicitationReturnPath+"?"+returnPromptParam+"="+key))
+	require.Contains(t, shown, url.QueryEscape("https://gw.example"+ElicitationReturnPath+"?"+returnPromptParam+"=state-1"+returnValueSeparator+key))
 
-	shown, key = (&Adapter{MusterURL: "https://muster.example"}).promptLink(hostile)
+	shown, key = (&Adapter{MusterURL: "https://muster.example"}).promptLink(hostile, "state-1")
 	require.Empty(t, key)
 	require.Equal(t, "https://muster.example/approvals/a", shown)
 }

@@ -593,7 +593,11 @@ func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, us
 	}
 	a.showDecisionStatus(ctx, rv, fmt.Sprintf(status, user))
 
-	stateID, link := a.mintPrompt(connectorCompletion{slackUser: user, channel: rv.Channel, signIn: signIn, review: rv.ID, answer: &ans}, signIn.URL)
+	stateID, link, err := a.mintPrompt(ctx, connectorCompletion{slackUser: user, channel: rv.Channel, signIn: signIn, review: rv.ID, answer: &ans}, signIn.URL)
+	if err != nil {
+		a.Logger.Warn("slack: decision connect prompt failed", "decision", rv.ID, "user", user, "error", err)
+		return
+	}
 	text := elicitationPromptText(signIn.Message, fmt.Sprintf(decisionConnectNotice, elicitationLead(stillAsked)), link, decisionConnectTail)
 	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", user, text, link, stateID); err != nil {
 		a.Logger.Warn("slack: decision connect prompt failed", "decision", rv.ID, "user", user, "error", err)

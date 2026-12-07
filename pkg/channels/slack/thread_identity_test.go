@@ -86,17 +86,17 @@ func TestThreadIdentity_PendingStatePersistsOnlyInItsChannel(t *testing.T) {
 }
 
 func TestThreadIdentity_PromptAnchorsAndSessionConnectsAreIndependent(t *testing.T) {
-	adapter := &Adapter{}
+	adapter, _ := newTestAdapter(t)
 	const thread = "100.000"
 	for _, channel := range []string{"C1", "C2"} {
-		adapter.recordSessionConnect("U1", thread, sessionConnectSurfaces{channel: channel, lineTS: channel})
+		adapter.recordSessionConnect(t.Context(), channel, "U1", thread, sessionConnectSurfaces{Channel: channel, LineTS: channel})
 	}
-	first, found := adapter.takeSessionConnect("C1", "U1", thread)
+	first, found := adapter.takeSessionConnect(t.Context(), "C1", "U1", thread)
 	require.True(t, found)
-	require.Equal(t, "C1", first.channel)
-	second, found := adapter.takeSessionConnect("C2", "U1", thread)
+	require.Equal(t, "C1", first.Channel)
+	second, found := adapter.takeSessionConnect(t.Context(), "C2", "U1", thread)
 	require.True(t, found)
-	require.Equal(t, "C2", second.channel)
+	require.Equal(t, "C2", second.Channel)
 }
 
 func TestThreadIdentity_UsageTitlesAndToolLogsAreIndependent(t *testing.T) {

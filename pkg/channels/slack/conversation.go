@@ -176,7 +176,11 @@ func (a *Adapter) settleConversationReply(ctx context.Context, rv store.Review, 
 		// new prompt: it goes only on the person's next Done.
 		a.Logger.Info("slack: conversation reply waits for the person at muster's link", "record", "conversation_connect",
 			"conversation", rv.ID, "tool", rv.Tool, "slack_user", user, "still_asked", accepted)
-		stateID, link := a.mintPrompt(connectorCompletion{slackUser: user, channel: rv.Channel, threadTS: rv.TS, signIn: res.SignIn, conversation: rv.ID, reply: reply}, res.SignIn.URL)
+		stateID, link, err := a.mintPrompt(ctx, connectorCompletion{slackUser: user, channel: rv.Channel, threadTS: rv.TS, signIn: res.SignIn, conversation: rv.ID, reply: reply}, res.SignIn.URL)
+		if err != nil {
+			a.Logger.Warn("slack: conversation connect prompt failed", "conversation", rv.ID, "error", err)
+			return
+		}
 		text := elicitationPromptText(res.SignIn.Message, fmt.Sprintf(conversationConnectNotice, elicitationLead(accepted), from), link, fmt.Sprintf(conversationConnectTail, from))
 		if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, rv.TS, user, text, link, stateID); err != nil {
 			a.Logger.Warn("slack: conversation connect prompt failed", "conversation", rv.ID, "error", err)

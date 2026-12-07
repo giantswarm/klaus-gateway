@@ -126,12 +126,11 @@ const connectorCompletionTTL = 30 * time.Minute
 
 // What a Done or Not now that continues nothing tells the person: the prompt
 // was answered already (an earlier click, muster's return, or its flow
-// settled otherwise), or no completion state of it is here (past
-// connectorCompletionTTL, a restart, or another replica posted it; the state
-// lives in the process that posted the prompt).
+// settled otherwise), or the prompt store has no record of it (past
+// connectorCompletionTTL, or a restart on the memory store).
 const (
 	promptAlreadyContinuedNotice = "This prompt was already answered."
-	promptGoneNotice             = "This prompt can no longer continue: it is older than 30 minutes, or the app restarted or runs as more than one instance and another one posted it. Ask again (send your message again or click again where you started) to get a new prompt."
+	promptGoneNotice             = "This prompt can no longer continue: it is older than 30 minutes, or the app restarted and lost it. Ask again (send your message again or click again where you started) to get a new prompt."
 )
 
 // Texts of a task paused on an MCP server's URL elicitation

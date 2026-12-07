@@ -834,7 +834,11 @@ func (a *Adapter) promptTeamReviewConnect(ctx context.Context, rv store.Review, 
 	}
 	a.showTeamReviewStatus(ctx, rv, status)
 
-	stateID, link := a.mintPrompt(connectorCompletion{slackUser: clicker, channel: rv.Channel, signIn: signIn, review: rv.ID, decision: decision}, signIn.URL)
+	stateID, link, err := a.mintPrompt(ctx, connectorCompletion{slackUser: clicker, channel: rv.Channel, signIn: signIn, review: rv.ID, decision: decision}, signIn.URL)
+	if err != nil {
+		a.Logger.Warn("slack: team review connect prompt failed", "review", rv.ID, "user", clicker, "error", err)
+		return
+	}
 	text := elicitationPromptText(signIn.Message, fmt.Sprintf(teamReviewConnectNotice, elicitationLead(stillAsked), decision.noun()), link, fmt.Sprintf(teamReviewConnectTail, decision.noun()))
 	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", clicker, text, link, stateID); err != nil {
 		a.Logger.Warn("slack: team review connect prompt failed", "review", rv.ID, "user", clicker, "error", err)

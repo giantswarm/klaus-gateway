@@ -2,11 +2,9 @@ package slack
 
 import (
 	"context"
-	"crypto/subtle"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"golang.org/x/net/idna"
@@ -26,11 +24,11 @@ const ElicitationReturnPath = "/auth/slack/return"
 const elicitationIDParam = "elicitationId"
 
 // returnPromptParam is the query parameter of the return the gateway puts on
-// a prompt's link: the prompt's own random return key. muster's allowlist is
-// a prefix match that leaves the query free, and muster keeps the query when
-// it sends the browser back, so the return names the one prompt the gateway
-// issued the link in, to its person alone, and nothing anyone else can
-// derive from the elicitation.
+// a prompt's link: the prompt's ID and its own random return key, joined by
+// returnValueSeparator. muster's allowlist is a prefix match that leaves the
+// query free, and muster keeps the query when it sends the browser back, so
+// the return names the one prompt the gateway issued the link in, to its
+// person alone, and nothing anyone else can derive from the elicitation.
 const returnPromptParam = "prompt"
 
 // elicitationReturnPage is what the browser shows after the return. It never
@@ -91,14 +89,15 @@ func elicitationDoneButton(stateID string) map[string]any {
 
 // promptLink is the link a URL elicitation prompt opens, and the prompt's
 // return key when the link carries the gateway's return: a link on muster's
-// origin gets the configured return with a fresh key (muster.ReturnLink),
-// and loses any redirect it brought. Any other link is opened as its server
-// gave it and gets no key, so no return resumes its prompt. A link the return
-// would make unshowable is kept without one.
-func (a *Adapter) promptLink(link string) (shown, returnKey string) {
+// origin gets the configured return naming stateID with a fresh key
+// (muster.ReturnLink), and loses any redirect it brought. Any other link is
+// opened as its server gave it and gets no key, so no return resumes its
+// prompt. A link the return would make unshowable is kept without one.
+func (a *Adapter) promptLink(link, stateID string) (shown, returnKey string) {
 	if a.ElicitationReturnURL != "" {
 		key := randomToken()
-		withReturn := muster.ReturnLink(link, a.MusterURL, a.ElicitationReturnURL+"?"+url.Values{returnPromptParam: {key}}.Encode())
+		value := stateID + returnValueSeparator + key
+		withReturn := muster.ReturnLink(link, a.MusterURL, a.ElicitationReturnURL+"?"+url.Values{returnPromptParam: {value}}.Encode())
 		if withReturn != link && muster.ValidateSignInURL(withReturn) == nil {
 			return withReturn, key
 		}
@@ -106,50 +105,17 @@ func (a *Adapter) promptLink(link string) (shown, returnKey string) {
 	return muster.ReturnLink(link, a.MusterURL, ""), ""
 }
 
-// mintPrompt stores entry's completion state for a prompt opening link and
-// returns the state's ID and the link the prompt shows (promptLink), whose
-// return key entry keeps.
-func (a *Adapter) mintPrompt(entry connectorCompletion, link string) (stateID, shown string) {
-	shown, entry.returnKey = a.promptLink(link)
-	return a.mintConnectorCompletion(entry), shown
-}
-
 // handleElicitationDone is a click on a URL elicitation prompt's Done: the
 // person is done at its link. The first click of the person the prompt is
 // for runs what the prompt holds; any other continues nothing and says why
 // (tellDeadPrompt).
 func (a *Adapter) handleElicitationDone(ctx context.Context, click promptClick) {
-	entry, ok := a.takeConnectorAnswer(click.slackUser, click.stateID)
+	entry, ok := a.takeConnectorAnswer(ctx, click.slackUser, click.stateID)
 	if !ok {
 		a.tellDeadPrompt(ctx, click)
 		return
 	}
 	a.background(func(ctx context.Context) { a.continueAfterConsent(ctx, entry, click.continuationURL()) })
-}
-
-// takeElicitationReturn marks the live, unanswered completion state whose
-// return key is returnKey answered and returns it. An elicitationID muster
-// appended must be the prompt's own; a sign-in's return carries none.
-func (a *Adapter) takeElicitationReturn(returnKey, elicitationID string) (connectorCompletion, bool) {
-	if returnKey == "" {
-		return connectorCompletion{}, false
-	}
-	now := time.Now()
-	a.connectorCompletionsMu.Lock()
-	defer a.connectorCompletionsMu.Unlock()
-	for id, stored := range a.connectorCompletions {
-		if stored.value.returnKey == "" || subtle.ConstantTimeCompare([]byte(stored.value.returnKey), []byte(returnKey)) != 1 {
-			continue
-		}
-		if stored.value.consented || now.After(stored.expires) ||
-			(elicitationID != "" && stored.value.elicitationID != "" && elicitationID != stored.value.elicitationID) {
-			return connectorCompletion{}, false
-		}
-		stored.value.consented = true
-		a.connectorCompletions[id] = stored
-		return stored.value, true
-	}
-	return connectorCompletion{}, false
 }
 
 // HandleElicitationReturn serves ElicitationReturnPath: muster's browser
@@ -165,7 +131,7 @@ func (a *Adapter) HandleElicitationReturn(w http.ResponseWriter, r *http.Request
 		return
 	}
 	query := r.URL.Query()
-	if entry, ok := a.takeElicitationReturn(query.Get(returnPromptParam), query.Get(elicitationIDParam)); ok {
+	if entry, ok := a.takeElicitationReturn(r.Context(), query.Get(returnPromptParam), query.Get(elicitationIDParam)); ok {
 		a.background(func(ctx context.Context) { a.continueAfterConsent(ctx, entry, "") })
 	}
 	h := w.Header()

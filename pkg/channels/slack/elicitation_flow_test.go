@@ -112,7 +112,10 @@ func TestURLElicitation_GenericPromptResumesOnDone(t *testing.T) {
 	back, err := url.Parse(mustersReturn(t, buttonURL, nil))
 	require.NoError(t, err)
 	key := back.Query().Get("prompt")
-	require.Len(t, key, 22, "the return carries the prompt's own 128-bit key")
+	id, secret, found := strings.Cut(key, ".")
+	require.True(t, found)
+	require.Equal(t, stateID, id, "the return names the prompt")
+	require.Len(t, secret, 22, "the return carries the prompt's own 128-bit key")
 	wantLink := approvalURL + "?redirect=" + url.QueryEscape(gatewayReturnURL+"?prompt="+key)
 	require.Equal(t, wantLink, buttonURL, "muster's link with the return, nothing else")
 	require.Equal(t, "Open ↗ muster.example", ephemeralButtonLabel(fake, "connector_connect"))
@@ -322,9 +325,9 @@ func TestURLElicitation_ServerNameShowsAsWritten(t *testing.T) {
 
 // A Done or Not now that can continue nothing says so instead of doing
 // nothing (code review M1-KG-C-04, security review M1-KG-S-05): after muster's
-// return or an earlier Done the prompt was already answered; an unknown
-// state (expired, the app restarted, another replica posted it) can no
-// longer continue, and the person is told to ask again.
+// return or an earlier Done the prompt was already answered; a state the
+// prompt store does not hold (expired, or lost in a restart on the memory
+// store) can no longer continue, and the person is told to ask again.
 func TestURLElicitation_DeadDoneSaysWhy(t *testing.T) {
 	adapter, fake, sent, srv := pauseOnApproval(t, "158.000")
 	link, stateID, ok := connectButton(fake)
@@ -341,7 +344,7 @@ func TestURLElicitation_DeadDoneSaysWhy(t *testing.T) {
 	sendClick(t, srv, "elicitation_done", "state-of-another-process", gone.URL, true)
 	require.Eventually(t, func() bool { return strings.Contains(goneBody(), "This prompt can no longer continue") },
 		flowWait, 20*time.Millisecond, "a Done no process here knows says it can no longer continue")
-	require.Contains(t, goneBody(), "more than one")
+	require.Contains(t, goneBody(), "restarted and lost it")
 
 	declined, declinedBody := newResponseURLCapture(t)
 	sendClick(t, srv, "connector_decline", "state-of-another-process", declined.URL, true)
