@@ -133,7 +133,7 @@ creates one, which a turn that switches agents does mid-thread.
   the start) gets the generic prompt (`docs/slack-hitl-surface.md` section 7), to the person
   alone, with the message held behind it; *Done*, or muster's return, retries the start and the
   held message then runs as the first turn. A retry muster refuses drops the held message. The
-  hold is a prompt record in the routing store for 30 minutes, so a click or muster's return
+  hold is an elicitation prompt record in the routing store for 30 minutes, so a click or muster's return
   reaching any process continues it. A collaborator whose turn would start the
   owner's Session (nothing bound yet) meets the owner's challenge: they get a private note
   naming the owner and no link, and the owner's own next message gets the prompt. The start

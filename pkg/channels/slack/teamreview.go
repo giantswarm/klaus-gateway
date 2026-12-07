@@ -821,7 +821,7 @@ func decidedNotice(rv store.Review) string {
 
 // promptTeamReviewConnect answers the URL elicitation muster asked a
 // decision for: the review is reopened for the team, the team sees who is at
-// muster's link, and the clicker gets a prompt. Its completion state
+// muster's link, and the clicker gets a prompt. Its continuation
 // remembers the review and the decision, so its Done submits the decision as
 // the person. stillAsked is set when muster asked again on the retry of an
 // earlier prompt's Done: the prompt is posted again, saying so.

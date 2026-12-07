@@ -17,12 +17,12 @@ const EvictionInterval = time.Minute
 
 // Store is a concurrency-safe in-memory routing store with TTL eviction.
 type Store struct {
-	mu      sync.RWMutex
-	data    map[string]store.Entry
-	reviews map[string]store.Review
-	dedup   map[string]store.DedupRecord
-	prompts map[string]store.PromptRecord
-	now     func() time.Time
+	mu                 sync.RWMutex
+	data               map[string]store.Entry
+	reviews            map[string]store.Review
+	dedup              map[string]store.DedupRecord
+	elicitationPrompts map[string]store.ElicitationPromptRecord
+	now                func() time.Time
 
 	evictOnce sync.Once
 	stopEvict chan struct{}
@@ -32,13 +32,13 @@ type Store struct {
 // New returns an empty Store.
 func New() *Store {
 	return &Store{
-		data:      make(map[string]store.Entry),
-		reviews:   make(map[string]store.Review),
-		dedup:     make(map[string]store.DedupRecord),
-		prompts:   make(map[string]store.PromptRecord),
-		now:       time.Now,
-		stopEvict: make(chan struct{}),
-		evictDone: make(chan struct{}),
+		data:               make(map[string]store.Entry),
+		reviews:            make(map[string]store.Review),
+		dedup:              make(map[string]store.DedupRecord),
+		elicitationPrompts: make(map[string]store.ElicitationPromptRecord),
+		now:                time.Now,
+		stopEvict:          make(chan struct{}),
+		evictDone:          make(chan struct{}),
 	}
 }
 
@@ -146,9 +146,9 @@ func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.
 	return nil
 }
 
-// UpdatePrompt atomically updates a prompt record, deleting expired records.
-func (s *Store) UpdatePrompt(_ context.Context, id string, mutate func(p *store.PromptRecord, found bool) bool) error {
-	updateExpiring(s, s.prompts, id, mutate)
+// UpdateElicitationPrompt atomically updates an elicitation prompt record, deleting expired records.
+func (s *Store) UpdateElicitationPrompt(_ context.Context, id string, mutate func(p *store.ElicitationPromptRecord, found bool) bool) error {
+	updateExpiring(s, s.elicitationPrompts, id, mutate)
 	return nil
 }
 
@@ -157,7 +157,7 @@ type expiring interface {
 	Expired(now time.Time) bool
 }
 
-// updateExpiring is UpdateDedup and UpdatePrompt on records, one of the
+// updateExpiring is UpdateDedup and UpdateElicitationPrompt on records, one of the
 // store's maps of records that expire.
 func updateExpiring[R expiring](s *Store, records map[string]R, key string, mutate func(r *R, found bool) bool) {
 	s.mu.Lock()
@@ -229,7 +229,7 @@ func (s *Store) evict() {
 		}
 	}
 	evictExpired(s.dedup, now)
-	evictExpired(s.prompts, now)
+	evictExpired(s.elicitationPrompts, now)
 }
 
 func evictExpired[R expiring](records map[string]R, now time.Time) {

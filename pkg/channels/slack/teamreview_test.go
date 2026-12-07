@@ -137,7 +137,7 @@ func withReviews(s store.ReviewStore) func(*slackadapter.Adapter) {
 	return func(a *slackadapter.Adapter) { a.Reviews = s }
 }
 
-// restart stops the gateway process a and its server: the completion states
+// restart stops the gateway process a and its server: the prompts
 // it held in memory are gone, the store is what the next process finds.
 func restart(t *testing.T, a *slackadapter.Adapter, srv *httptest.Server) {
 	t.Helper()
@@ -972,7 +972,7 @@ func TestTeamReview_DecisionSurvivesRestart(t *testing.T) {
 	}
 }
 
-// On an adapter given no prompt store, the completion state behind a
+// On an adapter given no prompt store, the prompt behind a
 // review's Connect button is the process's alone (it lives minutes); the
 // review is not. After a restart the click on the link continues nothing, and
 // a click on Approve approves: the person signed in meanwhile.
@@ -1020,7 +1020,7 @@ func TestTeamReview_DoneContinuesOnAnotherProcess(t *testing.T) {
 	}}
 	fake := newFakeSlackAPI()
 	apiURL := fake.server(t).URL
-	withShared := func(a *slackadapter.Adapter) { a.Reviews, a.Prompts = shared, shared }
+	withShared := func(a *slackadapter.Adapter) { a.Reviews, a.ElicitationPrompts = shared, shared }
 
 	a1, srv1 := teamReviewAdapter(t, apiURL, tools, withShared)
 	receipt, err := a1.PostTeamReview(context.Background(), archiveReview())

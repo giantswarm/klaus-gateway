@@ -90,7 +90,7 @@ const oboSignIn = "obo_sign_in"
 const connectorConnect = "connector_connect"
 
 // elicitationDone is a URL elicitation prompt's Done button: the person is
-// done at the link. Its value is the prompt's completion state; its first
+// done at the link. Its value is the prompt's id; its first
 // click by the person the prompt is for runs what the prompt holds (the
 // elicitation's accept), and muster decides the outcome on the retry.
 const elicitationDone = "elicitation_done"
@@ -104,7 +104,7 @@ const (
 )
 
 // connectorDecline is a Connect prompt's Not now button: the person will not
-// open the link. Its value is the prompt's completion state.
+// open the link. Its value is the prompt's id.
 const connectorDecline = "connector_decline"
 
 // signInButtonLabel labels a workspace's muster sign-in button, which is no
@@ -117,7 +117,7 @@ const signInButtonLabel = "Sign in"
 // name.
 const musterCallToolMetaTool = "call_tool"
 
-// elicitationPromptTTL bounds a URL elicitation prompt's completion state:
+// elicitationPromptTTL bounds a URL elicitation prompt's record:
 // the window between the prompt posting and the person's Done or muster's
 // return. Matched to the longest a muster approval can be decided
 // (approval.ttl, at most 30m); past it Done says the prompt can no longer

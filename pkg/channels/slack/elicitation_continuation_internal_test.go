@@ -24,12 +24,12 @@ import (
 
 // promptAdapter is an adapter whose prompts live in prompts, with muster's
 // return configured.
-func promptAdapter(prompts store.PromptStore) *Adapter {
+func promptAdapter(prompts store.ElicitationPromptStore) *Adapter {
 	return &Adapter{
 		Logger:               slog.New(slog.DiscardHandler),
 		MusterURL:            "https://muster.example",
 		ElicitationReturnURL: "https://gw.example" + ElicitationReturnPath,
-		Prompts:              prompts,
+		ElicitationPrompts:   prompts,
 	}
 }
 
@@ -72,7 +72,7 @@ func TestElicitationPrompt_FirstClickOfThePersonOnly(t *testing.T) {
 	require.False(t, ok)
 
 	expired, _ := mint(t, a, elicitationContinuation{slackUser: "U1"}, "https://muster.example/s")
-	require.NoError(t, a.prompts().UpdatePrompt(ctx, expired, func(p *store.PromptRecord, _ bool) bool {
+	require.NoError(t, a.elicitationPrompts().UpdateElicitationPrompt(ctx, expired, func(p *store.ElicitationPromptRecord, _ bool) bool {
 		p.ExpiresAt = time.Now().Add(-time.Second)
 		return true
 	}))
@@ -97,7 +97,7 @@ func TestMintPrompt_StoresOnlyTheReturnKeysHash(t *testing.T) {
 	id, key, found := strings.Cut(returnValue(t, link), returnValueSeparator)
 	require.True(t, found)
 	require.Equal(t, promptID, id)
-	require.NoError(t, prompts.UpdatePrompt(t.Context(), promptID, func(p *store.PromptRecord, ok bool) bool {
+	require.NoError(t, prompts.UpdateElicitationPrompt(t.Context(), promptID, func(p *store.ElicitationPromptRecord, ok bool) bool {
 		require.True(t, ok)
 		require.Equal(t, returnKeySum(key), p.ReturnKeySHA256)
 		require.NotContains(t, string(p.Continuation), key)
@@ -121,12 +121,12 @@ func TestElicitationPrompt_ContinuesOnAnotherReplica(t *testing.T) {
 	want := posted
 	want.elicitationID = "e1"
 
-	stores := map[string]func(t *testing.T) (store.PromptStore, store.PromptStore){
-		"memory": func(*testing.T) (store.PromptStore, store.PromptStore) {
+	stores := map[string]func(t *testing.T) (store.ElicitationPromptStore, store.ElicitationPromptStore){
+		"memory": func(*testing.T) (store.ElicitationPromptStore, store.ElicitationPromptStore) {
 			shared := memory.New()
 			return shared, shared
 		},
-		"valkey": func(t *testing.T) (store.PromptStore, store.PromptStore) {
+		"valkey": func(t *testing.T) (store.ElicitationPromptStore, store.ElicitationPromptStore) {
 			server := miniredis.RunT(t)
 			return newValkeyStore(t, server.Addr()), newValkeyStore(t, server.Addr())
 		},
@@ -284,7 +284,7 @@ func TestElicitationHeading(t *testing.T) {
 }
 
 // A declinable prompt is a URL elicitation's: Open, Done and Not now, Done and
-// Not now carrying the completion state.
+// Not now carrying the prompt's id.
 func TestConnectPromptBlocks_DeclinableHasDone(t *testing.T) {
 	blocks := connectPromptBlocks("text", elicitationOpenButtonLabel("https://muster.example/s"), "https://muster.example/s", "state", true, false)
 	elements := blocks[1].(map[string]any)[bkElements].([]any)

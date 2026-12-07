@@ -39,7 +39,7 @@ func (a *Adapter) lockSessionConnect(ctx context.Context, channelID, threadID st
 	return a.lockPromptPresentation(ctx, "session-connect:"+slackThreadKey(channelID, threadID).String())
 }
 
-// latestPromptID is the completion state of the latest prompt, "" when none was
+// latestPromptID is the id of the latest prompt, "" when none was
 // minted: every surface's link button carries it, so the person's click on any
 // of them continues the start.
 func (s sessionConnectSurfaces) latestPromptID() string {
@@ -81,8 +81,10 @@ func (a *Adapter) recordSessionConnect(ctx context.Context, slackChannel, slackU
 		return true
 	})
 	if err != nil {
+		// The prompt is posted and its continuation stored: Done and the
+		// return still work. Only a later settlement cannot rewrite these
+		// surfaces, so the person is not asked to try again.
 		a.Logger.Warn("slack: session connect surfaces not kept", "thread", threadID, "error", err)
-		a.tellPromptUnavailable(ctx, slackChannel, slackUser, threadID)
 	}
 }
 
@@ -139,12 +141,14 @@ func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.Inbound
 		return
 	}
 	signIn := challenge.SignIn
-	ctx, release, err := a.lockSessionConnect(ctx, msg.ChannelID, msg.ThreadID)
+	lockedCtx, release, err := a.lockSessionConnect(ctx, msg.ChannelID, msg.ThreadID)
 	if err != nil {
 		a.Logger.Warn("slack: session connect presentation unavailable", "thread", msg.ThreadID, "error", err)
+		a.tellPromptUnavailable(ctx, slackChannel, slackUser, msg.ThreadID)
 		return
 	}
 	defer release()
+	ctx = lockedCtx
 	surfaces, _ := a.sessionConnectFor(ctx, msg.ChannelID, slackUser, msg.ThreadID)
 	surfaces.Channel, surfaces.ThreadTS = slackChannel, msg.ThreadID
 	held := heldMessageOf(msg, slackChannel, time.Now())
@@ -257,7 +261,7 @@ const (
 // person's next turn in the thread that starts its Session, however they
 // signed in (another thread's prompt, another muster client), when the held
 // message stays unsent and the card must not say otherwise. The prompts'
-// completion states go with the surfaces, so a stale button runs no held
+// prompts are marked answered with the surfaces, so a stale button runs no held
 // message after the fact. The ephemeral is replaced through its click's
 // response_url by the continuation.
 func (a *Adapter) settleSessionConnect(ctx context.Context, slackChannel, slackUser, threadID string, outcome sessionConnectOutcome) {

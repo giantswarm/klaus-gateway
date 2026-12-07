@@ -1,6 +1,7 @@
 package slack_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,7 +32,7 @@ func TestSessionConnect_ReturnOnAnotherAdapterRunsOriginalMessage(t *testing.T) 
 		adapter.OBO = &fakeOBO{linkedUser: "U1", token: "person-token"}
 		adapter.SignIns = accepter
 		adapter.ConnectorPrompts = true
-		adapter.Prompts = shared
+		adapter.ElicitationPrompts = shared
 		adapter.MusterURL = "https://muster.example"
 		adapter.ElicitationReturnURL = gatewayReturnURL
 	}
@@ -156,7 +157,7 @@ func updatesIn(fake *fakeSlackAPI, channel string) []recordedCall {
 // prompt goes to the person as an ephemeral, the same card goes to their DM
 // led by where it was asked, and a line everyone sees says whom the thread
 // waits for and where the button is. No failure note. Every button opens
-// muster's link unchanged and carries the completion state. The person's click
+// muster's link unchanged and carries the prompt's id. The person's click
 // accepts the sign-in as them, rewrites the ephemeral, the line and the card,
 // and runs the held message as the thread's first turn, with nothing retyped,
 // also when the turn had resolved the sender to their e-mail.
@@ -190,12 +191,12 @@ func TestSessionConnect_ChannelThreadPromptsEverywhereAndRunsTheHeldMessage(t *t
 	require.Contains(t, ephemeral, "Opens *muster.example*\n`"+sessionConnectLink+"`", "the whole link, its domain in bold")
 	require.Contains(t, ephemeral, "Open it, then choose *Done*: your message goes to the agent.")
 	require.Equal(t, sessionConnectLink, buttonURL, "muster's link, unchanged")
-	require.NotEmpty(t, promptID, "the button value is the completion state")
+	require.NotEmpty(t, promptID, "the button value is the prompt's id")
 
 	dmURL, dmValue, dmCard, ok := connectButtonIn(postsTo(fake, "U1"))
 	require.True(t, ok, "the same card goes to the person's DM")
 	require.Equal(t, sessionConnectLink, dmURL)
-	require.Equal(t, promptID, dmValue, "the card's button carries the same completion state")
+	require.Equal(t, promptID, dmValue, "the card's button carries the same prompt id")
 	require.Contains(t, fmt.Sprint(dmCard.params["blocks"]), "Asked in a thread in <#C1>.", "the card says where it was asked")
 	require.Equal(t, false, dmCard.params["unfurl_links"], "Slack does not fetch the sign-in link")
 	require.Equal(t, false, dmCard.params["unfurl_media"])
@@ -287,7 +288,7 @@ func TestSessionConnect_RepromptRefreshesTheCard(t *testing.T) {
 		_, refreshedState, _, ok = connectButtonIn(updatesIn(fake, "U1"))
 		return ok
 	}, flowWait, 20*time.Millisecond, "the DM card is refreshed")
-	require.NotEqual(t, firstState, refreshedState, "with the fresh completion state")
+	require.NotEqual(t, firstState, refreshedState, "with a fresh prompt id")
 	require.Empty(t, updatesIn(fake, "C1"), "the line reads the same, so it is not rewritten")
 }
 
@@ -569,4 +570,35 @@ func TestSessionConnect_StillAskedAfterDonePromptsAgainWithoutReplay(t *testing.
 	accepter.mu.Lock()
 	defer accepter.mu.Unlock()
 	require.Equal(t, again, accepter.accepted[1], "the new prompt answers the elicitation muster still asks")
+}
+
+// sessionConnectLockDown takes every lock but the Session start prompt's,
+// which fails as a Valkey that does not answer.
+type sessionConnectLockDown struct{}
+
+func (sessionConnectLockDown) TryWithContext(ctx context.Context, _ string) (context.Context, context.CancelFunc, error) {
+	return ctx, func() {}, nil
+}
+
+func (sessionConnectLockDown) WithContext(ctx context.Context, name string) (context.Context, context.CancelFunc, error) {
+	if strings.HasPrefix(name, "session-connect:") {
+		return nil, nil, errors.New("valkey: dial tcp: connection refused")
+	}
+	return ctx, func() {}, nil
+}
+
+// A Session start prompt that cannot take its presentation lock posts no
+// prompt, and the person is told to try again instead of hearing nothing.
+func TestSessionConnect_PresentationLockFailureTellsThePerson(t *testing.T) {
+	gw := &stubGateway{deltas: []channels.OutboundDelta{{Content: "ok"}, {Done: true}}}
+	gw.dispatchErr = sessionConnectChallenge()
+	fake, srv, _ := sessionConnectAdapter(t, gw, &fakeAccepter{}, func(a *slackadapter.Adapter) { a.Locker = sessionConnectLockDown{} })
+
+	gw.openConversation(t, "C1", "190.000", "U1", "test-agent")
+	sendEvent(t, srv, mention("U1", "how many nodes in example?", "190.000", ""))
+	require.Eventually(t, func() bool {
+		return strings.Contains(allText(fake.pathCalls("chat.postEphemeral")), "could not be read or saved right now")
+	}, flowWait, 20*time.Millisecond, "the person is told the prompt is unavailable")
+	_, _, ok := connectButton(fake)
+	require.False(t, ok, "no prompt is posted")
 }

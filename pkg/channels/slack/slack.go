@@ -149,10 +149,10 @@ type Adapter struct {
 	// Dedup shares delivery reservations and accepted delivery markers across replicas.
 	// Nil keeps them in process memory.
 	Dedup store.DedupStore
-	// Prompts keeps each URL elicitation prompt's continuation, so its Done,
-	// Not now or muster's return continues it on any replica. Nil keeps them
-	// in process memory.
-	Prompts store.PromptStore
+	// ElicitationPrompts keeps each URL elicitation prompt's continuation, so
+	// its Done, Not now or muster's return continues it on any replica. Nil
+	// keeps them in process memory.
+	ElicitationPrompts store.ElicitationPromptStore
 	// Locker takes each thread's turn lock across the processes sharing the
 	// routing store (valkeystore.Locker), so one turn runs per thread
 	// whichever process receives its message. Nil, as on a memory or bolt
@@ -293,7 +293,7 @@ type Adapter struct {
 	inboxes map[store.Key]*inboxState
 
 	// memStoreMu guards memStore, the in-process store that stands in for
-	// Reviews, Dedup and Prompts when they are nil.
+	// Reviews, Dedup and ElicitationPrompts when they are nil.
 	memStoreMu sync.Mutex
 	memStore   *memory.Store
 

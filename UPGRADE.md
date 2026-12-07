@@ -9,6 +9,17 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next - elicitation prompt keys renamed
+
+The routing store's URL elicitation prompt records, added in 4.22.4, move from
+`klaus-gateway:prompt:` to `klaus-gateway:elicitation:` on `valkey` (the routing prefix with
+`route:` swapped for `elicitation:`) and from the `prompts` to the `elicitations` bucket on
+`bolt`; the gateway drops the old bucket when it opens the database. Records live 30 minutes,
+so nothing is moved: a prompt posted in the 30 minutes before the upgrade continues nothing
+after it, and its *Done* says to ask again. A Valkey ACL that names `klaus-gateway:prompt:*`
+needs `klaus-gateway:elicitation:*` instead, with the same commands; one granting
+`klaus-gateway:*` needs no change.
+
 ## 4.22.4 - URL elicitation prompt persistence
 
 A URL elicitation prompt (a sign-in or an approval at muster's link, before a Session starts, on
