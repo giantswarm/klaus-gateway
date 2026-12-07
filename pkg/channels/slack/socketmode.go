@@ -145,24 +145,16 @@ func (c *socketModeClient) readLoop(ctx context.Context, ws *websocket.Conn) {
 			ack()
 		}
 
-		// Slack load-balances events across every open Socket Mode connection
-		// for an app, delivering each to exactly one of them. A second consumer
-		// (a deployed gateway, another developer's session) silently steals a
-		// share of messages. Surface num_connections on connect so a "nothing
-		// arrives" symptom is diagnosable instead of baffling.
+		// Slack delivers each event to one of the app's open Socket Mode
+		// connections. Replicas sharing a Valkey store expect several; a
+		// consumer that does not share the store (another developer's session)
+		// takes a share of the messages, so the count is logged on connect.
 		if env.Type == smTypeHello {
 			var h struct {
 				NumConnections int `json:"num_connections"`
 			}
 			_ = json.Unmarshal(raw, &h)
-			if h.NumConnections > 1 {
-				c.logger.Warn("slack socket mode: multiple active connections for this app; "+
-					"Slack delivers each event to only one, so this gateway will miss messages "+
-					"handled by the others. Stop the other consumer or use a dedicated app token.",
-					"num_connections", h.NumConnections)
-			} else {
-				c.logger.Info("slack socket mode: sole active connection", "num_connections", h.NumConnections)
-			}
+			c.logger.Info("slack socket mode: connected", "num_connections", h.NumConnections)
 			continue
 		}
 

@@ -230,13 +230,17 @@ or `helm/`. Add a line when a review finds a new one.
   and a Valkey failover that loses lock keys can admit two holders. Slack delivery and the
   cursor write are separate operations, so exactly-once delivery is not guaranteed. Memory and bolt serve one
   process, whose slot is the lock (#647).
-- **The Slack chart runs one replica with Recreate.** Inboxes and messages awaiting an account
+- **Several Slack replicas need Valkey and the Secret link store.** The chart refuses
+  `replicaCount` above 1 with Slack on any other stores, and rolls with `RollingUpdate` only on
+  those two and with no link-store claim mounted; otherwise `Recreate`, so pods that do not
+  share state never overlap (#651). Inboxes and messages awaiting an account
   link or thread access live in the row. Startup and the 10-minute held-state pass resume
   inboxes and release input whose sender is linked; callbacks also retry transient store
   failures. Valkey `Store.Update` uses
   compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
-  Parked messages in the row (#648) and URL elicitation prompts in the elicitation prompt store (#650) are
-  required before multiple Slack replicas are safe (#651). State that stays
+  Parked messages live in the row (#648) and URL elicitation prompts in the elicitation prompt
+  store (#650). A pod acting on another pod's turn calls A2A as the turn's person, which needs
+  their link on every pod: the Secret link store. State that stays
   per pod on purpose, because losing it costs a repeated notice or a cache miss: short-lived
   ephemeral response handles, open
   authorization modals, usage totals, the inspect tool logs, Session titles, the once-per-window

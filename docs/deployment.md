@@ -162,6 +162,26 @@ The store holds more than the routing table: the open [team reviews](api.md#team
 `valkey` and `bolt` a review posted before a restart is approved by a click after it; on `memory`
 a restart expires every open review.
 
+### Several Slack replicas
+
+With `slack.enabled`, `replicaCount` above 1 needs `routing.store: valkey` and
+`obo.store: secret`; the chart refuses any other combination. On those two stores every pod
+reads and writes the same threads, turns, prompts and links: a message, a click or muster's
+return reaching any pod is handled as it would be on the pod that started the turn, and a pod
+that stops or takes over another pod's turn calls the agent as the turn's person, with their
+link. The Deployment then rolls with `RollingUpdate`. It keeps `Recreate` while a link-store
+claim is mounted (`obo.persistence.enabled`, the import from bolt; drop it once the links are in
+the Secret), and on every other store, where two Slack pods must not overlap.
+
+The Valkey user needs `GET`, `SET`, `DEL`, `EVAL`, `EVALSHA` and `PEXPIREAT` on the gateway's
+prefixes: `klaus-gateway:route:`, `review:`, `dedup:`, `elicitation:` and `lock:` (each the
+routing prefix with `route:` swapped). Client tracking is not used.
+
+What stays per pod, on purpose: Slack response URLs for a few minutes, open authorization
+modals, usage totals, the inspect tool logs, Session titles, once-per-window notices (each can
+repeat once per pod) and the name caches. In Socket Mode each pod opens its own connection and
+Slack delivers each event to one of them.
+
 ### Valkey
 
 `routing.store: valkey` keeps one key per thread (`klaus-gateway:route:` + the serialised routing
@@ -172,10 +192,10 @@ expires server-side. Team reviews sit next to them under `klaus-gateway:review:`
 approve one review. A thread's row is updated the same way, so two processes writing one row
 keep each other's fields. A URL elicitation prompt (a sign-in or an approval at muster's link)
 keeps what its *Done*, *Not now* or muster's return continues under `klaus-gateway:elicitation:` +
-the prompt's id for 30 minutes, so any process continues it, once. The gateway needs no volume
-and no API-server access. Until the chart lifts its replica limit, with `slack.enabled` it keeps
-`replicaCount` at 1 and rolls the pod with the `Recreate` strategy. The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`,
-password under `valkey-password` in the platform Secret), which the gateway can share:
+the prompt's id for 30 minutes, so any process continues it, once. A thread's turn is held
+through a lock under `klaus-gateway:lock:`. The gateway needs no volume and no API-server access.
+The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`, password under
+`valkey-password` in the platform Secret), which the gateway can share:
 
 ```yaml
 routing:

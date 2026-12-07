@@ -6,15 +6,14 @@ metadata:
   labels:
     {{- include "labels.common" . | nindent 4 }}
 spec:
-  {{- if and .Values.slack.enabled (gt (int .Values.replicaCount) 1) }}
-  {{- fail "replicaCount above 1 with slack.enabled: the Slack adapter runs as one instance (a thread's turn slot and its row's updates are serialised inside the process)" }}
+  {{- if and .Values.slack.enabled (gt (int .Values.replicaCount) 1) (not (include "slack.sharedState" .)) }}
+  {{- fail "replicaCount above 1 with slack.enabled needs routing.store: valkey and obo.store: secret: the memory and bolt stores are each pod's own, and a pod acting on another pod's turn needs the person's link" }}
   {{- end }}
   replicas: {{ .Values.replicaCount }}
-  {{- if or .Values.slack.enabled (include "obo.boltVolume" .) }}
-  # Recreate stops the old pod before the new one starts. The Slack adapter
-  # runs as one instance: two pods overlapping in a rolling update would both
-  # write a thread's row and both resubscribe its turn in flight. A single
-  # ReadWriteOnce link-store PVC cannot be mounted by two pods either.
+  {{- if or (include "obo.boltVolume" .) (and .Values.slack.enabled (not (include "slack.sharedState" .))) }}
+  # Recreate stops the old pod before the new one starts: a ReadWriteOnce
+  # link-store claim cannot be mounted by two pods, and Slack pods that do not
+  # share their state (slack.sharedState) must not overlap.
   strategy:
     type: Recreate
   {{- end }}

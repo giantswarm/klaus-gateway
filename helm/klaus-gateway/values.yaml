@@ -19,10 +19,11 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# -- Gateway pods. With slack.enabled it must stay 1 and the Deployment uses
-# the Recreate strategy: the Slack adapter serialises a thread's turns and
-# its row's updates inside one process. Without Slack (the A2A server alone)
-# the pods hold no thread state and may scale.
+# -- Gateway pods. With slack.enabled, more than 1 needs `routing.store: valkey`
+# and `obo.store: secret`: the pods then share threads, turns, prompts and the
+# people's links, and the Deployment rolls with RollingUpdate. On any other
+# store it must stay 1 and the Deployment uses Recreate. Without Slack (the
+# A2A server alone) the pods hold no thread state and may scale.
 replicaCount: 1
 
 # Log level: debug, info, warn, error.
@@ -431,7 +432,8 @@ obo:
   # -> a ReadWriteOnce PVC so links survive pod recreation. With a single RWO
   # claim mounted the Deployment uses the Recreate strategy (the old pod must
   # release the volume before the new one mounts it), whichever backend reads
-  # it; with Slack enabled it uses Recreate anyway (replicaCount).
+  # it; with Slack enabled on a store the pods do not share it uses Recreate
+  # anyway (replicaCount).
   persistence:
     enabled: false
     size: 64Mi

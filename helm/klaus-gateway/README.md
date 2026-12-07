@@ -27,7 +27,7 @@ Slack channel gateway for the Agent Platform's kagent agents
 | image.name | string | `"giantswarm/klaus-gateway"` |  |
 | image.tag | string | `""` |  |
 | image.pullPolicy | string | `"IfNotPresent"` |  |
-| replicaCount | int | `1` | Gateway pods. With slack.enabled it must stay 1 and the Deployment uses the Recreate strategy: the Slack adapter serialises a thread's turns and its row's updates inside one process. Without Slack (the A2A server alone) the pods hold no thread state and may scale. |
+| replicaCount | int | `1` | Gateway pods. With slack.enabled, more than 1 needs `routing.store: valkey` and `obo.store: secret`: the pods then share threads, turns, prompts and the people's links, and the Deployment rolls with RollingUpdate. On any other store it must stay 1 and the Deployment uses Recreate. Without Slack (the A2A server alone) the pods hold no thread state and may scale. |
 | logLevel | string | `"info"` |  |
 | pod.user.id | int | `65532` |  |
 | pod.group.id | int | `65532` |  |

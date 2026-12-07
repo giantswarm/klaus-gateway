@@ -1,0 +1,115 @@
+suite: Slack replicas and update strategy
+templates:
+  - templates/deployment.yaml
+release:
+  name: klaus-gateway
+  namespace: agent-platform
+set:
+  obo:
+    stateKey: state
+    storeKey: store
+    musterUrl: https://muster.example
+    callbackBaseUrl: https://gateway.example
+tests:
+  - it: rolls one Slack pod on the memory store with Recreate
+    set:
+      slack.enabled: true
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+
+  - it: refuses several Slack pods on the memory store
+    set:
+      slack.enabled: true
+      replicaCount: 2
+    asserts:
+      - failedTemplate:
+          errorPattern: "replicaCount above 1 with slack.enabled needs routing.store: valkey and obo.store: secret"
+
+  - it: refuses several Slack pods on the bolt routing store
+    set:
+      slack.enabled: true
+      replicaCount: 2
+      routing.store: bolt
+      obo.enabled: true
+      obo.store: secret
+    asserts:
+      - failedTemplate:
+          errorPattern: "needs routing.store: valkey and obo.store: secret"
+
+  - it: refuses several Slack pods on Valkey with the bolt link store
+    set:
+      slack.enabled: true
+      replicaCount: 2
+      routing.store: valkey
+      routing.valkey.url: valkey:6379
+      obo.enabled: true
+      obo.store: bolt
+      obo.storePath: /var/lib/klaus-gateway/obo/links.bolt
+    asserts:
+      - failedTemplate:
+          errorPattern: "needs routing.store: valkey and obo.store: secret"
+
+  - it: refuses several Slack pods on Valkey without account linking
+    set:
+      slack.enabled: true
+      replicaCount: 2
+      routing.store: valkey
+      routing.valkey.url: valkey:6379
+    asserts:
+      - failedTemplate:
+          errorPattern: "needs routing.store: valkey and obo.store: secret"
+
+  - it: runs several Slack pods on Valkey and the Secret link store with RollingUpdate
+    set:
+      slack.enabled: true
+      replicaCount: 2
+      routing.store: valkey
+      routing.valkey.url: valkey:6379
+      obo.enabled: true
+      obo.store: secret
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 2
+      - notExists:
+          path: spec.strategy
+
+  - it: rolls one Slack pod on the shared stores with RollingUpdate
+    set:
+      slack.enabled: true
+      routing.store: valkey
+      routing.valkey.url: valkey:6379
+      obo.enabled: true
+      obo.store: secret
+    asserts:
+      - notExists:
+          path: spec.strategy
+
+  - it: uses Recreate while the link-store claim is mounted for the import
+    set:
+      slack.enabled: true
+      routing.store: valkey
+      routing.valkey.url: valkey:6379
+      obo.enabled: true
+      obo.store: secret
+      obo.storePath: /var/lib/klaus-gateway/obo/links.bolt
+      obo.persistence.enabled: true
+    asserts:
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+
+  - it: scales the A2A server alone with RollingUpdate
+    set:
+      replicaCount: 3
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 3
+      - notExists:
+          path: spec.strategy

@@ -865,8 +865,9 @@ returns HTTP `503` or leaves the Socket Mode envelope unacknowledged, and releas
 reservations, allowing Slack to retry;
 failed task-record writes are retried while the input remains queued. On a routing store that
 outlives the process (`valkey`, `bolt`) the next process runs the inbox in order and recovers
-recorded tasks. Inboxes drain after the thread's pending state is restored. The chart uses one
-replica with `Recreate`; overlapping gateways are unsupported. A crash
+recorded tasks. Inboxes drain after the thread's pending state is restored. Several replicas,
+and overlapping pods in a rolling update, are supported on Valkey with the Secret link store
+(`docs/deployment.md`); on any other store the chart runs one replica with `Recreate`. A crash
 between remote A2A acceptance and recording the task can still replay input, so delivery is
 not exactly once. On the `memory` store no next process reads the
 inbox, so a process told to stop runs it on until it exits. A message in a thread with no
@@ -1327,5 +1328,4 @@ A crash after Slack accepts a new post but before its timestamp is recorded can 
 repeated card. Pending updates retry after transient errors; delivery is not exactly once.
 An accepted Slack request can outlast lock ownership and overwrite a newer rendering.
 Rejecting its stale acknowledgment protects the stored state, but cannot fence that Slack write.
-Session Connect continuations and URL elicitation have their own lifecycle. The chart
-continues to require one Slack replica with `Recreate` updates.
+Session Connect continuations and URL elicitation have their own lifecycle.
