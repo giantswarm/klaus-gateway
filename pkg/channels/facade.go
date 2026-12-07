@@ -2,6 +2,7 @@ package channels
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -97,21 +98,31 @@ func (f *Facade) clock() time.Time {
 	return time.Now()
 }
 
-// SessionResumable reports whether msg's thread is bound to a Session
-// the controller still knows, so a reply resumes it rather than starting
-// fresh. checked is false when no kagent client is configured or the lookup
-// errored; exists is then meaningless and the caller should stay silent. A
-// binding whose session the controller no longer has is cleared — the thread
-// keeps its agent, its initiator and its grants — so the next turn creates a
-// fresh session, under a new request id (clearBinding). A collaborator's turn
-// that holds neither the session creator's token nor a usable share cannot see
-// the session, so its check is indeterminate rather than a miss. The lookup is
-// bounded by a short timeout:
-// it sits before the turn, so a slow controller must not stall the first
+// ReconcileBinding compares msg's thread's binding with the controller and
+// clears it when the controller no longer has its Session: the thread keeps
+// its agent, its initiator and its grants, and its next turn starts a fresh
+// Session under a new request id (clearBinding). The clear is the row's
+// compare-and-set, so of the callers that find the same Session gone, on any
+// process sharing the store, one gets BindingCleared and the others
+// BindingAbsent. A collaborator's turn that holds neither the Session
+// creator's token nor a usable share cannot see the Session, so its binding
+// stays unverified rather than cleared. The lookup is bounded by a short
+// timeout: it sits before the turn, so a slow controller must not stall the
 // reply.
-func (f *Facade) SessionResumable(ctx context.Context, msg InboundMessage) (exists, checked bool) {
+func (f *Facade) ReconcileBinding(ctx context.Context, msg InboundMessage) BindingResult {
+	result := f.reconcileBinding(ctx, msg)
+	level := slog.LevelDebug
+	if result == BindingCleared {
+		level = slog.LevelInfo
+	}
+	slog.Log(ctx, level, "channels: thread's Session binding reconciled", "record", "binding_reconciled",
+		"channel", msg.Channel, "channel_id", msg.ChannelID, "thread", msg.ThreadID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "result", result)
+	return result
+}
+
+func (f *Facade) reconcileBinding(ctx context.Context, msg InboundMessage) BindingResult {
 	if f == nil || f.Agent == nil || f.Routes == nil {
-		return false, false
+		return BindingUnverified
 	}
 	ctx = withOwnerAuth(ctx, msg)
 	ctx, cancel := context.WithTimeout(ctx, sessionCheckTimeout)
@@ -119,28 +130,42 @@ func (f *Facade) SessionResumable(ctx context.Context, msg InboundMessage) (exis
 	key := threadKey(msg.Channel, msg.ChannelID, msg.ThreadID)
 	entry, ok, err := f.Routes.Get(ctx, key)
 	if err != nil {
-		return false, false
+		return BindingUnverified
 	}
 	entry, ok = f.liveEntry(entry, ok)
 	if !ok || entry.AgentInstanceID == "" {
-		return false, true
+		return BindingAbsent
 	}
 	ctx, ok = f.withSessionAuth(ctx, msg, entry)
 	if !ok {
-		return false, false
+		return BindingUnverified
 	}
 	if _, err := f.Agent.GetSession(ctx, entry.AgentInstanceID); err != nil {
 		if !pkga2a.IsNotFound(err) {
-			return false, false
+			return BindingUnverified
 		}
-		_ = f.Routes.Update(ctx, key, clearBinding(key))
-		return false, true
+		var result BindingResult
+		clearSession := clearBinding(key, entry.AgentInstanceID)
+		if err := f.Routes.Update(ctx, key, func(e *store.Entry, found bool) bool {
+			switch {
+			case !found || e.AgentInstanceID == "":
+				result = BindingAbsent
+			case e.AgentInstanceID != entry.AgentInstanceID:
+				result = BindingUnverified
+			default:
+				result = BindingCleared
+			}
+			return clearSession(e, found)
+		}); err != nil {
+			return BindingUnverified
+		}
+		return result
 	}
-	return true, true
+	return BindingConfirmed
 }
 
-// sessionCheckTimeout bounds the resume existence-check, which runs on the
-// turn's critical path.
+// sessionCheckTimeout bounds the controller lookup of ReconcileBinding and
+// ResetSession, which run on the turn's critical path.
 const sessionCheckTimeout = 3 * time.Second
 
 // ResetSession deletes the Session bound to msg's thread and clears the
@@ -175,7 +200,7 @@ func (f *Facade) ResetSession(ctx context.Context, msg InboundMessage) (bool, er
 	if err := f.Agent.DeleteSession(ctx, entry.AgentInstanceID); err != nil {
 		return false, err
 	}
-	if err := f.Routes.Update(ctx, key, clearBinding(key)); err != nil {
+	if err := f.Routes.Update(ctx, key, clearBinding(key, entry.AgentInstanceID)); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -302,27 +327,26 @@ func noteStreamLost(ctx context.Context, key store.Key, taskID a2apkg.TaskID, er
 		"task_id", string(taskID), "failure_class", ClassifyFailure(err), "error", err)
 }
 
-// clearBinding is the update of key's thread that drops its binding to a
-// Session the controller no longer has (deleted by a reset, or from another
-// surface), and anything that only makes sense with it, keeping the rest of
-// the thread's row. The share goes with the session: it is gone at the
-// controller once the session is. The request id the Session was started
+// clearBinding is the update of key's thread that drops its binding to
+// sessionID, a Session the controller no longer has (deleted by a reset, or
+// from another surface), and anything that only makes sense with it, keeping
+// the rest of the thread's row. A row that binds no Session or another one
+// since it was read is left as it is. The share goes with the session: it is
+// gone at the controller once the session is. The request id the Session was started
 // under goes too: the controller keeps a deleted Session's request id and
 // refuses a start under it ("request_id belongs to a deleted Session"), so the
 // row records it as spent (spendGeneration) and the thread's next start of
 // that agent and workspace takes the next generation. The base and its
 // generation are the row's own, read before the binding is cleared: an update
 // that runs again on the row as stored (Valkey's compare-and-set) spends it
-// once, and a row without a binding (a second reset) spends nothing.
-func clearBinding(key store.Key) func(e *store.Entry, found bool) bool {
+// once, and a row without that binding (a second reset) spends nothing.
+func clearBinding(key store.Key, sessionID string) func(e *store.Entry, found bool) bool {
 	return func(e *store.Entry, found bool) bool {
-		if !found {
+		if !found || sessionID == "" || e.AgentInstanceID != sessionID {
 			return false
 		}
-		if e.AgentInstanceID != "" {
-			base := SynthesizeContextID(key.Channel, key.ChannelID, "", key.ThreadID, e.AgentRef, e.Workspace)
-			spendGeneration(e, base, e.RequestGenerations[base])
-		}
+		base := SynthesizeContextID(key.Channel, key.ChannelID, "", key.ThreadID, e.AgentRef, e.Workspace)
+		spendGeneration(e, base, e.RequestGenerations[base])
 		e.AgentInstanceID, e.TaskID, e.Recovery, e.Share, e.ShareRefusal, e.InstanceCreator, e.Workspace, e.WorkspaceReaders = "", "", nil, nil, nil, "", nil, nil
 		return true
 	}
