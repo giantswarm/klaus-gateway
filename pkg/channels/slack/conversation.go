@@ -176,13 +176,14 @@ func (a *Adapter) settleConversationReply(ctx context.Context, rv store.Review, 
 		// new prompt: it goes only on the person's next Done.
 		a.Logger.Info("slack: conversation reply waits for the person at muster's link", "record", "conversation_connect",
 			"conversation", rv.ID, "tool", rv.Tool, "slack_user", user, "still_asked", accepted)
-		stateID, link, err := a.mintPrompt(ctx, connectorCompletion{slackUser: user, channel: rv.Channel, threadTS: rv.TS, signIn: res.SignIn, conversation: rv.ID, reply: reply}, res.SignIn.URL)
+		promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: user, channel: rv.Channel, threadTS: rv.TS, signIn: res.SignIn, conversation: rv.ID, reply: reply}, res.SignIn.URL)
 		if err != nil {
 			a.Logger.Warn("slack: conversation connect prompt failed", "conversation", rv.ID, "error", err)
+			a.tellPromptUnavailable(ctx, rv.Channel, user, rv.TS)
 			return
 		}
 		text := elicitationPromptText(res.SignIn.Message, fmt.Sprintf(conversationConnectNotice, elicitationLead(accepted), from), link, fmt.Sprintf(conversationConnectTail, from))
-		if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, rv.TS, user, text, link, stateID); err != nil {
+		if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, rv.TS, user, text, link, promptID); err != nil {
 			a.Logger.Warn("slack: conversation connect prompt failed", "conversation", rv.ID, "error", err)
 		}
 		return
@@ -211,7 +212,7 @@ func (a *Adapter) settleConversationReply(ctx context.Context, rv store.Review, 
 
 // resumeConversationReply accepts the sign-in a conversation reply was asked
 // for, as its writer: muster waits for the sign-in, then delivers the reply.
-func (a *Adapter) resumeConversationReply(ctx context.Context, entry connectorCompletion) {
+func (a *Adapter) resumeConversationReply(ctx context.Context, entry elicitationContinuation) {
 	rv, found, err := a.reviews().GetReview(ctx, entry.conversation)
 	if err != nil || !found || rv.Conversation == nil {
 		a.Logger.Warn("slack: conversation lookup after Done failed", "conversation", entry.conversation, "found", found, "error", err)

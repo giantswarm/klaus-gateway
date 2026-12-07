@@ -13,8 +13,7 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
-// prompts returns the store URL elicitation prompts live in: Adapter.Prompts,
-// the gateway's store, or localStore for an adapter given none.
+// prompts uses local storage only when no prompt store was configured.
 func (a *Adapter) prompts() store.PromptStore {
 	if a.Prompts != nil {
 		return a.Prompts
@@ -22,73 +21,70 @@ func (a *Adapter) prompts() store.PromptStore {
 	return a.localStore()
 }
 
-// promptContinuation is connectorCompletion as its prompt record keeps it.
-// The person it is for is the record's For, its return key only the record's
-// hash of it.
-type promptContinuation struct {
-	RequestID     string         `json:"request_id,omitempty"`
-	Channel       string         `json:"channel"`
-	ThreadTS      string         `json:"thread_ts,omitempty"`
-	SignIn        *muster.SignIn `json:"sign_in,omitempty"`
-	Review        string         `json:"review,omitempty"`
-	Deny          bool           `json:"deny,omitempty"`
-	Reason        string         `json:"reason,omitempty"`
-	Answer        *promptAnswer  `json:"answer,omitempty"`
-	Held          *heldMessage   `json:"held,omitempty"`
-	SignInTask    string         `json:"sign_in_task,omitempty"`
-	Conversation  string         `json:"conversation,omitempty"`
-	ReplyChannel  string         `json:"reply_channel,omitempty"`
-	ReplyTS       string         `json:"reply_ts,omitempty"`
-	ElicitationID string         `json:"elicitation_id,omitempty"`
+// storedElicitationContinuation is application state, separate from the MCP
+// wire messages. User identity and return-key verification belong to PromptRecord.
+type storedElicitationContinuation struct {
+	HITLRequestID string                `json:"hitl_request_id,omitempty"`
+	Channel       string                `json:"channel"`
+	ThreadTS      string                `json:"thread_ts,omitempty"`
+	Elicitation   *muster.SignIn        `json:"elicitation,omitempty"`
+	Review        string                `json:"review,omitempty"`
+	Deny          bool                  `json:"deny,omitempty"`
+	Reason        string                `json:"reason,omitempty"`
+	Answer        *storedDecisionAnswer `json:"answer,omitempty"`
+	Held          *heldMessage          `json:"held,omitempty"`
+	TaskID        string                `json:"task_id,omitempty"`
+	Conversation  string                `json:"conversation,omitempty"`
+	ReplyChannel  string                `json:"reply_channel,omitempty"`
+	ReplyTS       string                `json:"reply_ts,omitempty"`
+	ElicitationID string                `json:"elicitation_id,omitempty"`
 }
 
-type promptAnswer struct {
+type storedDecisionAnswer struct {
 	Choice int    `json:"choice,omitempty"`
 	Text   string `json:"text,omitempty"`
 }
 
-func continuationOf(entry connectorCompletion) promptContinuation {
-	c := promptContinuation{
-		RequestID:     entry.requestID,
+func storedContinuationOf(entry elicitationContinuation) storedElicitationContinuation {
+	c := storedElicitationContinuation{
+		HITLRequestID: entry.requestID,
 		Channel:       entry.channel,
 		ThreadTS:      entry.threadTS,
-		SignIn:        entry.signIn,
+		Elicitation:   entry.signIn,
 		Review:        entry.review,
 		Deny:          entry.decision.deny,
 		Reason:        entry.decision.reason,
 		Held:          entry.held,
-		SignInTask:    entry.signInTask,
+		TaskID:        entry.taskID,
 		Conversation:  entry.conversation,
 		ReplyChannel:  entry.reply.channel,
 		ReplyTS:       entry.reply.ts,
 		ElicitationID: entry.elicitationID,
 	}
 	if entry.answer != nil {
-		c.Answer = &promptAnswer{Choice: entry.answer.choice, Text: entry.answer.text}
+		c.Answer = &storedDecisionAnswer{Choice: entry.answer.choice, Text: entry.answer.text}
 	}
 	return c
 }
 
-// completionOf decodes the continuation of the prompt record p.
-func completionOf(p store.PromptRecord) (connectorCompletion, error) {
-	var c promptContinuation
+func decodeContinuation(p store.PromptRecord) (elicitationContinuation, error) {
+	var c storedElicitationContinuation
 	if err := json.Unmarshal(p.Continuation, &c); err != nil {
-		return connectorCompletion{}, fmt.Errorf("decode prompt continuation: %w", err)
+		return elicitationContinuation{}, fmt.Errorf("decode prompt continuation: %w", err)
 	}
-	entry := connectorCompletion{
-		requestID:     c.RequestID,
-		slackUser:     p.For,
+	entry := elicitationContinuation{
+		requestID:     c.HITLRequestID,
+		slackUser:     p.UserID,
 		channel:       c.Channel,
 		threadTS:      c.ThreadTS,
-		signIn:        c.SignIn,
+		signIn:        c.Elicitation,
 		review:        c.Review,
 		decision:      teamReviewDecision{deny: c.Deny, reason: c.Reason},
 		held:          c.Held,
-		signInTask:    c.SignInTask,
+		taskID:        c.TaskID,
 		conversation:  c.Conversation,
 		reply:         conversationReply{channel: c.ReplyChannel, ts: c.ReplyTS},
 		elicitationID: c.ElicitationID,
-		consented:     p.Answered,
 	}
 	if c.Answer != nil {
 		entry.answer = &decisionAnswer{choice: c.Answer.Choice, text: c.Answer.Text}
@@ -96,7 +92,6 @@ func completionOf(p store.PromptRecord) (connectorCompletion, error) {
 	return entry, nil
 }
 
-// returnKeySum is the hash a prompt record keeps of its return key.
 func returnKeySum(key string) []byte {
 	sum := sha256.Sum256([]byte(key))
 	return sum[:]
@@ -107,47 +102,47 @@ func returnKeySum(key string) []byte {
 const returnValueSeparator = "."
 
 // mintPrompt stores entry's completion state for a prompt opening link, for
-// connectorCompletionTTL, and returns the state's ID, which the prompt's
+// elicitationPromptTTL, and returns the state's ID, which the prompt's
 // buttons carry, and the link the prompt shows (promptLink).
-func (a *Adapter) mintPrompt(ctx context.Context, entry connectorCompletion, link string) (stateID, shown string, err error) {
-	stateID = randomToken()
+func (a *Adapter) mintPrompt(ctx context.Context, entry elicitationContinuation, link string) (promptID, shown string, err error) {
+	promptID = randomToken()
 	if entry.elicitationID == "" && entry.signIn != nil {
 		entry.elicitationID = entry.signIn.ElicitationID
 	}
-	shown, returnKey := a.promptLink(link, stateID)
-	continuation, err := json.Marshal(continuationOf(entry))
+	shown, returnKey := a.promptLink(link, promptID)
+	continuation, err := json.Marshal(storedContinuationOf(entry))
 	if err != nil {
 		return "", "", fmt.Errorf("encode prompt continuation: %w", err)
 	}
-	record := store.PromptRecord{For: entry.slackUser, Continuation: continuation, ExpiresAt: time.Now().Add(connectorCompletionTTL)}
+	record := store.PromptRecord{UserID: entry.slackUser, Continuation: continuation, ExpiresAt: time.Now().Add(elicitationPromptTTL)}
 	if returnKey != "" {
 		record.ReturnKeySHA256 = returnKeySum(returnKey)
 	}
-	if err := a.prompts().UpdatePrompt(ctx, stateID, func(p *store.PromptRecord, _ bool) bool {
+	if err := a.prompts().UpdatePrompt(ctx, promptID, func(p *store.PromptRecord, _ bool) bool {
 		*p = record
 		return true
 	}); err != nil {
 		return "", "", fmt.Errorf("store prompt: %w", err)
 	}
-	return stateID, shown, nil
+	return promptID, shown, nil
 }
 
-// answerPrompt marks the live, unanswered prompt stateID answered when
+// answerPrompt marks the live, unanswered prompt promptID answered when
 // counts says the answer counts, and returns its completion state. ok is
 // false when nothing was marked; a store or decoding failure is logged.
-func (a *Adapter) answerPrompt(ctx context.Context, stateID string, counts func(p store.PromptRecord, entry connectorCompletion) bool) (connectorCompletion, bool) {
-	if stateID == "" {
-		return connectorCompletion{}, false
+func (a *Adapter) answerPrompt(ctx context.Context, promptID string, counts func(p store.PromptRecord, entry elicitationContinuation) bool) (elicitationContinuation, bool) {
+	if promptID == "" || ctx.Err() != nil {
+		return elicitationContinuation{}, false
 	}
-	var taken connectorCompletion
+	var taken elicitationContinuation
 	var ok bool
 	var decodeErr error
-	err := a.prompts().UpdatePrompt(ctx, stateID, func(p *store.PromptRecord, found bool) bool {
-		taken, ok, decodeErr = connectorCompletion{}, false, nil
-		if !found || p.Answered {
+	err := a.prompts().UpdatePrompt(ctx, promptID, func(p *store.PromptRecord, found bool) bool {
+		taken, ok, decodeErr = elicitationContinuation{}, false, nil
+		if !found || p.Answered || ctx.Err() != nil {
 			return false
 		}
-		entry, err := completionOf(*p)
+		entry, err := decodeContinuation(*p)
 		if err != nil {
 			decodeErr = err
 			return false
@@ -164,17 +159,17 @@ func (a *Adapter) answerPrompt(ctx context.Context, stateID string, counts func(
 	}
 	if err != nil {
 		a.Logger.Warn("slack: prompt state unavailable, answer continues nothing", "error", err)
-		return connectorCompletion{}, false
+		return elicitationContinuation{}, false
 	}
 	return taken, ok
 }
 
-// takeConnectorAnswer records slackUser's answer to stateID's link, their
-// consent or their decline. ok is true only for the first click of the person
+// takePromptAnswer records slackUser's answer to promptID's prompt.
+// ok is true only for the first click of the person
 // the prompt is for, on a state that is still alive, on any replica.
-func (a *Adapter) takeConnectorAnswer(ctx context.Context, slackUser, stateID string) (connectorCompletion, bool) {
-	return a.answerPrompt(ctx, stateID, func(p store.PromptRecord, _ connectorCompletion) bool {
-		return p.For == slackUser
+func (a *Adapter) takePromptAnswer(ctx context.Context, slackUser, promptID string) (elicitationContinuation, bool) {
+	return a.answerPrompt(ctx, promptID, func(p store.PromptRecord, _ elicitationContinuation) bool {
+		return p.UserID == slackUser
 	})
 }
 
@@ -182,12 +177,12 @@ func (a *Adapter) takeConnectorAnswer(ctx context.Context, slackUser, stateID st
 // value names answered and returns it. The value is the prompt's ID and its
 // return key; the key must match the record's hash. An elicitationID muster
 // appended must be the prompt's own; a sign-in's return carries none.
-func (a *Adapter) takeElicitationReturn(ctx context.Context, value, elicitationID string) (connectorCompletion, bool) {
-	stateID, returnKey, found := strings.Cut(value, returnValueSeparator)
+func (a *Adapter) takeElicitationReturn(ctx context.Context, value, elicitationID string) (elicitationContinuation, bool) {
+	promptID, returnKey, found := strings.Cut(value, returnValueSeparator)
 	if !found || returnKey == "" {
-		return connectorCompletion{}, false
+		return elicitationContinuation{}, false
 	}
-	return a.answerPrompt(ctx, stateID, func(p store.PromptRecord, entry connectorCompletion) bool {
+	return a.answerPrompt(ctx, promptID, func(p store.PromptRecord, entry elicitationContinuation) bool {
 		if len(p.ReturnKeySHA256) == 0 || subtle.ConstantTimeCompare(p.ReturnKeySHA256, returnKeySum(returnKey)) != 1 {
 			return false
 		}
@@ -195,10 +190,10 @@ func (a *Adapter) takeElicitationReturn(ctx context.Context, value, elicitationI
 	})
 }
 
-// dropConnectorCompletions marks the prompts named answered, so the buttons
+// invalidatePrompts marks the prompts named answered, so the buttons
 // that carry them continue nothing and say the prompt was answered until the
 // prompts expire.
-func (a *Adapter) dropConnectorCompletions(ctx context.Context, stateIDs []string) {
+func (a *Adapter) invalidatePrompts(ctx context.Context, stateIDs []string) {
 	for _, id := range stateIDs {
 		err := a.prompts().UpdatePrompt(ctx, id, func(p *store.PromptRecord, found bool) bool {
 			if !found || p.Answered {
@@ -216,20 +211,28 @@ func (a *Adapter) dropConnectorCompletions(ctx context.Context, stateIDs []strin
 // deadPromptNotice is what a Done or Not now of slackUser's that continued
 // nothing tells them: "" for a prompt that is not theirs, which they cannot
 // see anyway.
-func (a *Adapter) deadPromptNotice(ctx context.Context, slackUser, stateID string) string {
+func (a *Adapter) deadPromptNotice(ctx context.Context, slackUser, promptID string) string {
 	var record store.PromptRecord
 	var found bool
-	err := a.prompts().UpdatePrompt(ctx, stateID, func(p *store.PromptRecord, ok bool) bool {
+	err := a.prompts().UpdatePrompt(ctx, promptID, func(p *store.PromptRecord, ok bool) bool {
 		record, found = *p, ok
 		return false
 	})
 	switch {
-	case err != nil || !found:
+	case err != nil:
+		return promptUnavailableNotice
+	case !found:
 		return promptGoneNotice
-	case record.For != slackUser:
+	case record.UserID != slackUser:
 		return ""
 	case record.Answered:
-		return promptAlreadyContinuedNotice
+		return elicitationAnsweredNotice
 	}
 	return promptGoneNotice
+}
+
+func (a *Adapter) tellPromptUnavailable(ctx context.Context, channel, user, thread string) {
+	if err := a.apiClient().postEphemeralText(ctx, channel, user, thread, promptUnavailableNotice); err != nil {
+		a.Logger.Warn("slack: prompt unavailable notice failed", "thread", thread, "error", err)
+	}
 }

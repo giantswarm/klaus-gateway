@@ -604,9 +604,9 @@ func TestWorkspace_SignInChallengeOnTheListingGetsTheConnectPrompt(t *testing.T)
 
 	openConversationIn(t, facade, "C1", "100.000", "U001", "test-agent")
 	sendEvent(t, srv, mention("U001", "<@UBOT> what failed on prod?", "100.000", ""))
-	var buttonURL, stateID string
+	var buttonURL, promptID string
 	var ok bool
-	require.Eventually(t, func() bool { buttonURL, stateID, ok = connectButton(fake); return ok }, flowWait, 20*time.Millisecond,
+	require.Eventually(t, func() bool { buttonURL, promptID, ok = connectButton(fake); return ok }, flowWait, 20*time.Millisecond,
 		"the Connect prompt for the workspace-manager")
 	require.Equal(t, workspaceManagerSignInLink, buttonURL, "muster's own sign-in link, unchanged")
 	require.Contains(t, allText(fake.pathCalls("chat.postEphemeral")), "Sign in to workspace-manager to continue.")
@@ -627,7 +627,7 @@ func TestWorkspace_SignInChallengeOnTheListingGetsTheConnectPrompt(t *testing.T)
 	require.Contains(t, log.String(), "record=session_connect_required")
 
 	wm.challenge("tok1", false)
-	sendSignInConsent(t, srv, "U001", stateID)
+	sendSignInConsent(t, srv, "U001", promptID)
 	require.Eventually(t, func() bool {
 		for _, call := range wm.Calls() {
 			if call.Accepted && call.Tool == workspaceToolsPrefix+"list_workspaces" {
@@ -643,11 +643,11 @@ func TestWorkspace_SignInChallengeOnTheListingGetsTheConnectPrompt(t *testing.T)
 }
 
 // sendSignInConsent posts user's click on a Connect prompt's Done button
-// carrying stateID, on an ephemeral prompt.
-func sendSignInConsent(t *testing.T, srv *httptest.Server, user, stateID string) {
+// carrying promptID, on an ephemeral prompt.
+func sendSignInConsent(t *testing.T, srv *httptest.Server, user, promptID string) {
 	t.Helper()
 	postInteraction(t, srv, map[string]any{
 		"type": "block_actions", "user": map[string]any{"id": user}, "container": map[string]any{"type": "message", "is_ephemeral": true},
-		"actions": []any{map[string]any{"action_id": "elicitation_done", "value": stateID}},
+		"actions": []any{map[string]any{"action_id": "elicitation_done", "value": promptID}},
 	})
 }

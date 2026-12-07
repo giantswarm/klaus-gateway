@@ -117,20 +117,21 @@ const signInButtonLabel = "Sign in"
 // name.
 const musterCallToolMetaTool = "call_tool"
 
-// connectorCompletionTTL bounds a URL elicitation prompt's completion state:
+// elicitationPromptTTL bounds a URL elicitation prompt's completion state:
 // the window between the prompt posting and the person's Done or muster's
 // return. Matched to the longest a muster approval can be decided
 // (approval.ttl, at most 30m); past it Done says the prompt can no longer
 // continue.
-const connectorCompletionTTL = 30 * time.Minute
+const elicitationPromptTTL = 30 * time.Minute
 
 // What a Done or Not now that continues nothing tells the person: the prompt
 // was answered already (an earlier click, muster's return, or its flow
 // settled otherwise), or the prompt store has no record of it (past
-// connectorCompletionTTL, or a restart on the memory store).
+// elicitationPromptTTL, or a restart on the memory store).
 const (
-	promptAlreadyContinuedNotice = "This prompt was already answered."
-	promptGoneNotice             = "This prompt can no longer continue: it is older than 30 minutes, or the app restarted and lost it. Ask again (send your message again or click again where you started) to get a new prompt."
+	elicitationAnsweredNotice = "This prompt was already answered."
+	promptUnavailableNotice   = "This prompt could not be read or saved right now. Try again in a moment."
+	promptGoneNotice          = "This prompt can no longer continue: it is older than 30 minutes, or the app restarted and lost it. Ask again (send your message again or click again where you started) to get a new prompt."
 )
 
 // Texts of a task paused on an MCP server's URL elicitation

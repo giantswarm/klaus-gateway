@@ -349,6 +349,17 @@ minutes (muster's longest `approval.ttl`), so a click or return continues the pr
 process, the first one only. Past the 30 minutes, or after a restart on `routing.store: memory`,
 nothing continues: *Done* says the prompt can no longer continue.
 
+A prompt record is local application state, not an OAuth grant. *Done* and the browser return
+request a retry; the server decides whether the out-of-band interaction succeeded. MCP
+[2026-07-28 URL elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#example-request-sensitive-data)
+uses an `accept` input response and echoes `requestState`; the
+[2025-11-25 fallback](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation#url-elicitation-required-error)
+retries the original call after `URLElicitationRequiredError`. The browser return's `prompt`
+parameter and muster's `redirect` parameter are application conventions, not OAuth `state`
+or `redirect_uri`, nor `notifications/elicitation/complete`. `HEAD` reads only response headers.
+The atomic answer permits one continuation attempt. A crash after that write can interrupt
+the attempt; it is not automatically replayed because arbitrary tool calls may have side effects.
+
 **Not now.** The gateway's own prompts (Session start, decision, team review, conversation reply)
 also carry *Not now* (`connector_decline`, `value` the completion state). The first click by the
 prompt's person declines to muster (`decline`; nothing is sent on a `-32042` elicitation), drops
@@ -652,7 +663,8 @@ for seven days (see [`POST /reviews`](api.md#post-reviews)): on a store that out
 a gateway restart changes nothing for the team, and a click on a review the gateway no longer
 holds — seven days passed, or `routing.store: memory` restarted — rewrites the message to say it
 expired. The completion state behind a review's *Done* button is a prompt record in the same
-store for 30 minutes: on `valkey` and `bolt` its click continues after a restart, on any process;
+store for 30 minutes: on `valkey` its click reaches any replica; on `bolt` it continues after
+restarting on the same file;
 past the 30 minutes, or after a restart on `memory`, it says the prompt can no longer continue,
 and the person clicks *Approve* again.
 

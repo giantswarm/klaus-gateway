@@ -485,8 +485,8 @@ type DedupStore interface {
 // state, not an OAuth grant or an MCP elicitation: the adapter's continuation
 // carries those as it got them.
 type PromptRecord struct {
-	// For is the channel user the prompt asks; only their answer counts.
-	For string `json:"for"`
+	// UserID is the channel user the prompt asks; only their answer counts.
+	UserID string `json:"user_id"`
 	// Answered is set by the first answer that counts. The record stays until
 	// it expires so a later answer is told the prompt was answered.
 	Answered bool `json:"answered,omitempty"`

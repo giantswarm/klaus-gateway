@@ -176,6 +176,15 @@ or `helm/`. Add a line when a review finds a new one.
   random key; the record keeps only the key's SHA-256, compared in constant time. The
   surfaces of a Session start's prompt (its waiting line, DM card and prompt ids) are in the
   thread row's `held`, taken in one write when the start settles (#650).
+  Prompt claiming runs inside admitted lifecycle work; a stopped adapter leaves it unanswered.
+  This guarantees one continuation attempt per prompt, not delivery after a crash between
+  claiming and execution. Arbitrary tool calls are not automatically replayed.
+  Session prompt presentation is serialized under `session-connect:<thread key>`, so a
+  stale posting snapshot cannot overwrite another process's settlement. The continuation
+  remains usable even if its presentation could not be recorded. Distinct prompts hold
+  distinct messages; the atomic answer guarantee applies to each prompt.
+  MCP retries echo the exact `requestState` and use distinct JSON-RPC request IDs, including
+  across process restarts; the SDK integration and its upstream exit are in `docs/development.md`.
 - **An inbox snapshot is rechecked under the turn lock.** Two processes can read the same
   next message; only one may dispatch it. A stale reader cannot park input that has already
   left the inbox. Thread access is checked again when parking, and an access decision checks

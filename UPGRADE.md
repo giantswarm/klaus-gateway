@@ -9,7 +9,7 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next - URL elicitation prompts continue on any process
+## 4.22.4 - URL elicitation prompt persistence
 
 A URL elicitation prompt (a sign-in or an approval at muster's link, before a Session starts, on
 a paused task, a team review, a decision or a conversation reply) now keeps what its *Done*,
@@ -18,6 +18,10 @@ a paused task, a team review, a decision or a conversation reply) now keeps what
 with `route:` swapped for `prompt:`); the Valkey user needs the commands it has on
 `klaus-gateway:dedup:` (`GET`, `EVAL`, and `SET` and `DEL` from the update script) on those keys. On `bolt` the prompts go into a new `prompts` bucket. The
 record keeps the SHA-256 of the prompt link's return key, never the key.
+
+Valkey shares prompts across replicas; Bolt preserves them for the next process opening the
+same file. Memory remains local to one process. A recorded answer permits one continuation
+attempt; a crash during that attempt does not automatically retry arbitrary tool calls.
 
 The return link's `prompt` parameter now carries the prompt's id and its key. A prompt posted
 by an older gateway continues nothing after the upgrade: its *Done* says the prompt can no

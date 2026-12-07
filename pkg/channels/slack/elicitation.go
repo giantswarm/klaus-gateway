@@ -78,25 +78,25 @@ func elicitationOpenButtonLabel(link string) string {
 
 // elicitationDoneButton is a URL elicitation prompt's Done button carrying the
 // prompt's completion state.
-func elicitationDoneButton(stateID string) map[string]any {
+func elicitationDoneButton(promptID string) map[string]any {
 	return map[string]any{
 		bkType:     bkButton,
 		bkText:     map[string]any{bkType: bkPlainText, bkText: elicitationDoneLabel},
 		bkActionID: elicitationDone,
-		bkValue:    stateID,
+		bkValue:    promptID,
 	}
 }
 
 // promptLink is the link a URL elicitation prompt opens, and the prompt's
 // return key when the link carries the gateway's return: a link on muster's
-// origin gets the configured return naming stateID with a fresh key
+// origin gets the configured return naming promptID with a fresh key
 // (muster.ReturnLink), and loses any redirect it brought. Any other link is
 // opened as its server gave it and gets no key, so no return resumes its
 // prompt. A link the return would make unshowable is kept without one.
-func (a *Adapter) promptLink(link, stateID string) (shown, returnKey string) {
+func (a *Adapter) promptLink(link, promptID string) (shown, returnKey string) {
 	if a.ElicitationReturnURL != "" {
 		key := randomToken()
-		value := stateID + returnValueSeparator + key
+		value := promptID + returnValueSeparator + key
 		withReturn := muster.ReturnLink(link, a.MusterURL, a.ElicitationReturnURL+"?"+url.Values{returnPromptParam: {value}}.Encode())
 		if withReturn != link && muster.ValidateSignInURL(withReturn) == nil {
 			return withReturn, key
@@ -110,12 +110,14 @@ func (a *Adapter) promptLink(link, stateID string) (shown, returnKey string) {
 // for runs what the prompt holds; any other continues nothing and says why
 // (tellDeadPrompt).
 func (a *Adapter) handleElicitationDone(ctx context.Context, click promptClick) {
-	entry, ok := a.takeConnectorAnswer(ctx, click.slackUser, click.stateID)
-	if !ok {
-		a.tellDeadPrompt(ctx, click)
-		return
-	}
-	a.background(func(ctx context.Context) { a.continueAfterConsent(ctx, entry, click.continuationURL()) })
+	a.background(func(ctx context.Context) {
+		entry, ok := a.takePromptAnswer(ctx, click.slackUser, click.promptID)
+		if !ok {
+			a.tellDeadPrompt(ctx, click)
+			return
+		}
+		a.continueAfterElicitation(ctx, entry, click.continuationURL())
+	})
 }
 
 // HandleElicitationReturn serves ElicitationReturnPath: muster's browser
@@ -130,15 +132,20 @@ func (a *Adapter) HandleElicitationReturn(w http.ResponseWriter, r *http.Request
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
-	query := r.URL.Query()
-	if entry, ok := a.takeElicitationReturn(r.Context(), query.Get(returnPromptParam), query.Get(elicitationIDParam)); ok {
-		a.background(func(ctx context.Context) { a.continueAfterConsent(ctx, entry, "") })
-	}
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
+	if r.Method == http.MethodHead {
+		return
+	}
+	query := r.URL.Query()
+	a.background(func(ctx context.Context) {
+		if entry, ok := a.takeElicitationReturn(ctx, query.Get(returnPromptParam), query.Get(elicitationIDParam)); ok {
+			a.continueAfterElicitation(ctx, entry, "")
+		}
+	})
 	_, _ = w.Write([]byte(elicitationReturnPage))
 }

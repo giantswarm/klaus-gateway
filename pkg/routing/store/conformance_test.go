@@ -398,7 +398,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		s := factory(t)
 		ctx := t.Context()
 		posted := store.PromptRecord{
-			For:             "U1",
+			UserID:          "U1",
 			ReturnKeySHA256: []byte{1, 2, 3},
 			Continuation:    json.RawMessage(`{"thread":"T1"}`),
 			ExpiresAt:       time.Now().Add(time.Hour),
@@ -411,7 +411,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		}))
 		got, found := readPrompt(t, s, "P1")
 		require.True(t, found)
-		require.Equal(t, posted.For, got.For)
+		require.Equal(t, posted.UserID, got.UserID)
 		require.False(t, got.Answered)
 		require.Equal(t, posted.ReturnKeySHA256, got.ReturnKeySHA256)
 		require.JSONEq(t, string(posted.Continuation), string(got.Continuation))
@@ -569,7 +569,7 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		first, second := factory(t)
 		ctx := t.Context()
 		require.NoError(t, first.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, _ bool) bool {
-			*p = store.PromptRecord{For: "U1", ExpiresAt: time.Now().Add(time.Hour)}
+			*p = store.PromptRecord{UserID: "U1", ExpiresAt: time.Now().Add(time.Hour)}
 			return true
 		}))
 		const perStore = 16

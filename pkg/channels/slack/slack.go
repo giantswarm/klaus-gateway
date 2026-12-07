@@ -241,9 +241,9 @@ type Adapter struct {
 	cmdHandler http.Handler      // slash commands endpoint; nil in socketmode
 	socketMode *socketModeClient // the Socket Mode connection Open runs; nil in Events API mode
 
-	accountLinkMu        sync.Mutex
-	accountLinkLocks     map[store.Key]*accountLinkLock
-	accountLinkResponses map[userThread]accountLinkResponse
+	promptPresentationMu    sync.Mutex
+	promptPresentationLocks map[string]*promptPresentationLock
+	accountLinkResponses    map[userThread]accountLinkResponse
 
 	// seenThreadsMu guards seenThreads, the threads this process has handled a
 	// turn in. Deliberately in-memory: "first sight" means first sight by THIS

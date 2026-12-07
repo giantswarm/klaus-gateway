@@ -874,17 +874,17 @@ func formResumeText(answers [][]string) string {
 }
 
 // promptClickOf is a block_actions click on a URL elicitation prompt's Done
-// or Not now carrying stateID. Only an ephemeral prompt is rewritten through
+// or Not now carrying promptID. Only an ephemeral prompt is rewritten through
 // the click's response_url; a card, a real message, is rewritten in place by
 // its own flow.
-func promptClickOf(payload interactionPayload, stateID string) promptClick {
+func promptClickOf(payload interactionPayload, promptID string) promptClick {
 	threadTS := payload.Container.ThreadTS
 	if threadTS == "" {
 		threadTS = payload.Message.ThreadTS
 	}
 	return promptClick{
 		slackUser:   payload.User.ID,
-		stateID:     stateID,
+		promptID:    promptID,
 		responseURL: payload.ResponseURL,
 		ephemeral:   payload.Container.IsEphemeral,
 		threadTS:    threadTS,
