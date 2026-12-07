@@ -234,8 +234,8 @@ func TestCompleteTurn_ErrorAbandonAndNoTimer(t *testing.T) {
 func TestCompleteTurn_RecordsTokenUsage(t *testing.T) {
 	h := &recordingHandler{}
 	ctx, timer := BeginTurn(context.Background(), "slack", time.Time{})
-	timer.AddUsage(TurnUsage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120})
-	timer.AddUsage(TurnUsage{InputTokens: 50, OutputTokens: 5, TotalTokens: 55})
+	timer.AddUsage(TokenUsage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120})
+	timer.AddUsage(TokenUsage{InputTokens: 50, OutputTokens: 5, TotalTokens: 55})
 	CompleteTurn(ctx, slog.New(h), nil, "slack", OutcomeCompleted, nil)
 
 	records := h.find("record", RecordTurnComplete)

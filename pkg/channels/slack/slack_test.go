@@ -2827,7 +2827,7 @@ func TestStartingFresh_ReplyToAPausedTaskIsNotReconciled(t *testing.T) {
 func TestUsage_DMTopLevelGetsGuidance(t *testing.T) {
 	fake := newFakeSlackAPI()
 	gw := &stubGateway{usageByThread: map[string]channels.SessionUsage{
-		"100.000": {LastTask: channels.TurnUsage{InputTokens: 10, OutputTokens: 5}},
+		"100.000": {LastTask: channels.TokenUsage{InputTokens: 10, OutputTokens: 5}},
 	}}
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL)
 
@@ -2857,7 +2857,7 @@ func TestUsage_ChannelFreshThreadGetsGuidance(t *testing.T) {
 func TestUsage_InThreadReportsTheSession(t *testing.T) {
 	fake := newFakeSlackAPI()
 	gw := &stubGateway{usageByThread: map[string]channels.SessionUsage{
-		"100.000": {LastTask: channels.TurnUsage{InputTokens: 7, OutputTokens: 3}, Session: channels.TurnUsage{InputTokens: 9, OutputTokens: 4}},
+		"100.000": {LastTask: channels.TokenUsage{InputTokens: 7, OutputTokens: 3}, Session: channels.TokenUsage{InputTokens: 9, OutputTokens: 4}},
 	}}
 	_, srv := newEventsAdapter(t, gw, fake.server(t).URL, channelMode)
 

@@ -52,9 +52,11 @@ func TestSessionUsage_SumsTheSessionTasks(t *testing.T) {
 	usage, ok, err := facade.SessionUsage(t.Context(), msg)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, channels.TurnUsage{InputTokens: 35, OutputTokens: 25, TotalTokens: 60}, usage.LastTask)
-	require.Equal(t, channels.TurnUsage{InputTokens: 135, OutputTokens: 75, TotalTokens: 210}, usage.Session)
+	require.Equal(t, channels.TokenUsage{InputTokens: 35, OutputTokens: 25, TotalTokens: 60}, usage.LastTask)
+	require.Equal(t, channels.TokenUsage{InputTokens: 135, OutputTokens: 75, TotalTokens: 210}, usage.Session)
 	require.False(t, usage.Partial)
+	require.Equal(t, 3, usage.TasksRead)
+	require.Equal(t, 3, usage.TasksTotal)
 
 	require.Len(t, agent.listed, 2)
 	first := agent.listed[0]
@@ -79,6 +81,9 @@ func TestSessionUsage_PartialPastThePageCap(t *testing.T) {
 	require.True(t, usage.Partial)
 	require.Len(t, agent.listed, 20)
 	require.Equal(t, 20, usage.Session.InputTokens)
+	require.Equal(t, 20, usage.TasksRead)
+	require.Equal(t, 25, usage.TasksTotal)
+	require.Zero(t, usage.LastTask, "the unread tasks may hold the last turn")
 }
 
 func TestSessionUsage_NothingToReport(t *testing.T) {

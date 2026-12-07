@@ -43,8 +43,8 @@ func newUsageAdapter(gw *usageGateway) *Adapter {
 // as the person asking: any replica answers the same.
 func TestUsageReport_FromTheSession(t *testing.T) {
 	gw := &usageGateway{ok: true, usage: channels.SessionUsage{
-		LastTask: channels.TurnUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50},
-		Session:  channels.TurnUsage{InputTokens: 130, OutputTokens: 70, TotalTokens: 200},
+		LastTask: channels.TokenUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50},
+		Session:  channels.TokenUsage{InputTokens: 130, OutputTokens: 70, TotalTokens: 200},
 	}}
 	a := newUsageAdapter(gw)
 	ctx := pkga2a.WithForwardedToken(t.Context(), "fixture-person-token")
@@ -53,7 +53,7 @@ func TestUsageReport_FromTheSession(t *testing.T) {
 	require.Contains(t, report, "Last turn — in 30 · out 20")
 	require.Contains(t, report, "Session — in 130 · out 70")
 	require.NotContains(t, report, "total", "the card shows no total: Anthropic models report none")
-	require.NotContains(t, report, "first tasks only")
+	require.NotContains(t, report, "at least")
 
 	require.Len(t, gw.asked, 1)
 	asked := gw.asked[0]
@@ -65,9 +65,16 @@ func TestUsageReport_FromTheSession(t *testing.T) {
 	require.Equal(t, "kagent/sre-agent", asked.AgentRef)
 }
 
+// A Session with more tasks than one report reads shows a lower bound and no
+// last turn: whether the unread tasks are the oldest or the newest depends on
+// the controller's listing order.
 func TestUsageReport_PartialSession(t *testing.T) {
-	a := newUsageAdapter(&usageGateway{ok: true, usage: channels.SessionUsage{Partial: true}})
-	require.Contains(t, a.usageReport(t.Context(), "U1", "T1", "C1"), "first tasks only")
+	a := newUsageAdapter(&usageGateway{ok: true, usage: channels.SessionUsage{
+		Session: channels.TokenUsage{InputTokens: 10, OutputTokens: 5}, TasksRead: 2000, TasksTotal: 2400, Partial: true,
+	}})
+	report := a.usageReport(t.Context(), "U1", "T1", "C1")
+	require.Contains(t, report, "Session — at least in 10 · out 5, from 2000 of its 2400 tasks")
+	require.NotContains(t, report, "Last turn")
 }
 
 // A thread without a Session, a top-level DM message among them, gets the
@@ -89,13 +96,13 @@ func TestBatchedWriter_SumsUsageAcrossTurn(t *testing.T) {
 	ctx, timer := channels.BeginTurn(t.Context(), ChannelName, time.Now())
 
 	ch := make(chan channels.OutboundDelta, 3)
-	ch <- channels.OutboundDelta{Usage: &channels.TurnUsage{InputTokens: 100, OutputTokens: 50, TotalTokens: 150}}
-	ch <- channels.OutboundDelta{Usage: &channels.TurnUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50}}
+	ch <- channels.OutboundDelta{Usage: &channels.TokenUsage{InputTokens: 100, OutputTokens: 50, TotalTokens: 150}}
+	ch <- channels.OutboundDelta{Usage: &channels.TokenUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50}}
 	ch <- channels.OutboundDelta{Done: true}
 	close(ch)
 
 	require.NoError(t, w.run(ctx, ch))
-	require.Equal(t, channels.TurnUsage{InputTokens: 130, OutputTokens: 70, TotalTokens: 200}, timer.Usage())
+	require.Equal(t, channels.TokenUsage{InputTokens: 130, OutputTokens: 70, TotalTokens: 200}, timer.Usage())
 }
 
 // A tool storm puts nothing on the thread: no message, no post, however many

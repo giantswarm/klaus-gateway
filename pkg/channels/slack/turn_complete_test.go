@@ -105,10 +105,10 @@ func TestDispatch_EmitsTurnCompleteRecord(t *testing.T) {
 	gw := &fakeGateway{Facade: newMemoryRecorder(), deltas: []channels.OutboundDelta{
 		{Kind: channels.DeltaToolActivity, Tool: &channels.ToolActivity{Name: "get_pods", Kind: channels.ToolCall, CallID: "c1"}},
 		{Kind: channels.DeltaToolActivity, Tool: &channels.ToolActivity{Name: "get_pods", Kind: channels.ToolResult, CallID: "c1"}},
-		{Usage: &channels.TurnUsage{InputTokens: 100, OutputTokens: 50, TotalTokens: 150}},
+		{Usage: &channels.TokenUsage{InputTokens: 100, OutputTokens: 50, TotalTokens: 150}},
 		{Content: "pong"},
 		{Content: "!"},
-		{Usage: &channels.TurnUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50}},
+		{Usage: &channels.TokenUsage{InputTokens: 30, OutputTokens: 20, TotalTokens: 50}},
 		{Done: true},
 	}}
 	a, h, rec := newRecordedAdapter(t, gw)

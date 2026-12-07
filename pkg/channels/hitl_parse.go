@@ -274,15 +274,15 @@ func (p *HitlPrompt) summary() string {
 	return p.ToolName
 }
 
-// parseTurnUsage reads kagent's usage object from an artifact's metadata.
+// parseTokenUsage reads kagent's usage object from an artifact's metadata.
 // Returns nil when no usage object is present. Every field is optional (a
 // provider populates only what it reports).
-func parseTurnUsage(md map[string]any) *TurnUsage {
+func parseTokenUsage(md map[string]any) *TokenUsage {
 	raw, ok := md[mdUsageCanonical].(map[string]any)
 	if !ok {
 		return nil
 	}
-	return &TurnUsage{
+	return &TokenUsage{
 		InputTokens:  mdInt(raw, usagePromptTokens),
 		OutputTokens: mdInt(raw, usageCompletionTokens),
 		TotalTokens:  mdInt(raw, usageTotalTokens),

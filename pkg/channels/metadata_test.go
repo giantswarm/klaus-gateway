@@ -72,14 +72,14 @@ func TestMapA2AEvent_ArtifactCarriesUsage(t *testing.T) {
 	require.Equal(t, DeltaText, deltas[0].Kind)
 	require.Equal(t, "16 nodes", deltas[0].Content)
 	require.NotNil(t, deltas[1].Usage)
-	require.Equal(t, TurnUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}, *deltas[1].Usage)
+	require.Equal(t, TokenUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}, *deltas[1].Usage)
 }
 
 // One usage delta per artifact that carries usage, so a turn of four LLM calls
 // sums four calls, never one call twice.
 func TestMapA2AEvent_OneUsageDeltaPerCall(t *testing.T) {
 	m := newEventMapper()
-	var usages []TurnUsage
+	var usages []TokenUsage
 	for i := range 4 {
 		ev := &a2apkg.TaskArtifactUpdateEvent{Artifact: &a2apkg.Artifact{
 			ID:       a2apkg.ArtifactID(string(rune('a' + i))),
@@ -312,7 +312,7 @@ func TestMapA2AEvent_MessageIsACompleteReply(t *testing.T) {
 
 func TestOutboundDelta_IsZero(t *testing.T) {
 	require.True(t, OutboundDelta{}.isZero())
-	require.False(t, OutboundDelta{Usage: &TurnUsage{}}.isZero())
+	require.False(t, OutboundDelta{Usage: &TokenUsage{}}.isZero())
 	require.False(t, OutboundDelta{Kind: DeltaToolActivity, Content: "x"}.isZero())
 	require.False(t, OutboundDelta{Tool: &ToolActivity{Name: "x"}}.isZero())
 }
@@ -361,7 +361,7 @@ func TestEventMapper_ArtifactReplaceCountsTheCallOnce(t *testing.T) {
 	m := newEventMapper()
 	final := artifactUpdate("a", false, true, a2apkg.NewTextPart("I'll look for the right tools."))
 	final.Artifact.Metadata = usageMeta(120, 30, 150)
-	var usages []TurnUsage
+	var usages []TokenUsage
 	var text []string
 	for _, ev := range []a2apkg.Event{
 		artifactUpdate("a", false, false, a2apkg.NewTextPart("I'll look for ")),
@@ -377,12 +377,12 @@ func TestEventMapper_ArtifactReplaceCountsTheCallOnce(t *testing.T) {
 			}
 		}
 	}
-	require.Equal(t, []TurnUsage{{InputTokens: 120, OutputTokens: 30, TotalTokens: 150}}, usages)
+	require.Equal(t, []TokenUsage{{InputTokens: 120, OutputTokens: 30, TotalTokens: 150}}, usages)
 	require.Equal(t, []string{"I'll look for ", "the right tools."}, text)
 }
 
-func usagesOf(deltas []OutboundDelta) []TurnUsage {
-	var usages []TurnUsage
+func usagesOf(deltas []OutboundDelta) []TokenUsage {
+	var usages []TokenUsage
 	for _, d := range deltas {
 		if d.Usage != nil {
 			usages = append(usages, *d.Usage)
@@ -407,7 +407,7 @@ func completedTaskWithUsage() *a2apkg.Task {
 // the terminal delta.
 func TestEventMapper_CompletedTaskCountsArtifactUsage(t *testing.T) {
 	deltas := newEventMapper().deltas(completedTaskWithUsage())
-	require.Equal(t, []TurnUsage{
+	require.Equal(t, []TokenUsage{
 		{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
 		{InputTokens: 200, OutputTokens: 40, TotalTokens: 240},
 	}, usagesOf(deltas))

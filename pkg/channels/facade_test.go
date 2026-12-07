@@ -215,7 +215,11 @@ func (a *fakeAgent) ListTasks(ctx context.Context, req *a2apkg.ListTasksRequest)
 	if page >= len(a.taskPages) {
 		return &a2apkg.ListTasksResponse{}, nil
 	}
-	response := &a2apkg.ListTasksResponse{Tasks: a.taskPages[page]}
+	total := 0
+	for _, tasks := range a.taskPages {
+		total += len(tasks)
+	}
+	response := &a2apkg.ListTasksResponse{Tasks: a.taskPages[page], TotalSize: total}
 	if page+1 < len(a.taskPages) {
 		response.NextPageToken = strconv.Itoa(page + 1)
 	}
@@ -1414,13 +1418,13 @@ func TestFacade_RecoverTurnDeliveryDeliversAFinishedTask(t *testing.T) {
 		ch, err := f.RecoverTurnDelivery(t.Context(), slackMsg(""), "task-7")
 		require.NoError(t, err)
 		deltas := drain(t, ch)
-		var usages []channels.TurnUsage
+		var usages []channels.TokenUsage
 		for _, d := range deltas {
 			if d.Usage != nil {
 				usages = append(usages, *d.Usage)
 			}
 		}
-		require.ElementsMatch(t, []channels.TurnUsage{
+		require.ElementsMatch(t, []channels.TokenUsage{
 			{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
 			{InputTokens: 200, OutputTokens: 40, TotalTokens: 240},
 		}, usages)

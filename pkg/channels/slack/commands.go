@@ -385,7 +385,20 @@ func (a *Adapter) handleCommand(ctx context.Context, cmd *command, slackUser, sl
 		// The usage and the model line are read from the kagent controller as
 		// the caller: the controller serves nothing to the gateway's own
 		// identity.
-		reply(a.usageReport(a.withCallerToken(ctx, slackUser), slackUser, threadID, slackChannel))
+		if a.OBO != nil {
+			token, err := a.OBO.TokenFor(ctx, slackUser)
+			switch {
+			case errors.Is(err, musterlink.ErrNotLinked):
+				ephemeralReply(usageSignInNotice)
+				return true
+			case err != nil:
+				a.Logger.Warn("slack: usage token lookup failed", "user", slackUser, "error", err)
+				ephemeralReply(tokenErrorNotice)
+				return true
+			}
+			ctx = pkga2a.WithForwardedToken(ctx, token)
+		}
+		reply(a.usageReport(ctx, slackUser, threadID, slackChannel))
 		return true
 	}
 

@@ -229,12 +229,12 @@ const (
 	DeltaNarration                     // interim prose the agent wrote before firing its tool calls
 )
 
-// TurnUsage holds the token counts reported for a turn, in provider-neutral
+// TokenUsage holds token counts (one LLM call's, a turn's or a Session's), in provider-neutral
 // terms aligned with the OpenTelemetry GenAI semantic conventions
 // (gen_ai.usage.input_tokens / gen_ai.usage.output_tokens). Each producer maps
 // its own vocabulary in (kagent/genai candidatesTokenCount, OpenAI
 // completion_tokens, ...). Any field the provider does not report stays zero.
-type TurnUsage struct {
+type TokenUsage struct {
 	InputTokens  int // gen_ai.usage.input_tokens
 	OutputTokens int // gen_ai.usage.output_tokens
 	TotalTokens  int // provider-reported total; no OTel semconv key (usually input+output)
@@ -280,7 +280,7 @@ type OutboundDelta struct {
 	Prompt *HitlPrompt
 	// Usage is set on a usage-only delta, one for each LLM call whose artifact
 	// carries usage; nil otherwise.
-	Usage *TurnUsage
+	Usage *TokenUsage
 	// Tool is populated on DeltaToolActivity deltas with the tool call or result;
 	// nil otherwise.
 	Tool *ToolActivity

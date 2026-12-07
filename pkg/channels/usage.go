@@ -11,8 +11,9 @@ import (
 // usageListTimeout bounds the whole task listing behind one SessionUsage.
 const usageListTimeout = 10 * time.Second
 
-// usageListPageSize is the A2A ListTasks page size SessionUsage asks for, the
-// largest kagent serves.
+// usageListPageSize is the A2A ListTasks page size SessionUsage asks for,
+// the largest the specification allows (A2A §3.1.4, pageSize 1 to 100). A
+// server may return fewer to keep a page within its message size limit.
 const usageListPageSize = 100
 
 // usageListMaxPages caps the pages one SessionUsage reads, so a Session with
@@ -22,13 +23,18 @@ const usageListMaxPages = 20
 // SessionUsage is the token usage of a thread's current Session, summed from
 // the usage its tasks' artifacts record.
 type SessionUsage struct {
-	// LastTask is the usage of the Session's most recently updated task that
-	// reports any.
-	LastTask TurnUsage
-	// Session is the usage of every task the Session lists.
-	Session TurnUsage
-	// Partial reports that the listing stopped at usageListMaxPages, so
-	// Session counts only the tasks read.
+	// LastTask is the usage of the most recently updated task that records
+	// any. It is zero when Partial: A2A §3.1.4 lists the most recently
+	// updated tasks first, but kagent lists them oldest first
+	// (kagent-dev/kagent#3789), so the tasks left unread may hold it.
+	LastTask TokenUsage
+	// Session is the usage of every task read.
+	Session TokenUsage
+	// TasksRead is how many of the Session's tasks were read, and TasksTotal
+	// how many the controller reports it has (ListTasksResponse.totalSize).
+	TasksRead, TasksTotal int
+	// Partial reports that the listing stopped at usageListMaxPages with
+	// tasks left unread.
 	Partial bool
 }
 
@@ -70,13 +76,15 @@ func (f *Facade) SessionUsage(ctx context.Context, msg InboundMessage) (SessionU
 	}
 	for page := 0; ; page++ {
 		if page == usageListMaxPages {
-			usage.Partial = true
+			usage.Partial, usage.LastTask = true, TokenUsage{}
 			break
 		}
 		listed, err := f.Agent.ListTasks(ctx, request)
 		if err != nil {
 			return SessionUsage{}, false, fmt.Errorf("channels: list session tasks: %w", err)
 		}
+		usage.TasksRead += len(listed.Tasks)
+		usage.TasksTotal = max(listed.TotalSize, usage.TasksRead)
 		for _, task := range listed.Tasks {
 			taskUsage, ok := artifactUsage(task)
 			if !ok {
@@ -98,19 +106,19 @@ func (f *Facade) SessionUsage(ctx context.Context, msg InboundMessage) (SessionU
 
 // artifactUsage sums the usage task's artifacts record, one count per
 // artifact as a turn's stream counts it (eventMapper.taskUsageDeltas).
-func artifactUsage(task *a2apkg.Task) (TurnUsage, bool) {
+func artifactUsage(task *a2apkg.Task) (TokenUsage, bool) {
 	if task == nil {
-		return TurnUsage{}, false
+		return TokenUsage{}, false
 	}
 	var (
-		total TurnUsage
+		total TokenUsage
 		ok    bool
 	)
 	for _, artifact := range task.Artifacts {
 		if artifact == nil {
 			continue
 		}
-		if usage := parseTurnUsage(artifact.Metadata); usage != nil {
+		if usage := parseTokenUsage(artifact.Metadata); usage != nil {
 			total, ok = total.add(*usage), true
 		}
 	}
@@ -124,7 +132,7 @@ func statusTime(task *a2apkg.Task) time.Time {
 	return *task.Status.Timestamp
 }
 
-func (u TurnUsage) add(other TurnUsage) TurnUsage {
+func (u TokenUsage) add(other TokenUsage) TokenUsage {
 	u.InputTokens += other.InputTokens
 	u.OutputTokens += other.OutputTokens
 	u.TotalTokens += other.TotalTokens

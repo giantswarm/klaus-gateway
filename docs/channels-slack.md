@@ -1090,11 +1090,14 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
 - **`usage` reads the thread's Session from the controller.** It lists the Session's tasks
   with A2A `ListTasks` (the Session as `contextId`, with artifacts), as the person asking, and
   sums the `kagent.dev/a2a/usage` their artifacts record: **Last turn** is the most recently
-  updated task, **Session** every task, read 100 at a time up to 20 pages (beyond that the
-  reply says it counts the first tasks only). The gateway keeps no usage of its own, so every
-  replica answers the same and a restart loses nothing. A message in a thread with no Session,
-  a top-level DM message among them, is told which thread the command reads; a controller
-  that does not answer gets a try-again note.
+  updated task that records usage, **Session** every task. It reads up to 20 pages of 100
+  tasks. A Session with more shows its total as a lower bound, with how many of its tasks
+  were read, and no last turn: A2A lists the most recently updated tasks first (§3.1.4) but
+  kagent lists the oldest first (kagent-dev/kagent#3789), so the unread tasks may hold it. The
+  gateway keeps no usage of its own, so every replica answers the same and a restart loses
+  nothing. A message in a thread with no Session, a top-level DM message among them, is told
+  which thread the command reads. Someone with no account link is told, ephemerally, to
+  `login`. A controller that does not answer gets a try-again note.
 - **Every command is a plain word.** `usage`, `help`, `mute`, `agents`, `login` and `logout` are read
   from a
   message that is that word alone, in any case and with trailing punctuation (`Login.`), so they
@@ -1144,7 +1147,8 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
   is in-memory and bounded: the last 100 calls per thread, kept for up to 24 hours by the
   replica that ran the turn and not surviving its restart. On several replicas the shortcut
   shows the turns the replica that answers it ran; when the thread's row binds a Session but
-  that replica holds no log, the modal says the log is with the replica that ran those turns; a log of many short turns shows its most recent calls, as
+  that replica holds no log, the modal says the log is with the replica that ran those turns.
+  A log of many short turns shows its most recent calls, as
   many as a modal's 100 blocks hold, and says how many it leaves out. When nothing is
   retained the modal says so. Should Slack refuse the modal (its `trigger_id` lives 3
   seconds), the log goes out as ephemeral messages in the thread instead, every call with its

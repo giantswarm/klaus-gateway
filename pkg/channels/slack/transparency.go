@@ -56,6 +56,10 @@ const usageGuidance = "No token usage recorded for this thread yet. `usage` coun
 
 const usageUnavailableNotice = "Token usage is unavailable right now: the agent controller did not answer. Try again in a moment."
 
+// usageSignInNotice answers a usage from someone with no account link: the
+// controller serves a Session's tasks only to a signed-in person.
+const usageSignInNotice = "`usage` reads the thread's token usage as you, so it needs your Giant Swarm sign-in. Mention the bot with `login` to sign in."
+
 // usageReport renders the usage reply from the thread's Session as the agent
 // controller records it, read as slackUser (ctx carries their token). Any
 // replica answers the same: the gateway keeps no usage of its own. A message
@@ -79,18 +83,18 @@ func (a *Adapter) usageReport(ctx context.Context, slackUser, threadID, channelI
 	if !ok {
 		return usageGuidance
 	}
-	session := formatUsage(usage.Session)
+	report := fmt.Sprintf("*Token usage*\n• Last turn — %s\n• Session — %s", formatUsage(usage.LastTask), formatUsage(usage.Session))
 	if usage.Partial {
-		session += " (from the Session's first tasks only: it has more than one report reads)"
+		// The unread tasks may hold the last turn, so it is not shown.
+		report = fmt.Sprintf("*Token usage*\n• Session — at least %s, from %d of its %d tasks", formatUsage(usage.Session), usage.TasksRead, usage.TasksTotal)
 	}
-	report := fmt.Sprintf("*Token usage*\n• Last turn — %s\n• Session — %s", formatUsage(usage.LastTask), session)
 	if model := a.agentModelLabel(ctx, msg.AgentRef); model != "" {
 		report += "\n• Model — " + model
 	}
 	return report
 }
 
-func formatUsage(u channels.TurnUsage) string {
+func formatUsage(u channels.TokenUsage) string {
 	return fmt.Sprintf("in %d · out %d", u.InputTokens, u.OutputTokens)
 }
 
