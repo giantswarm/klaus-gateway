@@ -405,6 +405,10 @@ with the thread line "Waiting for @Jose at *muster*'s link (the prompt is in a d
 from the app)"; later messages refresh the DM card. Once the start ran the line reads "@Jose is
 done." and the card confirms: "Done. Your message is on its way to the agent." (*Done* ran the
 held message) or "Done." (the next turn found nothing to ask; the held message stays unsent).
+Once *Done* ran one thread's start, the person's other threads waiting on a Session start run
+their held message as a new call, not an accept of their own elicitation, which the person did
+not answer: muster runs it, and the line and the card settle as on a turn that went through
+("Done."), or asks again, and the thread gets the prompt again.
 Buttons carry the prompt's id in `value`; *Done* on the ephemeral replaces it through
 `response_url` with "Done. What waited for it goes ahead.".
 

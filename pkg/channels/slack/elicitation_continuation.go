@@ -214,7 +214,9 @@ func (a *Adapter) acceptSignIn(ctx context.Context, entry elicitationContinuatio
 // the prompt again, not a replay. One muster refused (a declined or expired
 // approval) settles them as not sent, with muster's words, and the held
 // message is dropped. When the accept failed, the replayed start settles them
-// or refreshes them with a new prompt.
+// or refreshes them with a new prompt. When the accept ran the start, the
+// person's other threads waiting on a Session start retry theirs
+// (retryHeldStartsOf).
 func (a *Adapter) resumeHeldStart(ctx context.Context, entry elicitationContinuation) {
 	res, ok := a.acceptSignIn(ctx, entry)
 	switch {
@@ -238,7 +240,16 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry elicitationContinua
 		return
 	case ok:
 		a.settleSessionConnect(ctx, entry.channel, entry.slackUser, entry.threadTS, sessionConnectDelivered)
+		a.background(func(ctx context.Context) {
+			a.retryHeldStartsOf(ctx, entry.slackUser, slackThreadKey(entry.channel, entry.threadTS))
+		})
 	}
+	a.runHeldStart(ctx, entry)
+}
+
+// runHeldStart runs the message entry held as the person in its thread; a
+// failure is logged and told in the thread.
+func (a *Adapter) runHeldStart(ctx context.Context, entry elicitationContinuation) {
 	if err := a.replayDispatch(ctx, entry.held.Msg, entry.held.SlackChannel); err != nil && !errors.Is(err, context.Canceled) {
 		a.Logger.Log(ctx, failureLogLevel(err), "slack: held message after Done failed", "user", entry.slackUser, "thread", entry.threadTS, "failure_class", channels.ClassifyFailure(err), "error", err)
 		a.postReplayFailureNote(ctx, entry.held.SlackChannel, entry.threadTS, err)

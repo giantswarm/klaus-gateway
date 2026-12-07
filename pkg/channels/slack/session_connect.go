@@ -112,6 +112,49 @@ func (a *Adapter) takeSessionConnect(ctx context.Context, slackChannel, slackUse
 	return taken, ok
 }
 
+// retryHeldStartsOf retries the Session start of every other thread where
+// slackUser waits behind a Connect prompt, once muster ran the start of the
+// thread at done after their Done. muster's URL elicitations are per call, but
+// what they ask for (a sign-in to a server) is often the person's, not the
+// thread's, and only muster knows which: each thread's held message runs as a
+// new call, which muster runs, settling the thread's surfaces as the person's
+// next turn does, or answers with an elicitation, which prompts there again.
+// A thread's latest prompt is marked answered first, so its own Done, on any
+// replica, runs the message no second time; its earlier prompts expire with it.
+// Threads are found by reading every live row, as an account link does: the
+// person, not the thread, is what they share.
+func (a *Adapter) retryHeldStartsOf(ctx context.Context, slackUser string, done store.Key) {
+	if a.gw == nil {
+		return
+	}
+	listCtx, cancel := context.WithTimeout(ctx, recoverListTimeout)
+	rows, err := a.gw.ThreadRecords(listCtx, ChannelName)
+	cancel()
+	if err != nil {
+		a.Logger.Warn("slack: other held Session starts not read", "user", slackUser, "error", err)
+		return
+	}
+	now := time.Now()
+	for _, row := range rows {
+		if row.Key == done || len(row.Entry.Held) == 0 {
+			continue
+		}
+		s, ok := a.heldOf(row.Key.ThreadID, row.Entry.Held).SessionConnects[slackUser]
+		if !ok || !s.live(now) {
+			continue
+		}
+		entry, ok := a.answerPrompt(ctx, s.latestPromptID(), func(p store.ElicitationPromptRecord, e elicitationContinuation) bool {
+			return p.UserID == slackUser && e.held != nil
+		})
+		if !ok {
+			continue
+		}
+		a.invalidatePrompts(ctx, s.PromptIDs[:len(s.PromptIDs)-1])
+		a.Logger.Info("slack: held Session start retried after another thread's Done", "user", slackUser, "thread", row.Key.ThreadID)
+		a.background(func(ctx context.Context) { a.runHeldStart(ctx, entry) })
+	}
+}
+
 // promptSessionConnect holds msg behind a URL elicitation for a Session start.
 // Open only navigates to the server's page; Done or the browser return requests
 // a retry. The saved SenderID is the raw Slack user, so replay can admit it again.
