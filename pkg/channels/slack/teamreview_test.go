@@ -1020,7 +1020,7 @@ func TestTeamReview_DoneContinuesOnAnotherProcess(t *testing.T) {
 	}}
 	fake := newFakeSlackAPI()
 	apiURL := fake.server(t).URL
-	withShared := func(a *slackadapter.Adapter) { a.Reviews, a.Prompts = shared, shared }
+	withShared := func(a *slackadapter.Adapter) { a.Reviews, a.ElicitationPrompts = shared, shared }
 
 	a1, srv1 := teamReviewAdapter(t, apiURL, tools, withShared)
 	receipt, err := a1.PostTeamReview(context.Background(), archiveReview())

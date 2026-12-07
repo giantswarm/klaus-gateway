@@ -397,13 +397,13 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 	t.Run("prompt-round-trip-and-expiry", func(t *testing.T) {
 		s := factory(t)
 		ctx := t.Context()
-		posted := store.PromptRecord{
+		posted := store.ElicitationPromptRecord{
 			UserID:          "U1",
 			ReturnKeySHA256: []byte{1, 2, 3},
 			Continuation:    json.RawMessage(`{"thread":"T1"}`),
 			ExpiresAt:       time.Now().Add(time.Hour),
 		}
-		require.NoError(t, s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, found bool) bool {
+		require.NoError(t, s.UpdateElicitationPrompt(ctx, "P1", func(p *store.ElicitationPromptRecord, found bool) bool {
 			require.False(t, found)
 			require.Zero(t, *p)
 			*p = posted
@@ -417,7 +417,7 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.JSONEq(t, string(posted.Continuation), string(got.Continuation))
 		require.WithinDuration(t, posted.ExpiresAt, got.ExpiresAt, time.Millisecond)
 
-		require.NoError(t, s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, _ bool) bool {
+		require.NoError(t, s.UpdateElicitationPrompt(ctx, "P1", func(p *store.ElicitationPromptRecord, _ bool) bool {
 			p.ExpiresAt = time.Now().Add(-time.Second)
 			return true
 		}))
@@ -568,8 +568,8 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		// once; exactly one finds it unanswered.
 		first, second := factory(t)
 		ctx := t.Context()
-		require.NoError(t, first.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, _ bool) bool {
-			*p = store.PromptRecord{UserID: "U1", ExpiresAt: time.Now().Add(time.Hour)}
+		require.NoError(t, first.UpdateElicitationPrompt(ctx, "P1", func(p *store.ElicitationPromptRecord, _ bool) bool {
+			*p = store.ElicitationPromptRecord{UserID: "U1", ExpiresAt: time.Now().Add(time.Hour)}
 			return true
 		}))
 		const perStore = 16
@@ -580,7 +580,7 @@ func runSharedConformance(t *testing.T, factory func(t *testing.T) (first, secon
 		for i := range wins {
 			s := stores[i%len(stores)]
 			wg.Go(func() {
-				errs[i] = s.UpdatePrompt(ctx, "P1", func(p *store.PromptRecord, found bool) bool {
+				errs[i] = s.UpdateElicitationPrompt(ctx, "P1", func(p *store.ElicitationPromptRecord, found bool) bool {
 					wins[i] = found && !p.Answered
 					if !wins[i] {
 						return false
@@ -628,11 +628,11 @@ func readDedup(t *testing.T, s store.Store, key string) (store.DedupRecord, bool
 	return got, found
 }
 
-func readPrompt(t *testing.T, s store.Store, id string) (store.PromptRecord, bool) {
+func readPrompt(t *testing.T, s store.Store, id string) (store.ElicitationPromptRecord, bool) {
 	t.Helper()
-	var got store.PromptRecord
+	var got store.ElicitationPromptRecord
 	var found bool
-	require.NoError(t, s.UpdatePrompt(t.Context(), id, func(p *store.PromptRecord, ok bool) bool {
+	require.NoError(t, s.UpdateElicitationPrompt(t.Context(), id, func(p *store.ElicitationPromptRecord, ok bool) bool {
 		got, found = *p, ok
 		return false
 	}))

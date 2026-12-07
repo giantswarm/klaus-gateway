@@ -14,15 +14,15 @@ import (
 )
 
 // prompts uses local storage only when no prompt store was configured.
-func (a *Adapter) prompts() store.PromptStore {
-	if a.Prompts != nil {
-		return a.Prompts
+func (a *Adapter) elicitationPrompts() store.ElicitationPromptStore {
+	if a.ElicitationPrompts != nil {
+		return a.ElicitationPrompts
 	}
 	return a.localStore()
 }
 
 // storedElicitationContinuation is application state, separate from the MCP
-// wire messages. User identity and return-key verification belong to PromptRecord.
+// wire messages. User identity and return-key verification belong to ElicitationPromptRecord.
 type storedElicitationContinuation struct {
 	HITLRequestID string                `json:"hitl_request_id,omitempty"`
 	Channel       string                `json:"channel"`
@@ -67,7 +67,7 @@ func storedContinuationOf(entry elicitationContinuation) storedElicitationContin
 	return c
 }
 
-func decodeContinuation(p store.PromptRecord) (elicitationContinuation, error) {
+func decodeContinuation(p store.ElicitationPromptRecord) (elicitationContinuation, error) {
 	var c storedElicitationContinuation
 	if err := json.Unmarshal(p.Continuation, &c); err != nil {
 		return elicitationContinuation{}, fmt.Errorf("decode prompt continuation: %w", err)
@@ -114,11 +114,11 @@ func (a *Adapter) mintPrompt(ctx context.Context, entry elicitationContinuation,
 	if err != nil {
 		return "", "", fmt.Errorf("encode prompt continuation: %w", err)
 	}
-	record := store.PromptRecord{UserID: entry.slackUser, Continuation: continuation, ExpiresAt: time.Now().Add(elicitationPromptTTL)}
+	record := store.ElicitationPromptRecord{UserID: entry.slackUser, Continuation: continuation, ExpiresAt: time.Now().Add(elicitationPromptTTL)}
 	if returnKey != "" {
 		record.ReturnKeySHA256 = returnKeySum(returnKey)
 	}
-	if err := a.prompts().UpdatePrompt(ctx, promptID, func(p *store.PromptRecord, _ bool) bool {
+	if err := a.elicitationPrompts().UpdateElicitationPrompt(ctx, promptID, func(p *store.ElicitationPromptRecord, _ bool) bool {
 		*p = record
 		return true
 	}); err != nil {
@@ -130,14 +130,14 @@ func (a *Adapter) mintPrompt(ctx context.Context, entry elicitationContinuation,
 // answerPrompt marks the live, unanswered prompt promptID answered when
 // counts says the answer counts, and returns its continuation. ok is
 // false when nothing was marked; a store or decoding failure is logged.
-func (a *Adapter) answerPrompt(ctx context.Context, promptID string, counts func(p store.PromptRecord, entry elicitationContinuation) bool) (elicitationContinuation, bool) {
+func (a *Adapter) answerPrompt(ctx context.Context, promptID string, counts func(p store.ElicitationPromptRecord, entry elicitationContinuation) bool) (elicitationContinuation, bool) {
 	if promptID == "" || ctx.Err() != nil {
 		return elicitationContinuation{}, false
 	}
 	var taken elicitationContinuation
 	var ok bool
 	var decodeErr error
-	err := a.prompts().UpdatePrompt(ctx, promptID, func(p *store.PromptRecord, found bool) bool {
+	err := a.elicitationPrompts().UpdateElicitationPrompt(ctx, promptID, func(p *store.ElicitationPromptRecord, found bool) bool {
 		taken, ok, decodeErr = elicitationContinuation{}, false, nil
 		if !found || p.Answered || ctx.Err() != nil {
 			return false
@@ -168,7 +168,7 @@ func (a *Adapter) answerPrompt(ctx context.Context, promptID string, counts func
 // ok is true only for the first click of the person
 // the prompt is for, on a state that is still alive, on any replica.
 func (a *Adapter) takePromptAnswer(ctx context.Context, slackUser, promptID string) (elicitationContinuation, bool) {
-	return a.answerPrompt(ctx, promptID, func(p store.PromptRecord, _ elicitationContinuation) bool {
+	return a.answerPrompt(ctx, promptID, func(p store.ElicitationPromptRecord, _ elicitationContinuation) bool {
 		return p.UserID == slackUser
 	})
 }
@@ -182,7 +182,7 @@ func (a *Adapter) takeElicitationReturn(ctx context.Context, value, elicitationI
 	if !found || returnKey == "" {
 		return elicitationContinuation{}, false
 	}
-	return a.answerPrompt(ctx, promptID, func(p store.PromptRecord, entry elicitationContinuation) bool {
+	return a.answerPrompt(ctx, promptID, func(p store.ElicitationPromptRecord, entry elicitationContinuation) bool {
 		if len(p.ReturnKeySHA256) == 0 || subtle.ConstantTimeCompare(p.ReturnKeySHA256, returnKeySum(returnKey)) != 1 {
 			return false
 		}
@@ -195,7 +195,7 @@ func (a *Adapter) takeElicitationReturn(ctx context.Context, value, elicitationI
 // prompts expire.
 func (a *Adapter) invalidatePrompts(ctx context.Context, stateIDs []string) {
 	for _, id := range stateIDs {
-		err := a.prompts().UpdatePrompt(ctx, id, func(p *store.PromptRecord, found bool) bool {
+		err := a.elicitationPrompts().UpdateElicitationPrompt(ctx, id, func(p *store.ElicitationPromptRecord, found bool) bool {
 			if !found || p.Answered {
 				return false
 			}
@@ -212,9 +212,9 @@ func (a *Adapter) invalidatePrompts(ctx context.Context, stateIDs []string) {
 // nothing tells them: "" for a prompt that is not theirs, which they cannot
 // see anyway.
 func (a *Adapter) deadPromptNotice(ctx context.Context, slackUser, promptID string) string {
-	var record store.PromptRecord
+	var record store.ElicitationPromptRecord
 	var found bool
-	err := a.prompts().UpdatePrompt(ctx, promptID, func(p *store.PromptRecord, ok bool) bool {
+	err := a.elicitationPrompts().UpdateElicitationPrompt(ctx, promptID, func(p *store.ElicitationPromptRecord, ok bool) bool {
 		record, found = *p, ok
 		return false
 	})

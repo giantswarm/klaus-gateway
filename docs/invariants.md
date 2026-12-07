@@ -167,8 +167,9 @@ or `helm/`. Add a line when a review finds a new one.
   messages into the inbox in one compare-and-set. Only the workspace name is stored;
   dispatch obtains a fresh grant before starting its Session. A collaborator passing the
   workspace check moves their messages and the triggering input into the inbox atomically (#677).
-- **A URL elicitation prompt is one record in the prompt store.** The record
-  (`store.PromptRecord`, `klaus-gateway:prompt:<id>` on Valkey, 30 minutes) holds the person it
+- **A URL elicitation prompt is one record in the elicitation prompt store.** The record
+  (`store.ElicitationPromptRecord`, `klaus-gateway:elicitation:<id>` on Valkey, `elicitations`
+  on bolt, 30 minutes) holds the person it
   asks and its continuation: muster's elicitation with the call it answers, plus the Session
   start message, paused task, review decision, decision answer or conversation reply it holds.
   *Done*, *Not now* and muster's return mark it answered with one compare-and-set, so of two
@@ -234,7 +235,7 @@ or `helm/`. Add a line when a review finds a new one.
   inboxes and release input whose sender is linked; callbacks also retry transient store
   failures. Valkey `Store.Update` uses
   compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
-  Parked messages in the row (#648) and URL elicitation prompts in the prompt store (#650) are
+  Parked messages in the row (#648) and URL elicitation prompts in the elicitation prompt store (#650) are
   required before multiple Slack replicas are safe (#651). State that stays
   per pod on purpose, because losing it costs a repeated notice or a cache miss: short-lived
   ephemeral response handles, open

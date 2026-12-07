@@ -32,7 +32,7 @@ func TestSessionConnect_ReturnOnAnotherAdapterRunsOriginalMessage(t *testing.T) 
 		adapter.OBO = &fakeOBO{linkedUser: "U1", token: "person-token"}
 		adapter.SignIns = accepter
 		adapter.ConnectorPrompts = true
-		adapter.Prompts = shared
+		adapter.ElicitationPrompts = shared
 		adapter.MusterURL = "https://muster.example"
 		adapter.ElicitationReturnURL = gatewayReturnURL
 	}

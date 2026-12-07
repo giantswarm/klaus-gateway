@@ -1,5 +1,5 @@
 // Package valkey persists routing entries, reviews, delivery deduplication
-// records and prompt records as JSON under separate key prefixes with
+// records and URL elicitation prompt records as JSON under separate key prefixes with
 // server-side expiry.
 // Compare-and-set coordinates concurrent updates across replicas.
 //
@@ -47,7 +47,7 @@ const (
 	routeSuffix       = "route:"
 	reviewSuffix      = "review:"
 	dedupSuffix       = "dedup:"
-	promptSuffix      = "prompt:"
+	elicitationSuffix = "elicitation:"
 	maxUpdateAttempts = 32
 )
 
@@ -97,9 +97,9 @@ type Store struct {
 	// dedupPrefix namespaces the delivery deduplication keys, derived from KeyPrefix
 	// as reviewPrefix is, with "dedup:".
 	dedupPrefix string
-	// promptPrefix namespaces the prompt keys, derived from KeyPrefix as
-	// reviewPrefix is, with "prompt:".
-	promptPrefix string
+	// elicitationPrefix namespaces the elicitation prompt keys, derived from
+	// KeyPrefix as reviewPrefix is, with "elicitation:".
+	elicitationPrefix string
 	// locker takes the locks of processes sharing the server (Locker).
 	locker *Locker
 
@@ -128,12 +128,12 @@ func New(opts Options) (*Store, error) {
 	}
 	base := strings.TrimSuffix(opts.KeyPrefix, routeSuffix)
 	return &Store{
-		connectionGate: make(chan struct{}, 1),
-		opts:           opts,
-		reviewPrefix:   base + reviewSuffix,
-		dedupPrefix:    base + dedupSuffix,
-		promptPrefix:   base + promptSuffix,
-		locker:         newLocker(opts, base+lockSuffix),
+		connectionGate:    make(chan struct{}, 1),
+		opts:              opts,
+		reviewPrefix:      base + reviewSuffix,
+		dedupPrefix:       base + dedupSuffix,
+		elicitationPrefix: base + elicitationSuffix,
+		locker:            newLocker(opts, base+lockSuffix),
 	}, nil
 }
 
@@ -393,12 +393,12 @@ func (s *Store) UpdateDedup(ctx context.Context, key string, mutate func(a *stor
 	return updateExpiring(ctx, s, s.dedupKey(key), "dedup record", func(a store.DedupRecord) time.Time { return a.ExpiresAt }, mutate)
 }
 
-// UpdatePrompt atomically updates a prompt record with server-side expiry.
-func (s *Store) UpdatePrompt(ctx context.Context, id string, mutate func(p *store.PromptRecord, found bool) bool) error {
-	return updateExpiring(ctx, s, s.promptKey(id), "prompt record", func(p store.PromptRecord) time.Time { return p.ExpiresAt }, mutate)
+// UpdateElicitationPrompt atomically updates an elicitation prompt record with server-side expiry.
+func (s *Store) UpdateElicitationPrompt(ctx context.Context, id string, mutate func(p *store.ElicitationPromptRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, s.elicitationKey(id), "elicitation prompt record", func(p store.ElicitationPromptRecord) time.Time { return p.ExpiresAt }, mutate)
 }
 
-// updateExpiring is UpdateDedup and UpdatePrompt on key, a record named what
+// updateExpiring is UpdateDedup and UpdateElicitationPrompt on key, a record named what
 // that ends at expiresAt. A record is found while its key lives: the server's
 // expiry decides, so a reader's clock cannot end another pod's record early.
 func updateExpiring[R any](ctx context.Context, s *Store, key, what string, expiresAt func(R) time.Time, mutate func(r *R, found bool) bool) error {
@@ -461,7 +461,7 @@ func (s *Store) reviewKey(id string) string { return s.reviewPrefix + id }
 
 func (s *Store) dedupKey(key string) string { return s.dedupPrefix + key }
 
-func (s *Store) promptKey(id string) string { return s.promptPrefix + id }
+func (s *Store) elicitationKey(id string) string { return s.elicitationPrefix + id }
 
 // conn returns the client, dialing on first use. A failed dial is not
 // remembered: the next call tries again.
