@@ -19,26 +19,27 @@ import (
 
 // A caller makes a request safe to send again by giving it an Idempotency-Key
 // (draft-ietf-httpapi-idempotency-key-header). The first request with a key
-// claims it in the store, runs, and keeps its answer under it; the same request
-// sent again with the key is answered from there and posts nothing, and
-// another request with the key is refused. A key is its caller's own: two
+// reserves it in the store, runs, and keeps its answer under it; the same
+// request sent again with the key is answered from there and posts nothing,
+// and another request with the key is refused. A key is its caller's own: two
 // ServiceAccounts never share one.
 const (
-	idempotencyKeyHeader      = "Idempotency-Key"
-	idempotencyReplayedHeader = "Idempotency-Replayed"
+	idempotencyKeyHeader = "Idempotency-Key"
 	// idempotencyKeyMax bounds a key, in bytes.
 	idempotencyKeyMax = 128
 	// idempotencyDocs is the published idempotency specification the draft
-	// asks a resource for; every refusal's problem type points at it.
+	// asks a resource for (section 2.3); every refusal's problem type points
+	// at it.
 	idempotencyDocs = "https://github.com/giantswarm/klaus-gateway/blob/main/docs/api.md#retries-idempotency-key"
-	// receiptTTL is how long the answer to a request with a key is kept.
-	receiptTTL = 7 * 24 * time.Hour
-	// claimRun bounds the request that holds a key. A claim still without an
-	// answer after claimAbandoned was left by a gateway that stopped before
-	// answering, and the request runs again: claimAbandoned leaves room above
-	// claimRun for saving the answer and for replicas whose clocks differ.
-	claimRun       = 2 * time.Minute
-	claimAbandoned = 5 * time.Minute
+	// idempotencyRetention is how long the answer to a request with a key is
+	// kept.
+	idempotencyRetention = 7 * 24 * time.Hour
+	// reservedRunTimeout bounds the request that reserved a key. A reservation
+	// still without an answer after reservationTimeout expires, left by a
+	// gateway that stopped before answering, and the request runs again: the
+	// gap above reservedRunTimeout leaves room for saving the answer.
+	reservedRunTimeout = 2 * time.Minute
+	reservationTimeout = 5 * time.Minute
 )
 
 // callerHandler serves one route for an authenticated caller.
@@ -67,37 +68,42 @@ func (h *Handler) serve(next callerHandler) http.HandlerFunc {
 }
 
 // once runs next for the first request with key and answers every later one
-// from its receipt. The claim is a compare-and-set in the store, so of
-// requests sent at once, on any replica, one runs and the others are told it
-// is running.
+// from its idempotency record. The reservation is a compare-and-set in the
+// store, so of requests sent at once, on any replica, one runs and the others
+// are told it is running.
 func (h *Handler) once(w http.ResponseWriter, r *http.Request, caller satoken.Identity, key string, next callerHandler) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	id := receiptID(caller, key)
-	claim := store.Receipt{Fingerprint: requestFingerprint(r.Method, r.URL.EscapedPath(), body), ClaimedAt: time.Now(), TTL: receiptTTL}
-	var held store.Receipt
-	claimed := false
-	// Detached like the run: a claim written as the caller hangs up must be
-	// answered, or it holds the key with no answer until it is abandoned.
-	err = h.Receipts.UpdateReceipt(context.WithoutCancel(r.Context()), id, func(stored *store.Receipt, found bool) bool {
-		claimed = !found || (stored.Fingerprint == claim.Fingerprint && stored.Status == 0 && claim.ClaimedAt.Sub(stored.ClaimedAt) > claimAbandoned)
-		if !claimed {
-			held = *stored
+	id := idempotencyRecordID(caller, key)
+	now := time.Now()
+	reservation := store.IdempotencyRecord{
+		Fingerprint: requestFingerprint(r.Method, r.URL.EscapedPath(), body),
+		ReservedAt:  now,
+		ExpiresAt:   now.Add(reservationTimeout),
+	}
+	var held store.IdempotencyRecord
+	reserved := false
+	// Detached like the run: a reservation written as the caller hangs up
+	// must be answered, or it holds the key until it expires.
+	err = h.Idempotency.UpdateIdempotencyRecord(context.WithoutCancel(r.Context()), id, func(record *store.IdempotencyRecord, found bool) bool {
+		reserved = !found
+		if !reserved {
+			held = *record
 			return false
 		}
-		*stored = claim
+		*record = reservation
 		return true
 	})
 	switch {
 	case err != nil:
-		h.Logger.Error("idempotency: the key could not be claimed", "record", "idempotency_store_failed", "caller", caller.Username, "path", r.URL.Path, "error", err)
+		h.Logger.Error("idempotency: the key could not be reserved", "record", "idempotency_store_failed", "caller", caller.Username, "path", r.URL.Path, "error", err)
 		writeProblem(w, http.StatusServiceUnavailable, "Idempotency-Key could not be checked", "the routing store did not answer; send the request again")
-	case claimed:
-		h.run(w, r, caller, id, claim, body, next)
-	case held.Fingerprint != claim.Fingerprint:
+	case reserved:
+		h.run(w, r, caller, id, reservation, body, next)
+	case held.Fingerprint != reservation.Fingerprint:
 		h.Logger.Warn("idempotency: the key was sent with a different request", "record", "idempotency_key_reused", "caller", caller.Username, "path", r.URL.Path)
 		writeProblem(w, http.StatusUnprocessableEntity, "Idempotency-Key is already used", "this Idempotency-Key was sent with another method, path or body")
 	case held.Status == 0:
@@ -105,35 +111,36 @@ func (h *Handler) once(w http.ResponseWriter, r *http.Request, caller satoken.Id
 		w.Header().Set("Retry-After", "1")
 		writeProblem(w, http.StatusConflict, "A request is outstanding for this Idempotency-Key", "the first request with this Idempotency-Key is still running; send it again in a moment")
 	default:
-		h.Logger.Info("idempotency: answered from the receipt", "record", "idempotency_replayed", "caller", caller.Username, "path", r.URL.Path, "status", held.Status)
+		h.Logger.Info("idempotency: answered from the idempotency record", "record", "idempotency_replayed", "caller", caller.Username, "path", r.URL.Path, "status", held.Status)
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set(idempotencyReplayedHeader, "true")
 		w.WriteHeader(held.Status)
 		_, _ = io.WriteString(w, held.Body)
 	}
 }
 
-// run serves the request that claimed the key, its body read already, and
-// keeps its answer: a success under the key for receiptTTL; any other answer
-// frees the key, since the request did not go through and may be sent again.
-// The request keeps running when its caller hangs up, so that the caller's
-// retry finds the answer instead of posting a second time.
-func (h *Handler) run(w http.ResponseWriter, r *http.Request, caller satoken.Identity, id string, claim store.Receipt, body []byte, next callerHandler) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), claimRun)
+// run serves the request that reserved the key, its body read already, and
+// keeps its answer: a success under the key for idempotencyRetention; any
+// other answer frees the key, since the gateway reports the request as not
+// done and it may be sent again. The request keeps running when its caller
+// hangs up, so that the caller's retry finds the answer instead of posting a
+// second time.
+func (h *Handler) run(w http.ResponseWriter, r *http.Request, caller satoken.Identity, id string, reservation store.IdempotencyRecord, body []byte, next callerHandler) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), reservedRunTimeout)
 	defer cancel()
 	detached := r.WithContext(ctx)
 	detached.Body = io.NopCloser(bytes.NewReader(body))
 	recorded := &recorder{header: http.Header{}}
 	next(recorded, detached, caller)
 	succeeded := recorded.status >= 200 && recorded.status < 300
-	err := h.Receipts.UpdateReceipt(context.WithoutCancel(r.Context()), id, func(stored *store.Receipt, found bool) bool {
-		if !found || stored.Fingerprint != claim.Fingerprint || !stored.ClaimedAt.Equal(claim.ClaimedAt) {
+	err := h.Idempotency.UpdateIdempotencyRecord(context.WithoutCancel(r.Context()), id, func(record *store.IdempotencyRecord, found bool) bool {
+		if !found || record.Fingerprint != reservation.Fingerprint || !record.ReservedAt.Equal(reservation.ReservedAt) {
 			return false
 		}
 		if succeeded {
-			stored.Status, stored.Body = recorded.status, recorded.body.String()
+			record.Status, record.Body = recorded.status, recorded.body.String()
+			record.ExpiresAt = time.Now().Add(idempotencyRetention)
 		} else {
-			*stored = store.Receipt{}
+			*record = store.IdempotencyRecord{}
 		}
 		return true
 	})
@@ -143,16 +150,18 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, caller satoken.Ide
 	recorded.writeTo(w)
 }
 
-// receiptID names the receipt of key sent by caller. The ServiceAccount's UID
-// is part of it, so a ServiceAccount deleted and created again under the same
-// name does not inherit the receipts of the one before.
-func receiptID(caller satoken.Identity, key string) string {
+// idempotencyRecordID names the record of key sent by caller: the draft's
+// composite key of the client's key and attributes known only to the resource
+// (section 5). The ServiceAccount's UID is part of it, so a ServiceAccount
+// deleted and created again under the same name does not inherit the records
+// of the one before.
+func idempotencyRecordID(caller satoken.Identity, key string) string {
 	sum := sha256.Sum256([]byte(caller.Username + "\n" + caller.UID + "\n" + key))
 	return hex.EncodeToString(sum[:])
 }
 
-// requestFingerprint is the draft's idempotency fingerprint: a digest of the
-// request's method, path and body.
+// requestFingerprint is the draft's idempotency fingerprint (section 2.4): a
+// digest of the request's method, path and body.
 func requestFingerprint(method, path string, body []byte) string {
 	h := sha256.New()
 	_, _ = io.WriteString(h, method+" "+path+"\n")
@@ -160,7 +169,7 @@ func requestFingerprint(method, path string, body []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// recorder holds the answer of the request that claimed a key until the
+// recorder holds the answer of the request that reserved a key until the
 // answer is kept, then writes it out.
 type recorder struct {
 	header http.Header

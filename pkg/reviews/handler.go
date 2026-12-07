@@ -58,9 +58,9 @@ type Handler struct {
 	// Conversations serves POST /conversations; nil leaves those routes
 	// unmounted.
 	Conversations channels.ConversationPoster
-	// Receipts keeps the answers to requests sent with an Idempotency-Key.
+	// Idempotency keeps the answers to requests sent with an Idempotency-Key.
 	// Required.
-	Receipts store.ReceiptStore
+	Idempotency store.IdempotencyStore
 	// Groups serves GET /groups/{group}/members/{email}; nil leaves the route
 	// unmounted.
 	Groups channels.GroupMembers

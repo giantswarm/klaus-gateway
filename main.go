@@ -269,7 +269,7 @@ func run(args []string) error {
 			Poster:         slackAdapter,
 			Decisions:      slackAdapter,
 			Conversations:  slackAdapter,
-			Receipts:       routeStore,
+			Idempotency:    routeStore,
 			Groups:         slackAdapter,
 		}
 		reviewsHandler.Mount(publicMux)

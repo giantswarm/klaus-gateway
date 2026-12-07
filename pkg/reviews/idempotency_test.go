@@ -25,24 +25,24 @@ import (
 )
 
 // keyedHandler is the endpoint as main wires it for the team reviews, its
-// receipts in receipts.
-func keyedHandler(receipts store.ReceiptStore, poster channels.TeamReviewPoster) *Handler {
+// idempotency records in records.
+func keyedHandler(records store.IdempotencyStore, poster channels.TeamReviewPoster) *Handler {
 	return &Handler{
 		Auth:           &stubAuth{tokens: map[string]string{"good": managerSA}},
 		AllowedCallers: []string{managerSA},
 		Poster:         poster,
-		Receipts:       receipts,
+		Idempotency:    records,
 	}
 }
 
-func memoryReceipts(t *testing.T) *memory.Store {
+func memoryIdempotency(t *testing.T) *memory.Store {
 	t.Helper()
 	s := memory.New()
 	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
-func valkeyReceipts(t *testing.T, addr string) *valkeystore.Store {
+func valkeyIdempotency(t *testing.T, addr string) *valkeystore.Store {
 	t.Helper()
 	s, err := valkeystore.New(valkeystore.Options{URL: addr, Timeout: time.Second})
 	require.NoError(t, err)
@@ -58,12 +58,12 @@ func readBody(t *testing.T, resp *http.Response) string {
 }
 
 // Every POST of the three surfaces: the same request sent again with its key
-// posts nothing and is answered with the first answer, marked as replayed.
+// posts nothing and is answered with the first answer.
 func TestIdempotencyKey_SameRequestIsReplayed(t *testing.T) {
 	poster := &recordingPoster{}
 	decisions := &recordingDecisions{}
 	conversations := &recordingConversations{}
-	h := keyedHandler(memoryReceipts(t), poster)
+	h := keyedHandler(memoryIdempotency(t), poster)
 	h.Decisions, h.Conversations = decisions, conversations
 	srv := newHandlerServer(t, h)
 
@@ -86,9 +86,7 @@ func TestIdempotencyKey_SameRequestIsReplayed(t *testing.T) {
 			second := postWithKey(t, srv, tc.path, "good", "key-"+name, tc.body)
 
 			require.Equal(t, tc.status, first.StatusCode)
-			require.Empty(t, first.Header.Get("Idempotency-Replayed"))
 			require.Equal(t, tc.status, second.StatusCode)
-			require.Equal(t, "true", second.Header.Get("Idempotency-Replayed"))
 			require.Equal(t, readBody(t, first), readBody(t, second), "the first answer, byte for byte")
 			require.Equal(t, 1, tc.posts(), "Slack saw the request once")
 		})
@@ -119,16 +117,16 @@ func (p *gatedPoster) PostTeamReview(ctx context.Context, review channels.TeamRe
 // Two replicas of the gateway share the store, as installations run on
 // Valkey. While the first request with a key is posting, the same request on
 // the other replica is told it is still running and posts nothing; once the
-// first has answered, the request is answered from its receipt.
+// first has answered, the request is answered from its idempotency record.
 func TestIdempotencyKey_ConcurrentRequestsPostOnce(t *testing.T) {
-	for name, stores := range map[string]func(t *testing.T) (store.ReceiptStore, store.ReceiptStore){
-		"memory": func(t *testing.T) (store.ReceiptStore, store.ReceiptStore) {
-			s := memoryReceipts(t)
+	for name, stores := range map[string]func(t *testing.T) (store.IdempotencyStore, store.IdempotencyStore){
+		"memory": func(t *testing.T) (store.IdempotencyStore, store.IdempotencyStore) {
+			s := memoryIdempotency(t)
 			return s, s
 		},
-		"valkey": func(t *testing.T) (store.ReceiptStore, store.ReceiptStore) {
+		"valkey": func(t *testing.T) (store.IdempotencyStore, store.IdempotencyStore) {
 			m := miniredis.RunT(t)
-			return valkeyReceipts(t, m.Addr()), valkeyReceipts(t, m.Addr())
+			return valkeyIdempotency(t, m.Addr()), valkeyIdempotency(t, m.Addr())
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -169,7 +167,6 @@ func TestIdempotencyKey_ConcurrentRequestsPostOnce(t *testing.T) {
 
 			replayed := postWithKey(t, replicaTwo, "/reviews", "good", "k1", body)
 			require.Equal(t, http.StatusCreated, replayed.StatusCode)
-			require.Equal(t, "true", replayed.Header.Get("Idempotency-Replayed"))
 			require.Equal(t, readBody(t, answered.resp), readBody(t, replayed))
 			require.EqualValues(t, 1, poster.posts.Load(), "Slack saw the request once")
 		})
@@ -194,7 +191,7 @@ func TestIdempotencyKey_ACallerThatHangsUpFindsItsAnswer(t *testing.T) {
 			next.ServeHTTP(w, req)
 		})
 	})
-	keyedHandler(memoryReceipts(t), poster).Mount(r)
+	keyedHandler(memoryIdempotency(t), poster).Mount(r)
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
 
@@ -218,16 +215,15 @@ func TestIdempotencyKey_ACallerThatHangsUpFindsItsAnswer(t *testing.T) {
 
 	again := postWithKey(t, srv, "/reviews", "good", "k1", validReview())
 	require.Equal(t, http.StatusCreated, again.StatusCode)
-	require.Equal(t, "true", again.Header.Get("Idempotency-Replayed"))
 	require.EqualValues(t, 1, poster.posts.Load(), "Slack saw the request once")
 }
 
 // A key is its caller's own: another ServiceAccount sending the same request
 // with the same key runs it, and is not answered from the first one's
-// receipt.
+// idempotency record.
 func TestIdempotencyKey_IsTheCallersOwn(t *testing.T) {
 	poster := &recordingPoster{}
-	h := keyedHandler(memoryReceipts(t), poster)
+	h := keyedHandler(memoryIdempotency(t), poster)
 	h.Auth = &stubAuth{tokens: map[string]string{"good": managerSA, "other": otherSA}}
 	h.AllowedCallers = []string{managerSA, otherSA}
 	srv := newHandlerServer(t, h)
@@ -235,22 +231,21 @@ func TestIdempotencyKey_IsTheCallersOwn(t *testing.T) {
 	require.Equal(t, http.StatusCreated, postWithKey(t, srv, "/reviews", "good", "k1", validReview()).StatusCode)
 	other := postWithKey(t, srv, "/reviews", "other", "k1", validReview())
 	require.Equal(t, http.StatusCreated, other.StatusCode)
-	require.Empty(t, other.Header.Get("Idempotency-Replayed"))
 	require.Len(t, poster.reviews, 2)
 }
 
-// failingReceipts is a receipt store that does not answer: Valkey down.
-type failingReceipts struct{}
+// failingIdempotency is an idempotency store that does not answer: Valkey down.
+type failingIdempotency struct{}
 
-func (failingReceipts) UpdateReceipt(context.Context, string, func(*store.Receipt, bool) bool) error {
-	return errors.New("valkey: get receipt: dial tcp: connection refused")
+func (failingIdempotency) UpdateIdempotencyRecord(context.Context, string, func(*store.IdempotencyRecord, bool) bool) error {
+	return errors.New("valkey: get idempotency record: dial tcp: connection refused")
 }
 
 // A key the store cannot check does not run the request unprotected: the
 // caller is told to send it again, and nothing is posted.
 func TestIdempotencyKey_AnUncheckedKeyPostsNothing(t *testing.T) {
 	poster := &recordingPoster{}
-	srv := newHandlerServer(t, keyedHandler(failingReceipts{}, poster))
+	srv := newHandlerServer(t, keyedHandler(failingIdempotency{}, poster))
 
 	requireProblem(t, postWithKey(t, srv, "/reviews", "good", "k1", validReview()), http.StatusServiceUnavailable)
 	require.Empty(t, poster.reviews)
@@ -261,7 +256,7 @@ func TestIdempotencyKey_AnUncheckedKeyPostsNothing(t *testing.T) {
 // neither posts.
 func TestIdempotencyKey_Refusals(t *testing.T) {
 	poster := &recordingPoster{}
-	srv := newHandlerServer(t, keyedHandler(memoryReceipts(t), poster))
+	srv := newHandlerServer(t, keyedHandler(memoryIdempotency(t), poster))
 	require.Equal(t, http.StatusCreated, postWithKey(t, srv, "/reviews", "good", "k1", validReview()).StatusCode)
 
 	otherText := validReview()
@@ -287,34 +282,42 @@ func TestIdempotencyKey_Refusals(t *testing.T) {
 // through, and sent again with its key it runs again.
 func TestIdempotencyKey_AFailureIsNotKept(t *testing.T) {
 	poster := &recordingPoster{err: errors.New("slack: ratelimited")}
-	srv := newHandlerServer(t, keyedHandler(memoryReceipts(t), poster))
+	srv := newHandlerServer(t, keyedHandler(memoryIdempotency(t), poster))
 
 	require.Equal(t, http.StatusBadGateway, postWithKey(t, srv, "/reviews", "good", "k1", validReview()).StatusCode)
 	poster.err = nil
 	again := postWithKey(t, srv, "/reviews", "good", "k1", validReview())
 	require.Equal(t, http.StatusCreated, again.StatusCode)
-	require.Empty(t, again.Header.Get("Idempotency-Replayed"), "the request ran again")
 	require.Len(t, poster.reviews, 2)
 }
 
-// A gateway that stopped between taking a key and answering leaves a claim
-// without an answer. Past claimAbandoned it no longer holds the key: the
-// request sent again runs.
-func TestIdempotencyKey_AnAbandonedClaimRunsAgain(t *testing.T) {
-	receipts := memoryReceipts(t)
+// A reservation lives reservationTimeout, so a gateway that stopped between
+// reserving a key and answering does not hold it longer; the answer is kept
+// for idempotencyRetention.
+func TestIdempotencyKey_ReservationExpiresAndTheAnswerIsRetained(t *testing.T) {
+	records := memoryIdempotency(t)
 	poster := &recordingPoster{}
-	srv := newHandlerServer(t, keyedHandler(receipts, poster))
+	srv := newHandlerServer(t, keyedHandler(records, poster))
 	body := validReview()
 	payload, err := json.Marshal(body)
 	require.NoError(t, err)
-	require.NoError(t, receipts.UpdateReceipt(t.Context(), receiptID(satoken.Identity{Username: managerSA}, "k1"), func(r *store.Receipt, _ bool) bool {
-		*r = store.Receipt{Fingerprint: requestFingerprint(http.MethodPost, "/reviews", payload), ClaimedAt: time.Now().Add(-claimAbandoned - time.Minute), TTL: receiptTTL}
+	id := idempotencyRecordID(satoken.Identity{Username: managerSA}, "k1")
+	require.NoError(t, records.UpdateIdempotencyRecord(t.Context(), id, func(r *store.IdempotencyRecord, _ bool) bool {
+		reservedAt := time.Now().Add(-reservationTimeout - time.Second)
+		*r = store.IdempotencyRecord{Fingerprint: requestFingerprint(http.MethodPost, "/reviews", payload), ReservedAt: reservedAt, ExpiresAt: reservedAt.Add(reservationTimeout)}
 		return true
 	}))
 
 	resp := postWithKey(t, srv, "/reviews", "good", "k1", body)
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
-	require.Len(t, poster.reviews, 1)
+	require.Len(t, poster.reviews, 1, "the expired reservation no longer holds the key")
+
+	require.NoError(t, records.UpdateIdempotencyRecord(t.Context(), id, func(r *store.IdempotencyRecord, found bool) bool {
+		require.True(t, found)
+		require.Equal(t, http.StatusCreated, r.Status)
+		require.WithinDuration(t, time.Now().Add(idempotencyRetention), r.ExpiresAt, time.Minute)
+		return false
+	}))
 }
 
 // requireProblem asserts an RFC 9457 problem detail with status that points at
@@ -334,7 +337,7 @@ func requireProblem(t *testing.T, resp *http.Response, status int) {
 // refused before the request runs, and posts nothing.
 func TestIdempotencyKey_MalformedFieldIsRefused(t *testing.T) {
 	poster := &recordingPoster{}
-	srv := newHandlerServer(t, keyedHandler(memoryReceipts(t), poster))
+	srv := newHandlerServer(t, keyedHandler(memoryIdempotency(t), poster))
 	for name, fieldLines := range map[string][]string{
 		"token, not a String": {"review-4711-1"},
 		"empty String":        {`""`},
@@ -370,10 +373,10 @@ func TestParseIdempotencyKey(t *testing.T) {
 }
 
 // A ServiceAccount deleted and created again under its name gets a new UID,
-// and with it receipts of its own.
-func TestReceiptID_ScopedToTheServiceAccountUID(t *testing.T) {
+// and with it idempotency records of its own.
+func TestIdempotencyRecordID_ScopedToTheServiceAccountUID(t *testing.T) {
 	before := satoken.Identity{Username: managerSA, UID: "6a1c"}
 	after := satoken.Identity{Username: managerSA, UID: "93fe"}
-	require.NotEqual(t, receiptID(before, "k1"), receiptID(after, "k1"))
-	require.Equal(t, receiptID(before, "k1"), receiptID(before, "k1"))
+	require.NotEqual(t, idempotencyRecordID(before, "k1"), idempotencyRecordID(after, "k1"))
+	require.Equal(t, idempotencyRecordID(before, "k1"), idempotencyRecordID(before, "k1"))
 }

@@ -63,25 +63,28 @@ included, is refused with `400`.
 Idempotency-Key: "<a new UUID for every request>"
 ```
 
-With a key, a request can be sent again as often as needed (after a timeout, a lost connection,
-a restart of the caller) and Slack sees it once:
+With a key, a request can be sent again after a timeout, a lost connection or a restart of the
+caller without posting twice:
 
-- The first request with a key runs, and when it succeeds its answer is kept for **seven days**.
-  The same request sent again with the key in that time posts nothing and gets that answer, the
-  same status and body byte for byte, with `Idempotency-Replayed: true`.
-- A request is the same when its method and path are and its body is, byte for byte: a body
-  encoded again with its fields in another order is another request. The key on another request
-  answers `422` and posts nothing. A key is its caller's own: two ServiceAccounts never share
-  one, nor do two ServiceAccounts of one name that were deleted and created again in between.
+- The first request with a key runs, and when it succeeds its answer is kept for **seven days**
+  (the draft's expiration policy, section 2.3). The same request sent again with the key in that
+  time posts nothing and gets that answer, the same status and body byte for byte.
+- A request is the same when its method, path and body are, byte for byte (the draft's
+  idempotency fingerprint, section 2.4): a body encoded again with its fields in another order is
+  another request. The key on another request answers `422` and posts nothing. A key is its
+  caller's own: two ServiceAccounts never share one, nor do two ServiceAccounts of one name that
+  were deleted and created again in between.
 - The same request sent while the first is still running answers `409` with `Retry-After: 1`
   and posts nothing; send it again after that.
-- Only a success is kept. Any other answer (an invalid body, a review the gateway does not hold,
-  Slack refusing the post) frees the key, and the request sent again runs again, as it does
-  without one.
+- Only a success is kept. Any other answer frees the key, and the request sent again runs again,
+  as it does without one. A `502` says the gateway could not confirm the post: Slack's
+  `chat.postMessage` takes no idempotency key, so when the connection to Slack failed after Slack
+  accepted the message, or a review's notice was posted before the review failed, the retry posts
+  again.
 - A request with a key keeps running when its caller hangs up, so the retry finds its answer. A
-  gateway that stops between taking the key and answering (a restart, a crash), or cannot save
-  the answer, leaves the key taken: for five minutes the same request answers `409`, then it runs
-  again, although the first attempt may have reached Slack.
+  gateway that stops between reserving the key and answering (a restart, a crash), or cannot save
+  the answer, leaves the key reserved: for five minutes the same request answers `409`, then it
+  runs again, although the first attempt may have reached Slack.
 
 Every refusal of a key (`400`, `409`, `422`, and `503` when the store did not answer) is an
 [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem detail, `application/problem+json`,
@@ -91,9 +94,9 @@ whose `type` links this section:
 {"type": "https://github.com/giantswarm/klaus-gateway/blob/main/docs/api.md#retries-idempotency-key", "title": "Idempotency-Key is already used", "status": 422, "detail": "…"}
 ```
 
-A request without the header runs every time it is sent. The keys live in the routing store
-(`--store`, chart `routing.store`) beside the reviews: on `valkey` one key per request,
-`klaus-gateway:receipt:<hash>`, with the seven days as its expiry; on `memory` they die with the
+A request without the header runs every time it is sent. The idempotency records live in the
+routing store (`--store`, chart `routing.store`) beside the reviews: on `valkey` one key per request,
+`klaus-gateway:idempotency:<hash>`, with the seven days as its expiry; on `bolt` in its file; on `memory` they die with the
 process.
 
 ### `POST /reviews`
