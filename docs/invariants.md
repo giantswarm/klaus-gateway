@@ -250,13 +250,14 @@ or `helm/`. Add a line when a review finds a new one.
   Shutdown leaves queued input for recovery on durable stores; the memory store drains until
   exit. Delivery is not exactly once: acceptance of a remote A2A task and its local journal
   cannot be one transaction, so a crash between them can replay input (#528).
-- **A once-only notice is claimed in the dedup store.** The DM redirect, the assistant pane
-  greeting, the unserved channel notice and the notices of dropped parked messages (past the
-  cap, or by a mute) each claim a key of their own (`notice\x00<kind>\x00<key>`) through
-  `UpdateDedup` for their window before they are posted, so one person hears each once across
-  the pods sharing the store. A claim costs a store read, and a write when it wins (a GET
-  and a compare-and-set on Valkey), bounded like a delivery reservation; a store failure posts the notice anyway with a
-  warning, so a person may hear it twice but never misses it (#690).
+- **A once-per-window notice is marked in the dedup store.** The DM redirect, the assistant
+  pane greeting, the unserved channel notice and the notices of dropped parked messages (past
+  the cap, or by a mute) each mark a key of their own (`notice\x00<kind>\x00<key>`) through
+  `UpdateDedup` for their window before they are posted, so a person hears each once per window
+  across the pods sharing the store. A mark costs a store read, and a write when no mark is
+  live (a GET and a compare-and-set on Valkey), bounded by the dedup store timeout. When the
+  store fails, the pod marks the notice in its own memory with a warning, so a person may hear
+  it once per pod, and a store failure never suppresses it (#690).
 - **The controller's create is idempotent per caller and request id.** The same person gets
   the earlier session back; a different person gets a new one (giantswarm#37896).
 - **muster revokes a sign-in when a rotated refresh token comes back.** mcp-oauth's reuse

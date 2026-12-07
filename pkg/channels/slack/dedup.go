@@ -127,7 +127,7 @@ func (a *Adapter) dedup() store.DedupStore {
 	return a.localStore()
 }
 
-// The once-only notices claimNotice marks, one key space each.
+// The once-per-window notices markNoticeOnce marks, one key space each.
 const (
 	noticeDMRedirect        = "dm-redirect"
 	noticeAssistantGreeting = "assistant-greeting"
@@ -136,27 +136,29 @@ const (
 	noticeMuteDropped       = "mute-dropped"
 )
 
-// claimNotice reports whether the notice kind for key may be posted: true for
-// the first claim within ttl on every process sharing the dedup store. A store
-// failure lets the notice through with a warning, so a person may hear it twice
-// but is never left without it.
-func (a *Adapter) claimNotice(ctx context.Context, kind, key string, ttl time.Duration) bool {
+// markNoticeOnce is markOnce in the dedup store: it marks the notice kind for
+// key for window and reports whether no live mark existed, on every process
+// sharing the store. When the store fails the mark falls back to this
+// process's memory, so a person may hear the notice once per process but is
+// never left without it.
+func (a *Adapter) markNoticeOnce(ctx context.Context, kind, key string, window time.Duration) bool {
 	ctx, cancel := context.WithTimeout(ctx, dedupStoreTimeout)
 	defer cancel()
-	claimed := false
-	err := a.dedup().UpdateDedup(ctx, "notice\x00"+kind+"\x00"+key, func(rec *store.DedupRecord, found bool) bool {
-		claimed = !found
+	marked := false
+	mark := func(rec *store.DedupRecord, found bool) bool {
+		marked = !found
 		if found {
 			return false
 		}
-		*rec = store.DedupRecord{ExpiresAt: time.Now().Add(ttl)}
-		return true
-	})
-	if err != nil {
-		a.Logger.Warn("slack: notice store failed, notice sent without its once-only check", "notice", kind, "error", err)
+		*rec = store.DedupRecord{ExpiresAt: time.Now().Add(window)}
 		return true
 	}
-	return claimed
+	key = "notice\x00" + kind + "\x00" + key
+	if err := a.dedup().UpdateDedup(ctx, key, mark); err != nil {
+		a.Logger.Warn("slack: dedup store failed, notice marked in this process only", "notice", kind, "error", err)
+		_ = a.localStore().UpdateDedup(ctx, key, mark)
+	}
+	return marked
 }
 
 func messageDedupKey(channel, timestamp string) string {

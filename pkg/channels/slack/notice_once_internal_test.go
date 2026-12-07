@@ -14,7 +14,7 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
-// onceNotice is one once-only notice: how to post it and the counter of the
+// onceNotice is one once-per-window notice: how to post it and the counter of the
 // fake Slack call it makes.
 type onceNotice struct {
 	post  func(ctx context.Context, a *Adapter)
@@ -58,9 +58,9 @@ func twoReplicas(t *testing.T, dedup func(t *testing.T) (store.DedupStore, store
 	return a, b, srv
 }
 
-// A once-only notice is posted once across the replicas that share the dedup
-// store, whichever replica the next event reaches.
-func TestNoticeClaimedOnceAcrossReplicas(t *testing.T) {
+// A once-per-window notice is posted once across the replicas that share the
+// dedup store, whichever replica the next event reaches.
+func TestNoticeOncePerWindowAcrossReplicas(t *testing.T) {
 	for storeName, stores := range map[string]func(t *testing.T) (store.DedupStore, store.DedupStore){
 		"memory": func(t *testing.T) (store.DedupStore, store.DedupStore) {
 			s := memory.New()
@@ -85,9 +85,9 @@ func TestNoticeClaimedOnceAcrossReplicas(t *testing.T) {
 	}
 }
 
-// Without a shared dedup store each process keeps its own claims: a notice
-// is posted once per process.
-func TestNoticeClaimedOncePerProcessWithoutDedup(t *testing.T) {
+// Without a shared dedup store each process keeps its own marks: a notice is
+// posted once per process.
+func TestNoticeOncePerProcessWithoutDedup(t *testing.T) {
 	for name, notice := range onceNotices {
 		t.Run(name, func(t *testing.T) {
 			a, b, srv := twoReplicas(t, func(*testing.T) (store.DedupStore, store.DedupStore) { return nil, nil })
@@ -95,13 +95,14 @@ func TestNoticeClaimedOncePerProcessWithoutDedup(t *testing.T) {
 			notice.post(t.Context(), a)
 			require.Equal(t, int32(1), notice.count(srv).Load(), "a process posts the notice once")
 			notice.post(t.Context(), b)
-			require.Equal(t, int32(2), notice.count(srv).Load(), "another process keeps its own claims")
+			require.Equal(t, int32(2), notice.count(srv).Load(), "another process keeps its own marks")
 		})
 	}
 }
 
-// A dedup store that fails never stops a notice: it is posted, with a warning.
-func TestNoticePostedWhenTheDedupStoreFails(t *testing.T) {
+// A dedup store that fails never stops a notice: it is marked in the process's
+// memory instead, with a warning, and posted once per process.
+func TestNoticeOncePerProcessWhenTheDedupStoreFails(t *testing.T) {
 	for name, notice := range onceNotices {
 		t.Run(name, func(t *testing.T) {
 			a, srv := newTestAdapter(t)
@@ -111,8 +112,8 @@ func TestNoticePostedWhenTheDedupStoreFails(t *testing.T) {
 			a.Dedup = failingDedupStore{}
 			notice.post(t.Context(), a)
 			notice.post(t.Context(), a)
-			require.Equal(t, int32(2), notice.count(srv).Load(), "the notice is posted without its once-only check")
-			require.Contains(t, logs.String(), "notice store failed")
+			require.Equal(t, int32(1), notice.count(srv).Load(), "the process marks the notice in its own memory")
+			require.Contains(t, logs.String(), "notice marked in this process only")
 		})
 	}
 }

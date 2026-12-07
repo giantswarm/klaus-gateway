@@ -113,7 +113,7 @@ func (a *Adapter) parkForAccountLink(ctx context.Context, msg channels.InboundMe
 // resend rather than assuming everything was held. Best-effort.
 func (a *Adapter) notifyParkedDrop(ctx context.Context, slackChannel, threadID, slackUser string) {
 	key := slackUser + "\x00" + slackThreadKey(slackChannel, threadID).String()
-	if !a.claimNotice(ctx, noticeParkedDropped, key, parkedDropNoticeTTL) {
+	if !a.markNoticeOnce(ctx, noticeParkedDropped, key, parkedDropNoticeTTL) {
 		return
 	}
 	text := fmt.Sprintf(parkedDropNotice, maxParkedMessages)

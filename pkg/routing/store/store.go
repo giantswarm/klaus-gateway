@@ -453,14 +453,15 @@ type ReviewStore interface {
 	UpdateReview(ctx context.Context, id string, mutate func(r *Review) bool) (found bool, err error)
 }
 
-// DedupRecord tracks an inbound delivery by its event ID or message key.
-// This is application state, not a protocol authorization decision.
+// DedupRecord tracks an inbound delivery by its event ID or message key, or
+// marks a once-per-window notice as posted. This is application state, not a protocol authorization decision.
 type DedupRecord struct {
 	// Holder identifies the delivery holding the reservation; empty once accepted.
 	Holder string `json:"holder,omitempty"`
 	// Accepted means preparation before acknowledgement succeeded, not execution.
 	Accepted bool `json:"accepted,omitempty"`
-	// ExpiresAt ends the reservation or the accepted delivery's retention.
+	// ExpiresAt ends the reservation, the accepted delivery's retention or
+	// the notice's window.
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
@@ -470,7 +471,7 @@ func (a DedupRecord) Expired(now time.Time) bool {
 }
 
 // DedupStore keeps delivery reservations, accepted delivery markers and
-// once-only notice marks by key.
+// once-per-window notice marks by key.
 type DedupStore interface {
 	// UpdateDedup applies mutate to the record at key, the zero
 	// DedupRecord when none is live, and writes the result when mutate

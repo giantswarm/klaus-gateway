@@ -146,8 +146,9 @@ type Adapter struct {
 	// process (valkey, bolt) a review survives a restart. Nil keeps them in
 	// process memory, as --store=memory does.
 	Reviews store.ReviewStore
-	// Dedup shares delivery reservations and accepted delivery markers across replicas.
-	// Nil keeps them in process memory.
+	// Dedup shares delivery reservations, accepted delivery markers and
+	// once-per-window notice marks across replicas. Nil keeps them in process
+	// memory.
 	Dedup store.DedupStore
 	// ElicitationPrompts keeps each URL elicitation prompt's continuation, so
 	// its Done, Not now or muster's return continues it on any replica. Nil
@@ -789,7 +790,7 @@ const dmRedirectTTL = time.Hour
 // supported surface in channel mode). Posted at most once per IM channel per
 // dmRedirectTTL window. Best-effort.
 func (a *Adapter) postDMRedirect(ctx context.Context, slackChannel string) {
-	if !a.claimNotice(ctx, noticeDMRedirect, slackChannel, dmRedirectTTL) {
+	if !a.markNoticeOnce(ctx, noticeDMRedirect, slackChannel, dmRedirectTTL) {
 		return
 	}
 	if _, err := a.apiClient().postMessage(ctx, slackChannel, a.dmRedirectText(), ""); err != nil {
@@ -803,7 +804,7 @@ func (a *Adapter) postDMRedirect(ctx context.Context, slackChannel string) {
 // (features.agent_view.suggested_prompts), not set at runtime. Runs off the
 // event handler's path. Best-effort.
 func (a *Adapter) greetAssistantUser(ctx context.Context, userID, imChannel string) {
-	if !a.claimNotice(ctx, noticeAssistantGreeting, userID, homeGreetingTTL) {
+	if !a.markNoticeOnce(ctx, noticeAssistantGreeting, userID, homeGreetingTTL) {
 		return
 	}
 	text, blocks := a.introBlocks(ctx, assistantGreetingText, assistantGreetingContext)
@@ -817,8 +818,8 @@ func (a *Adapter) greetAssistantUser(ctx context.Context, userID, imChannel stri
 // user sees it), at most once per (channel, user) per dmRedirectTTL window.
 // Best-effort.
 func (a *Adapter) postChannelNotServed(ctx context.Context, slackChannel, userID string) {
-	key := slackChannel + "|" + userID
-	if !a.claimNotice(ctx, noticeChannelNotServed, key, dmRedirectTTL) {
+	key := slackChannel + "\x00" + userID
+	if !a.markNoticeOnce(ctx, noticeChannelNotServed, key, dmRedirectTTL) {
 		return
 	}
 	if err := a.apiClient().postEphemeralText(ctx, slackChannel, userID, "", channelNotServed); err != nil {
