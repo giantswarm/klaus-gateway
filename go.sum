@@ -26,8 +26,8 @@ github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHk
 github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
 github.com/fxamacker/cbor/v2 v2.9.1 h1:2rWm8B193Ll4VdjsJY28jxs70IdDsHRWgQYAI80+rMQ=
 github.com/fxamacker/cbor/v2 v2.9.1/go.mod h1:vM4b+DJCtHn+zz7h3FFp/hDAI9WNWCsZj23V5ytsSxQ=
-github.com/giantswarm/mcp-oauth v1.28.0 h1:mWEQMZP9VOqXyidXFLFmGdHzjy0W/08Gq0y3gVOUaNY=
-github.com/giantswarm/mcp-oauth v1.28.0/go.mod h1:RWZLaj82xKjF1MaQ56HlToAFaFy/2KAVcj0o04beP7U=
+github.com/giantswarm/mcp-oauth v1.29.0 h1:DVY1rPriEpBvWDngkzFl9ERoIS02rrlC1/wVJaeOq3A=
+github.com/giantswarm/mcp-oauth v1.29.0/go.mod h1:RWZLaj82xKjF1MaQ56HlToAFaFy/2KAVcj0o04beP7U=
 github.com/giantswarm/pagekit v0.3.8 h1:vmCbZ0KjQSgQnv9LEI6DRx2WU1BKvFCsOXEJQOUEVNE=
 github.com/giantswarm/pagekit v0.3.8/go.mod h1:bXMRzjARa/TewLywz4naTh8YsGzbfSLUoGlEfM92oPQ=
 github.com/go-chi/chi/v5 v5.5.0 h1:xdKQ1dJmVJsmgahrXSKhUx8NyVPzpwdlyrrQFpMPJgg=
