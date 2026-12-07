@@ -50,3 +50,14 @@ Its linked users describe completed account links, not current token validity or
 **Slack message reference**:
 The channel ID and message timestamp that together identify a Slack message.
 _Avoid_: Anchor
+
+**Elicitation prompt**:
+A Slack presentation of a server's URL mode elicitation, with controls to open the URL, retry, or decline. Answering the prompt does not establish that the interaction at the URL succeeded.
+_Avoid_: Connector consent, OAuth consent
+
+**Elicitation continuation**:
+The saved gateway action that a person's response to an elicitation prompt may attempt, such as retrying a call or resuming a task.
+_Avoid_: Authorization grant, elicitation completion
+
+**Elicitation return**:
+The browser's return to the gateway from an elicitation page, allowing the gateway to attempt the prompt's continuation. It is an application signal, separate from an OAuth callback or an MCP completion notification.

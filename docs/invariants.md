@@ -167,6 +167,24 @@ or `helm/`. Add a line when a review finds a new one.
   messages into the inbox in one compare-and-set. Only the workspace name is stored;
   dispatch obtains a fresh grant before starting its Session. A collaborator passing the
   workspace check moves their messages and the triggering input into the inbox atomically (#677).
+- **A URL elicitation prompt is one record in the prompt store.** Its continuation (the
+  person, muster's sign-in with the call it answers, and what the prompt holds: a Session start
+  message, a paused task, a review decision, a decision answer or a conversation reply) is a
+  `store.PromptRecord` under the prompt's id, `klaus-gateway:prompt:` on Valkey, for 30 minutes.
+  *Done*, *Not now* and muster's return mark it answered with one compare-and-set, so of two
+  answers on any processes one continues it. The return link's `prompt` value is the id and a
+  random key; the record keeps only the key's SHA-256, compared in constant time. The
+  surfaces of a Session start's prompt (its waiting line, DM card and prompt ids) are in the
+  thread row's `held`, taken in one write when the start settles (#650).
+  Prompt claiming runs inside admitted lifecycle work; a stopped adapter leaves it unanswered.
+  This guarantees one continuation attempt per prompt, not delivery after a crash between
+  claiming and execution. Arbitrary tool calls are not automatically replayed.
+  Session prompt presentation is serialized under `session-connect:<thread key>`, so a
+  stale posting snapshot cannot overwrite another process's settlement. The continuation
+  remains usable even if its presentation could not be recorded. Distinct prompts hold
+  distinct messages; the atomic answer guarantee applies to each prompt.
+  MCP retries echo the exact `requestState` and use distinct JSON-RPC request IDs, including
+  across process restarts; the SDK integration and its upstream exit are in `docs/development.md`.
 - **An inbox snapshot is rechecked under the turn lock.** Two processes can read the same
   next message; only one may dispatch it. A stale reader cannot park input that has already
   left the inbox. Thread access is checked again when parking, and an access decision checks
@@ -215,10 +233,10 @@ or `helm/`. Add a line when a review finds a new one.
   inboxes and release input whose sender is linked; callbacks also retry transient store
   failures. Valkey `Store.Update` uses
   compare-and-set to preserve concurrent row changes; turn ownership is the turn lock above.
-  Parked messages in the row (#648) and URL elicitation prompts in the row (#650) are required before
-  multiple Slack replicas are safe (#651). State that stays
-  per pod on purpose, because losing it costs a repeated notice or a cache miss: Session Connect
-  surfaces (`sessionConnects`), short-lived ephemeral response handles, open
+  Parked messages in the row (#648) and URL elicitation prompts in the prompt store (#650) are
+  required before multiple Slack replicas are safe (#651). State that stays
+  per pod on purpose, because losing it costs a repeated notice or a cache miss: short-lived
+  ephemeral response handles, open
   authorization modals, usage totals, the inspect tool logs, Session titles, the once-per-window
   notice throttles and the email and display-name caches.
   Shutdown leaves queued input for recovery on durable stores; the memory store drains until

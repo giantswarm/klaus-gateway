@@ -182,9 +182,10 @@ func run(args []string) error {
 			slackAdapter.DefaultAgent = cfg.A2A.DefaultAgent
 			slackAdapter.Namespace = cfg.A2A.Namespace
 		}
-		// Reviews and delivery deduplication share the routing store's durability.
+		// Reviews, delivery deduplication and prompts share the routing store's durability.
 		slackAdapter.Reviews = routeStore
 		slackAdapter.Dedup = routeStore
+		slackAdapter.Prompts = routeStore
 		// Only Valkey is shared by processes: the slot orders a thread's turns
 		// within the one process a memory or bolt store serves.
 		if shared, ok := routeStore.(*valkeystore.Store); ok {

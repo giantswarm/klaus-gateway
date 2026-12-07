@@ -12,7 +12,9 @@
 package muster
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -85,6 +87,60 @@ type SignIn struct {
 	// idempotent is set for an elicitation CallIdempotent got: the answer of
 	// its accepted retry is handed to the next identical CallIdempotent.
 	idempotent bool
+}
+
+// storedURLElicitation preserves a URL elicitation and the call to retry.
+// It is application storage, not an MCP request or response.
+type storedURLElicitation struct {
+	Message                string         `json:"message,omitempty"`
+	URL                    string         `json:"url"`
+	ElicitationID          string         `json:"elicitation_id,omitempty"`
+	Tool                   string         `json:"tool"`
+	Arguments              map[string]any `json:"arguments,omitempty"`
+	InputRequestID         string         `json:"input_request_id,omitempty"`
+	RequestState           string         `json:"request_state,omitempty"`
+	URLElicitationRequired bool           `json:"url_elicitation_required,omitempty"`
+	Idempotent             bool           `json:"idempotent,omitempty"`
+}
+
+// MarshalJSON encodes the sign-in with the call it answers, so a process that
+// decodes it can Accept or Decline it as the one that got it would. muster's
+// request state and the call's arguments are kept as muster and the caller
+// gave them.
+func (s SignIn) MarshalJSON() ([]byte, error) {
+	return json.Marshal(storedURLElicitation{
+		Message:                s.Message,
+		URL:                    s.URL,
+		ElicitationID:          s.ElicitationID,
+		Tool:                   s.tool,
+		Arguments:              s.args,
+		InputRequestID:         s.inputKey,
+		RequestState:           s.requestState,
+		URLElicitationRequired: s.required,
+		Idempotent:             s.idempotent,
+	})
+}
+
+// UnmarshalJSON decodes what MarshalJSON wrote.
+func (s *SignIn) UnmarshalJSON(data []byte) error {
+	var v storedURLElicitation
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&v); err != nil {
+		return err
+	}
+	*s = SignIn{
+		Message:       v.Message,
+		URL:           v.URL,
+		ElicitationID: v.ElicitationID,
+		tool:          v.Tool,
+		args:          v.Arguments,
+		inputKey:      v.InputRequestID,
+		requestState:  v.RequestState,
+		required:      v.URLElicitationRequired,
+		idempotent:    v.Idempotent,
+	}
+	return nil
 }
 
 // ErrUnusableSignIn is a sign-in muster asked for that the gateway will not
@@ -321,7 +377,7 @@ func (c *Client) connect(ctx context.Context, bearer string) (*mcpclient.Client,
 	// mcp-go reads a server/discover slower than its probe bound as a server
 	// older than 2026-07-28 and falls back to it, where a sign-in is no URL
 	// elicitation this client reads; the call's own deadline bounds it.
-	session := mcpclient.NewClient(t,
+	session := mcpclient.NewClient(uniqueRequestIDTransport{t},
 		mcpclient.WithDiscoverTimeout(-1),
 		mcpclient.WithManualInputRoundTrips(),
 		mcpclient.WithClientCapabilities(mcp.ClientCapabilities{
@@ -343,6 +399,17 @@ func (c *Client) connect(ctx context.Context, bearer string) (*mcpclient.Client,
 		return nil, fmt.Errorf("muster: initialize: %w", err)
 	}
 	return session, nil
+}
+
+// uniqueRequestIDTransport gives independent MRTR attempts distinct JSON-RPC
+// IDs, including when another process retries the original request.
+type uniqueRequestIDTransport struct {
+	*transport.StreamableHTTP
+}
+
+func (t uniqueRequestIDTransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	request.ID = mcp.NewRequestId(rand.Text())
+	return t.StreamableHTTP.SendRequest(ctx, request)
 }
 
 // legacyOnly reports a server/discover refusal whose supported versions end

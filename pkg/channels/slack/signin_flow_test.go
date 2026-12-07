@@ -98,7 +98,7 @@ func TestMCPSignIn_ConsentResumesThePausedTask(t *testing.T) {
 	fake, sent, click := pauseOnSignIn(t, "140.000")
 	responseSrv, capturedBody := newResponseURLCapture(t)
 
-	buttonURL, stateID, ok := connectButton(fake)
+	buttonURL, promptID, ok := connectButton(fake)
 	require.True(t, ok)
 	require.Equal(t, "https://gateway.example/oauth/proxy/start?s=1", buttonURL, "the server's link, unchanged")
 	blob := ephemeralJSON(fake)
@@ -108,7 +108,7 @@ func TestMCPSignIn_ConsentResumesThePausedTask(t *testing.T) {
 	require.Empty(t, sent.resumes(), "nothing resumes before the consent")
 
 	for range 2 {
-		click("elicitation_done", stateID, responseSrv.URL)
+		click("elicitation_done", promptID, responseSrv.URL)
 	}
 	require.Eventually(t, func() bool { return len(sent.resumes()) == 1 }, flowWait, 20*time.Millisecond, "the consent resumes the paused task")
 	resume := sent.resumes()[0]
@@ -127,7 +127,7 @@ func TestMCPSignIn_ConsentResumesThePausedTask(t *testing.T) {
 func TestMCPSignIn_NotNowDeclines(t *testing.T) {
 	fake, sent, click := pauseOnSignIn(t, "141.000")
 	responseSrv, capturedBody := newResponseURLCapture(t)
-	_, stateID, _ := connectButton(fake)
+	_, promptID, _ := connectButton(fake)
 	value, _ := buttonValue(fake, "sign_in_decline")
 
 	click("sign_in_decline", value, responseSrv.URL)
@@ -136,7 +136,7 @@ func TestMCPSignIn_NotNowDeclines(t *testing.T) {
 	require.Eventually(t, func() bool { return strings.Contains(capturedBody(), "Not now. The agent continues without it.") },
 		flowWait, 20*time.Millisecond, "the prompt says it was declined")
 
-	click("elicitation_done", stateID, "")
+	click("elicitation_done", promptID, "")
 	time.Sleep(200 * time.Millisecond)
 	require.Len(t, sent.resumes(), 1, "a consent for a task no longer paused on the sign-in resumes nothing")
 }
@@ -175,13 +175,13 @@ func TestMCPSignIn_AnsweredElsewhereIsANoOp(t *testing.T) {
 		_, ok := buttonValue(fake, "sign_in_decline")
 		return ok
 	}, flowWait, 20*time.Millisecond, "the sign-in prompt is posted")
-	_, stateID, ok := connectButton(fake)
+	_, promptID, ok := connectButton(fake)
 	require.True(t, ok)
 
 	gw.mu.Lock()
 	gw.dispatchErr = fmt.Errorf("%w: task task-1 is TASK_STATE_WORKING", channels.ErrNoPendingPrompt)
 	gw.mu.Unlock()
-	sendConnectorInteractionURL(t, srv, "elicitation_done", stateID, "")
+	sendConnectorInteractionURL(t, srv, "elicitation_done", promptID, "")
 
 	require.Eventually(t, func() bool {
 		return strings.Contains(fake.threadText(), "This was already answered elsewhere, so this answer was not sent to the agent.")

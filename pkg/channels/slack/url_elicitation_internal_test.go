@@ -27,7 +27,7 @@ func TestURLElicitation_ReadFailureDoesNotRetirePrompt(t *testing.T) {
 	server.mu.Lock()
 	require.Equal(t, []string{answerStoreUnavailableNotice}, server.ephemeralTexts)
 	server.mu.Unlock()
-	a.resumeSignInTask(t.Context(), connectorCompletion{channel: "C1", threadTS: "T1", slackUser: "U1", signInTask: "task-1"})
+	a.resumeElicitationTask(t.Context(), elicitationContinuation{channel: "C1", threadTS: "T1", slackUser: "U1", taskID: "task-1"})
 	server.mu.Lock()
 	defer server.mu.Unlock()
 	require.Len(t, server.postTexts, 1)
@@ -40,8 +40,8 @@ func TestURLElicitation_DoneDoesNotAnswerAnotherRequest(t *testing.T) {
 		TaskID: "task-1", Channel: "C1", ChannelID: "C1",
 		Prompt: &channels.HitlPrompt{RequestID: "new-request", SignIn: &channels.HitlSignIn{ElicitationID: "new-elicitation"}},
 	})
-	a.resumeSignInTask(t.Context(), connectorCompletion{
-		channel: "C1", threadTS: "T1", slackUser: "U1", signInTask: "task-1",
+	a.resumeElicitationTask(t.Context(), elicitationContinuation{
+		channel: "C1", threadTS: "T1", slackUser: "U1", taskID: "task-1",
 		requestID: "old-request", elicitationID: "old-elicitation",
 	})
 	require.Zero(t, server.posts.Load())

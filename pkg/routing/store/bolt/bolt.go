@@ -1,7 +1,8 @@
 // Package bolt provides a bbolt-backed implementation of routing.Store.
 // Entries survive process restarts; one bucket ("routes") holds the
 // canonicalised key -> JSON-encoded entry mapping, a second ("reviews") the
-// team-review records by id, a third ("dedup") delivery deduplication records by key.
+// team-review records by id, a third ("dedup") delivery deduplication records
+// by key, a fourth ("prompts") prompt records by id.
 package bolt
 
 import (
@@ -24,6 +25,7 @@ var (
 	bucketName    = []byte("routes")
 	reviewsBucket = []byte("reviews")
 	dedupBucket   = []byte("dedup")
+	promptsBucket = []byte("prompts")
 )
 
 // Store is a bbolt-backed routing store.
@@ -42,7 +44,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("open bolt %s: %w", path, err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketName, reviewsBucket, dedupBucket} {
+		for _, name := range [][]byte{bucketName, reviewsBucket, dedupBucket, promptsBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -214,27 +216,44 @@ func (s *Store) UpdateReview(_ context.Context, id string, mutate func(r *store.
 
 // UpdateDedup atomically updates a delivery record, deleting expired records.
 func (s *Store) UpdateDedup(_ context.Context, key string, mutate func(a *store.DedupRecord, found bool) bool) error {
+	return updateExpiring(s, dedupBucket, key, mutate)
+}
+
+// UpdatePrompt atomically updates a prompt record, deleting expired records.
+func (s *Store) UpdatePrompt(_ context.Context, id string, mutate func(p *store.PromptRecord, found bool) bool) error {
+	return updateExpiring(s, promptsBucket, id, mutate)
+}
+
+// expiring is a record that ends at a time of its own.
+type expiring interface {
+	Expired(now time.Time) bool
+}
+
+// updateExpiring is UpdateDedup and UpdatePrompt on bucket, one of the
+// buckets of records that expire.
+func updateExpiring[R expiring](s *Store, bucket []byte, key string, mutate func(r *R, found bool) bool) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(dedupBucket)
+		b := tx.Bucket(bucket)
 		now := time.Now()
-		var a store.DedupRecord
+		var r R
 		found := false
 		if v := b.Get([]byte(key)); v != nil {
-			if err := json.Unmarshal(v, &a); err != nil {
+			if err := json.Unmarshal(v, &r); err != nil {
 				return err
 			}
-			found = !a.Expired(now)
+			found = !r.Expired(now)
 		}
 		if !found {
-			a = store.DedupRecord{}
+			var zero R
+			r = zero
 		}
-		if !mutate(&a, found) {
+		if !mutate(&r, found) {
 			return nil
 		}
-		if a.Expired(now) {
+		if r.Expired(now) {
 			return b.Delete([]byte(key))
 		}
-		buf, err := json.Marshal(a)
+		buf, err := json.Marshal(r)
 		if err != nil {
 			return err
 		}
@@ -268,28 +287,25 @@ func (s *Store) evictLoop() {
 // evict deletes expired records from every bucket.
 func (s *Store) evict() error {
 	now := time.Now()
-	expiredEntry := func(v []byte) (bool, error) {
-		var e store.Entry
-		err := json.Unmarshal(v, &e)
-		return e.Expired(now), err
+	if err := s.evictBucket(bucketName, expiredRecord[store.Entry](now)); err != nil {
+		return err
 	}
-	expiredReview := func(v []byte) (bool, error) {
-		var r store.Review
+	if err := s.evictBucket(reviewsBucket, expiredRecord[store.Review](now)); err != nil {
+		return err
+	}
+	if err := s.evictBucket(dedupBucket, expiredRecord[store.DedupRecord](now)); err != nil {
+		return err
+	}
+	return s.evictBucket(promptsBucket, expiredRecord[store.PromptRecord](now))
+}
+
+// expiredRecord reports whether an encoded R has expired at now.
+func expiredRecord[R expiring](now time.Time) func(v []byte) (bool, error) {
+	return func(v []byte) (bool, error) {
+		var r R
 		err := json.Unmarshal(v, &r)
 		return r.Expired(now), err
 	}
-	expiredDedup := func(v []byte) (bool, error) {
-		var a store.DedupRecord
-		err := json.Unmarshal(v, &a)
-		return a.Expired(now), err
-	}
-	if err := s.evictBucket(bucketName, expiredEntry); err != nil {
-		return err
-	}
-	if err := s.evictBucket(reviewsBucket, expiredReview); err != nil {
-		return err
-	}
-	return s.evictBucket(dedupBucket, expiredDedup)
 }
 
 // evictBucket deletes the keys of bucket whose value expired reports stale.

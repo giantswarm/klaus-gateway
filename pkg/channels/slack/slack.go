@@ -149,6 +149,10 @@ type Adapter struct {
 	// Dedup shares delivery reservations and accepted delivery markers across replicas.
 	// Nil keeps them in process memory.
 	Dedup store.DedupStore
+	// Prompts keeps each URL elicitation prompt's continuation, so its Done,
+	// Not now or muster's return continues it on any replica. Nil keeps them
+	// in process memory.
+	Prompts store.PromptStore
 	// Locker takes each thread's turn lock across the processes sharing the
 	// routing store (valkeystore.Locker), so one turn runs per thread
 	// whichever process receives its message. Nil, as on a memory or bolt
@@ -237,16 +241,9 @@ type Adapter struct {
 	cmdHandler http.Handler      // slash commands endpoint; nil in socketmode
 	socketMode *socketModeClient // the Socket Mode connection Open runs; nil in Events API mode
 
-	accountLinkMu        sync.Mutex
-	accountLinkLocks     map[store.Key]*accountLinkLock
-	accountLinkResponses map[userThread]accountLinkResponse
-
-	// sessionConnectMu guards sessionConnects, where a Session start's Connect
-	// prompt put its button per (user, thread): the thread's waiting line and
-	// the person's card, refreshed in place by a re-issued prompt and rewritten
-	// by the completed sign-in (session_connect.go).
-	sessionConnectMu sync.Mutex
-	sessionConnects  map[userThread]ttlEntry[sessionConnectSurfaces]
+	promptPresentationMu    sync.Mutex
+	promptPresentationLocks map[string]*promptPresentationLock
+	accountLinkResponses    map[userThread]accountLinkResponse
 
 	// seenThreadsMu guards seenThreads, the threads this process has handled a
 	// turn in. Deliberately in-memory: "first sight" means first sight by THIS
@@ -296,7 +293,7 @@ type Adapter struct {
 	inboxes map[store.Key]*inboxState
 
 	// memStoreMu guards memStore, the in-process store that stands in for
-	// Reviews and Dedup when they are nil.
+	// Reviews, Dedup and Prompts when they are nil.
 	memStoreMu sync.Mutex
 	memStore   *memory.Store
 
@@ -368,13 +365,6 @@ type Adapter struct {
 	// an unknown tool: the authorize modal is then not offered.
 	grantsUnsupported atomic.Bool
 
-	// connectorCompletionsMu guards connectorCompletions: short-lived state
-	// minted for a Connect prompt, keyed by the opaque ID its link button
-	// carries as its value. The first click of the person the prompt is for
-	// runs the continuation it holds.
-	connectorCompletionsMu sync.Mutex
-	connectorCompletions   map[string]ttlEntry[connectorCompletion]
-
 	// authorizeModalsMu guards authorizeModals: the open authorize modals by
 	// view ID, so a grant's browser landing can redraw the modal it was
 	// started from.
@@ -401,7 +391,7 @@ const maxParkedMessages = 5
 // choices and account-link presentation records.
 const heldTTL = 24 * time.Hour
 
-// localStore owns the fallback review and delivery records until Stop.
+// localStore owns the fallback review, delivery and prompt records until Stop.
 func (a *Adapter) localStore() *memory.Store {
 	a.memStoreMu.Lock()
 	defer a.memStoreMu.Unlock()
