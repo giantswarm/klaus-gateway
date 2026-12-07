@@ -319,12 +319,11 @@ func (k *ownedKagent) CreateShare(context.Context, string, time.Duration) (pkga2
 
 func (k *ownedKagent) RevokeShare(context.Context, string) error { return nil }
 
-// A collaborator's first reply the gateway sees in a thread it has not seen
-// since it started, with the initiator signed out and no share stored yet, is
-// refused with the note. The resume check does not read the collaborator's
-// NotFound as a lost conversation: no "starting fresh", and the initiator's
-// binding stays.
-func TestInitiator_FirstSightCollaboratorWithoutShareKeepsTheBinding(t *testing.T) {
+// A collaborator's reply, with the initiator signed out and no share stored
+// yet, is refused with the note. The binding reconcile does not read the
+// collaborator's NotFound as a lost conversation: no "starting fresh", and the
+// initiator's binding stays.
+func TestInitiator_CollaboratorWithoutShareKeepsTheBinding(t *testing.T) {
 	fake := newFakeSlackAPI()
 	fakeURL := fake.server(t).URL
 	fake.setResponse("users.info", `{"ok":true,"user":{"profile":{"email":"collaborator@example.com"}}}`)
@@ -355,7 +354,7 @@ func TestInitiator_FirstSightCollaboratorWithoutShareKeepsTheBinding(t *testing.
 	require.Equal(t, "inst-1", row.AgentInstanceID, "the initiator's binding stays")
 	kagent.mu.Lock()
 	defer kagent.mu.Unlock()
-	require.Empty(t, kagent.gotAs, "the resume check does not ask as the collaborator")
+	require.Empty(t, kagent.gotAs, "the binding reconcile does not ask as the collaborator")
 	require.Zero(t, kagent.created, "no session is created under the collaborator's token")
 	require.Zero(t, kagent.streamed)
 }

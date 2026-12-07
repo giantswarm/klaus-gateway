@@ -1,7 +1,6 @@
 package slack
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -11,11 +10,10 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 )
 
-// threadStateTTL bounds how long per-thread transparency state (usage figures,
-// resume-check marks) is retained. Entries past the TTL are swept
-// opportunistically on insert, so an idle thread's state cannot accumulate
-// forever on a long-lived pod. Active threads refresh their entries on every
-// turn.
+// threadStateTTL bounds how long per-thread transparency state (usage figures)
+// is retained. Entries past the TTL are swept opportunistically on insert, so
+// an idle thread's state cannot accumulate forever on a long-lived pod. Active
+// threads refresh their entries on every turn.
 const threadStateTTL = 24 * time.Hour
 
 // ttlEntry pairs a value with its eviction deadline.
@@ -155,49 +153,10 @@ func (a *Adapter) agentModelLabel(ctx context.Context, agentRef string) string {
 	return model
 }
 
-// maybeAnnounceResume runs the resume existence-check at most once per thread.
-// When the session is confirmed gone it posts the "starting fresh" notice; a
-// confirmed-present result stays silent (resume-by-default). Only a conclusive
-// check marks the thread as checked: an indeterminate result (transport error,
-// REST endpoint unavailable) leaves it unmarked so the next message on the
-// thread retries instead of the notice being suppressed forever. The check is
-// advisory and never blocks the turn. Turns on a thread are serialized, so the
-// check-then-mark window admits no concurrent duplicate.
-func (a *Adapter) maybeAnnounceResume(ctx context.Context, msg channels.InboundMessage, slackChannel string) {
-	now := time.Now()
-	a.resumeMu.Lock()
-	if expiry, seen := a.resumeChecked[slackThreadKey(slackChannel, msg.ThreadID)]; seen && now.Before(expiry) {
-		a.resumeMu.Unlock()
-		return
-	}
-	a.resumeMu.Unlock()
-
-	exists, checked := a.gw.SessionResumable(ctx, msg)
-	if !checked {
-		return
-	}
-	// A miss here for a thread that visibly has history means the thread has no
-	// Session binding (a conversation from before the cut-over, or one
-	// whose session was deleted), so surface the conclusive outcome at info.
-	a.Logger.Info("slack: session resume check", "record", "resume_check",
-		"thread", msg.ThreadID, "channel_id", msg.ChannelID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "exists", exists)
-
-	a.resumeMu.Lock()
-	if a.resumeChecked == nil {
-		a.resumeChecked = make(map[store.Key]time.Time)
-	}
-	for threadID, expiry := range a.resumeChecked {
-		if now.After(expiry) {
-			delete(a.resumeChecked, threadID)
-		}
-	}
-	a.resumeChecked[slackThreadKey(slackChannel, msg.ThreadID)] = now.Add(threadStateTTL)
-	a.resumeMu.Unlock()
-
-	if exists {
-		return
-	}
-	if _, err := a.apiClient().postNote(ctx, slackChannel, resumeStartingFreshNotice, msg.ThreadID); err != nil {
-		a.Logger.Warn("slack: post starting-fresh notice failed", "thread", msg.ThreadID, "error", err)
+// postStartingFreshNotice tells the thread that its agent starts without the
+// earlier conversation. Best-effort.
+func (a *Adapter) postStartingFreshNotice(ctx context.Context, slackChannel, threadID string) {
+	if _, err := a.apiClient().postNote(ctx, slackChannel, startingFreshNotice, threadID); err != nil {
+		a.Logger.Warn("slack: post starting-fresh notice failed", "thread", threadID, "error", err)
 	}
 }

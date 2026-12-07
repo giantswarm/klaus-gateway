@@ -132,7 +132,12 @@ creates one, which a turn that switches agents does mid-thread.
   thread binds. A start muster answers with a URL elicitation for (a sign-in, or an approval of
   the start) gets the generic prompt (`docs/slack-hitl-surface.md` section 7), to the person
   alone, with the message held behind it; *Done*, or muster's return, retries the start and the
-  held message then runs as the first turn. A retry muster refuses drops the held message. The
+  held message then runs as the first turn. A retry muster refuses drops the held message. Once
+  a start went through behind its prompt (after *Done*, muster's return, or the person's next
+  turn in that thread), each other thread where the same person waits on a Session start runs
+  its held message as a new call: what muster asked (a sign-in to a server) is often the
+  person's, so muster runs that start too, or asks again and the thread is prompted again.
+  That thread's own *Done* then continues nothing. The
   hold is an elicitation prompt record in the routing store for 30 minutes, so a click or muster's return
   reaching any process continues it. A collaborator whose turn would start the
   owner's Session (nothing bound yet) meets the owner's challenge: they get a private note
@@ -191,10 +196,9 @@ creates one, which a turn that switches agents does mid-thread.
   the share only for a granted user.
 - When the thread holds no usable share (none yet, or one expired) and the
   initiator's token cannot be minted, the gateway refuses the collaborator's turn and tells the thread that
-  the initiator has to be signed in. The resume check on such a turn is
-  indeterminate rather than a miss (the collaborator's own token cannot see the
-  session), so it neither posts the starting-fresh notice nor clears the
-  binding.
+  the initiator has to be signed in. The binding reconcile on such a turn
+  leaves the binding unverified (the collaborator's own token cannot see the
+  session): it neither clears the binding nor posts the starting-fresh notice.
 - A collaborator whose turn opens the thread's binding while the initiator is
   signed out starts the session under their own token. The row records that
   collaborator as the session's creator (`instance_creator`): their turns need
@@ -227,10 +231,12 @@ creates one, which a turn that switches agents does mid-thread.
   a fresh session under a new request id: the controller keeps a deleted session's
   request id and refuses a start under it, so the same write records it as spent
   (`request_generations`, [kagent-a2a.md](kagent-a2a.md)). A session the controller
-  no longer has is found by the resume check that runs on the first reply this process
-  sees in a thread: that reply gets the starting-fresh notice ("The earlier conversation in this thread was not found, so the
-  agent starts fresh."), and a loss found in the middle of a conversation posts no
-  notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
+  no longer has is found by the binding reconcile that runs before every reply that
+  continues a conversation (not the message that opens one, nor an answer to a paused
+  task): the reply whose reconcile clears the binding gets the starting-fresh notice
+  ("The earlier conversation in this thread was not found, so the agent starts
+  fresh."), once across the processes sharing the store. A reply into a thread that
+  has no binding gets no notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
   instead — "An earlier interrupted turn corrupted this conversation's history … I've
   reset the session: please resend your message …" — so the person knows to resend.
   A session deleted where the row keeps no record of it — agent-manager deletes the

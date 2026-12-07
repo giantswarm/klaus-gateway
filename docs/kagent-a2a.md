@@ -271,12 +271,14 @@ active surfaces to the channel as the "still working" notice. A session the cont
 `SUSPENDED` accepts no task: the gateway resumes it (`ResumeSession`, waited to READY) and
 sends the message again, once.
 
-**"Starting fresh" and resets.** A reply in a thread with no binding gets the channel's
-starting-fresh notice and starts a new session — this is also what a thread from before the
-cut-over to Sessions sees: its earlier conversation is gone and the turn starts a new one.
-A binding whose session the controller no longer has (`GetSession` → not found) is treated the
-same way, and so is the corrupt-session recovery (`ResetSession`, which also calls
-`DeleteSession`). Both clear only the row's binding fields (`agent_instance_id`, `task_id`,
+**"Starting fresh" and resets.** Before each reply that continues a conversation the gateway
+reconciles the thread's binding (`ReconcileBinding`): a binding whose session the controller no
+longer has (`GetSession` → not found, or a Session in `DELETING`) is cleared, and the reply whose write cleared it gets the
+channel's starting-fresh notice. The clear is the row's compare-and-set, so one reply clears a
+lost session's binding across the processes sharing the store. A reply in a thread with no
+binding, such as a thread from before the cut-over to Sessions, starts a new session without
+the notice. The corrupt-session recovery (`ResetSession`, which also calls `DeleteSession`)
+clears the binding too, with its own notice. Both clear only the row's binding fields (`agent_instance_id`, `task_id`,
 `resume`, `share`, `instance_creator`, `workspace`) rather than the whole row: the thread keeps its agent,
 and any channel-owned facts on the row survive (a Slack thread's initiator and grants), so the
 next turn creates a fresh session.
@@ -296,7 +298,7 @@ the Session of a start it refuses after kagent created it (muster refused to bin
 to the person, the controller mounted no toolchains), a gateway before the record reset the
 thread's Session or found it deleted (`UPGRADE.md`), the store dropped the thread's row with
 its record (twice the thread's lifetime), or the Session was deleted on another surface while
-no resume check saw it. The thread's next start then goes out under that Session's request
+no reply reconciled the binding. The thread's next start then goes out under that Session's request
 id, and agent-manager refuses it (`conflict: requestId … belongs to a session that no longer
 exists`; kagent's `request_id belongs to a deleted Session` through an agent-manager older
 than 4.1.0). The gateway records that request id as spent too and starts once more under the
