@@ -127,6 +127,38 @@ func (a *Adapter) dedup() store.DedupStore {
 	return a.localStore()
 }
 
+// The once-only notices claimNotice marks, one key space each.
+const (
+	noticeDMRedirect        = "dm-redirect"
+	noticeAssistantGreeting = "assistant-greeting"
+	noticeChannelNotServed  = "channel-not-served"
+	noticeParkedDropped     = "parked-dropped"
+	noticeMuteDropped       = "mute-dropped"
+)
+
+// claimNotice reports whether the notice kind for key may be posted: true for
+// the first claim within ttl on every process sharing the dedup store. A store
+// failure lets the notice through with a warning, so a person may hear it twice
+// but is never left without it.
+func (a *Adapter) claimNotice(ctx context.Context, kind, key string, ttl time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, dedupStoreTimeout)
+	defer cancel()
+	claimed := false
+	err := a.dedup().UpdateDedup(ctx, "notice\x00"+kind+"\x00"+key, func(rec *store.DedupRecord, found bool) bool {
+		claimed = !found
+		if found {
+			return false
+		}
+		*rec = store.DedupRecord{ExpiresAt: time.Now().Add(ttl)}
+		return true
+	})
+	if err != nil {
+		a.Logger.Warn("slack: notice store failed, notice sent without its once-only check", "notice", kind, "error", err)
+		return true
+	}
+	return claimed
+}
+
 func messageDedupKey(channel, timestamp string) string {
 	return "msg\x00" + channel + "\x00" + timestamp
 }

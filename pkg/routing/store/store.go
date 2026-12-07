@@ -469,7 +469,8 @@ func (a DedupRecord) Expired(now time.Time) bool {
 	return !now.Before(a.ExpiresAt)
 }
 
-// DedupStore keeps delivery reservations and accepted delivery markers by key.
+// DedupStore keeps delivery reservations, accepted delivery markers and
+// once-only notice marks by key.
 type DedupStore interface {
 	// UpdateDedup applies mutate to the record at key, the zero
 	// DedupRecord when none is live, and writes the result when mutate

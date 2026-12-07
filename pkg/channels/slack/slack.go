@@ -257,17 +257,6 @@ type Adapter struct {
 	deliveryRecoveryCooldownsMu sync.Mutex
 	deliveryRecoveryCooldowns   map[string]ttlEntry[struct{}]
 
-	// parkedDropNoticedMu guards parkedDropNoticed, the (user, thread) pairs
-	// already told that parked messages past the cap were dropped within the
-	// current window.
-	parkedDropNoticedMu sync.Mutex
-	parkedDropNoticed   map[userThread]ttlEntry[struct{}]
-
-	// mutedDropNoticedMu guards mutedDropNoticed, the (user, thread, mute)
-	// triples already told that a mute dropped their parked messages.
-	mutedDropNoticedMu sync.Mutex
-	mutedDropNoticed   map[string]ttlEntry[struct{}]
-
 	// reactionsUnsupported caches that reactions.add returned missing_scope, so
 	// later turns skip the failed call and show progress without reactions.
 	reactionsUnsupported atomic.Bool
@@ -311,23 +300,6 @@ type Adapter struct {
 	botUsername string // this bot's own human-facing name (users.info display name, or auth.test username), cached
 	botTeamID   string // the workspace the bot is installed in (auth.test), cached
 	botResolved bool   // true once the identity lookup has succeeded once
-
-	// dmRedirectMu guards dmRedirected, the IM channels already given the DM
-	// redirect within the current dmRedirectTTL window.
-	dmRedirectMu sync.Mutex
-	dmRedirected map[string]ttlEntry[struct{}]
-
-	// homeGreetedMu guards homeGreeted, the users already given the assistant
-	// pane greeting within the current homeGreetingTTL window, so reopening
-	// the pane does not re-greet.
-	homeGreetedMu sync.Mutex
-	homeGreeted   map[string]ttlEntry[struct{}]
-
-	// notServedMu guards notServedNoticed, the (channel, user) pairs already
-	// given the not-served ephemeral notice within the current window, so
-	// repeated mentions in an unserved channel nudge once.
-	notServedMu      sync.Mutex
-	notServedNoticed map[string]ttlEntry[struct{}]
 
 	// usageMu guards both usage maps. threadUsage keys usage by the turn's
 	// thread root; channelUsage aggregates DM channels so a top-level usage in
@@ -817,7 +789,7 @@ const dmRedirectTTL = time.Hour
 // supported surface in channel mode). Posted at most once per IM channel per
 // dmRedirectTTL window. Best-effort.
 func (a *Adapter) postDMRedirect(ctx context.Context, slackChannel string) {
-	if !markOnce(&a.dmRedirectMu, &a.dmRedirected, slackChannel, dmRedirectTTL) {
+	if !a.claimNotice(ctx, noticeDMRedirect, slackChannel, dmRedirectTTL) {
 		return
 	}
 	if _, err := a.apiClient().postMessage(ctx, slackChannel, a.dmRedirectText(), ""); err != nil {
@@ -830,16 +802,14 @@ func (a *Adapter) postDMRedirect(ctx context.Context, slackChannel string) {
 // suggested prompts alongside it are declared in the app manifest
 // (features.agent_view.suggested_prompts), not set at runtime. Runs off the
 // event handler's path. Best-effort.
-func (a *Adapter) greetAssistantUser(userID, imChannel string) {
-	if !markOnce(&a.homeGreetedMu, &a.homeGreeted, userID, homeGreetingTTL) {
+func (a *Adapter) greetAssistantUser(ctx context.Context, userID, imChannel string) {
+	if !a.claimNotice(ctx, noticeAssistantGreeting, userID, homeGreetingTTL) {
 		return
 	}
-	a.background(func(ctx context.Context) {
-		text, blocks := a.introBlocks(ctx, assistantGreetingText, assistantGreetingContext)
-		if _, err := a.apiClient().postBlocks(ctx, imChannel, "", text, blocks); err != nil {
-			a.Logger.Warn("slack: post assistant greeting failed", "channel", imChannel, "error", err)
-		}
-	})
+	text, blocks := a.introBlocks(ctx, assistantGreetingText, assistantGreetingContext)
+	if _, err := a.apiClient().postBlocks(ctx, imChannel, "", text, blocks); err != nil {
+		a.Logger.Warn("slack: post assistant greeting failed", "channel", imChannel, "error", err)
+	}
 }
 
 // postChannelNotServed tells a user who mentioned the bot in an unserved
@@ -848,7 +818,7 @@ func (a *Adapter) greetAssistantUser(userID, imChannel string) {
 // Best-effort.
 func (a *Adapter) postChannelNotServed(ctx context.Context, slackChannel, userID string) {
 	key := slackChannel + "|" + userID
-	if !markOnce(&a.notServedMu, &a.notServedNoticed, key, dmRedirectTTL) {
+	if !a.claimNotice(ctx, noticeChannelNotServed, key, dmRedirectTTL) {
 		return
 	}
 	if err := a.apiClient().postEphemeralText(ctx, slackChannel, userID, "", channelNotServed); err != nil {
@@ -1087,7 +1057,7 @@ func (a *Adapter) handleHomeOpened(ctx context.Context, inner slackInnerEvent) {
 	}
 	switch a.dmMode() {
 	case DMModeServe:
-		a.greetAssistantUser(inner.User, inner.Channel)
+		a.greetAssistantUser(ctx, inner.User, inner.Channel)
 	case DMModeRedirect:
 		a.postDMRedirect(ctx, inner.Channel)
 	}
