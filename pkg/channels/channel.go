@@ -64,10 +64,10 @@ type Gateway interface {
 	// delivery: rendering, persisted prompt handoff, cancellation, or permanent refusal.
 	AcknowledgeDelivery(ctx context.Context, msg InboundMessage, taskID string) error
 
-	// SessionResumable reports whether msg's thread is bound to an
-	// Session the controller still knows; checked is false when that
-	// could not be told.
-	SessionResumable(ctx context.Context, msg InboundMessage) (exists, checked bool)
+	// ReconcileBinding compares msg's thread's binding with the controller,
+	// clears it when the controller no longer has its Session, and reports
+	// which of the two it found.
+	ReconcileBinding(ctx context.Context, msg InboundMessage) BindingResult
 	// ResetSession deletes the thread's Session, so the next message
 	// starts a fresh one under a new request id; it reports whether one was
 	// deleted.
@@ -86,6 +86,38 @@ type Gateway interface {
 	// ThreadRecords lists channel's live thread rows, for the state an
 	// adapter keeps in them to read back after a restart.
 	ThreadRecords(ctx context.Context, channel string) ([]store.KeyEntry, error)
+}
+
+// BindingResult is what ReconcileBinding found of a thread's binding to a
+// Session.
+type BindingResult int
+
+const (
+	// BindingUnverified: the controller could not be asked or did not answer,
+	// the caller cannot see the Session, or the thread was bound to another
+	// Session meanwhile; the binding is left as it was.
+	BindingUnverified BindingResult = iota
+	// BindingLive: the controller has the bound Session.
+	BindingLive
+	// BindingCleared: the controller no longer has the bound Session, and this
+	// call cleared the binding.
+	BindingCleared
+	// BindingAbsent: the thread has no binding, never had one, or another
+	// call cleared it first.
+	BindingAbsent
+)
+
+func (r BindingResult) String() string {
+	switch r {
+	case BindingLive:
+		return "live"
+	case BindingCleared:
+		return "cleared"
+	case BindingAbsent:
+		return "absent"
+	default:
+		return "unverified"
+	}
 }
 
 // InboundMessage is the normalised shape each adapter hands to the gateway.

@@ -309,34 +309,28 @@ func TestFacade_ClosedThreadRevokesItsShare(t *testing.T) {
 }
 
 // A collaborator without the creator's token or a share cannot see the
-// session, so the resume check is indeterminate: the controller is not asked,
-// and the initiator's binding stays.
-func TestFacade_SessionResumableWithoutShareOrOwnerTokenIsIndeterminate(t *testing.T) {
+// session, so the binding stays unverified: the controller is not asked, and
+// the initiator's binding stays.
+func TestFacade_ReconcileBindingWithoutShareOrOwnerTokenIsUnverified(t *testing.T) {
 	agent := newFakeAgent(completedTurn()...)
 	f, routes := newSharingFacade(t, agent)
 	runTurn(t, f, initiatorMsg("open"))
 	bound := threadRow(t, routes).AgentInstanceID
 
-	exists, checked := f.SessionResumable(t.Context(), collaboratorMsg("join", ""))
-
-	require.False(t, checked)
-	require.False(t, exists)
+	require.Equal(t, channels.BindingUnverified, f.ReconcileBinding(t.Context(), collaboratorMsg("join", "")))
 	require.Zero(t, agent.gotIns, "the controller is not asked")
 	require.Equal(t, bound, threadRow(t, routes).AgentInstanceID, "the binding stays")
 }
 
-// With the thread's share, the collaborator's resume check reads the session
+// With the thread's share, the collaborator's reconcile reads the session
 // through it.
-func TestFacade_SessionResumableThroughTheStoredShare(t *testing.T) {
+func TestFacade_ReconcileBindingThroughTheStoredShare(t *testing.T) {
 	agent := newFakeAgent(completedTurn()...)
 	f, _ := newSharingFacade(t, agent)
 	runTurn(t, f, initiatorMsg("open"))
 	runTurn(t, f, collaboratorMsg("join", ownerJWT))
 
-	exists, checked := f.SessionResumable(t.Context(), collaboratorMsg("again", ""))
-
-	require.True(t, checked)
-	require.True(t, exists)
+	require.Equal(t, channels.BindingLive, f.ReconcileBinding(t.Context(), collaboratorMsg("again", "")))
 	require.Equal(t, 1, agent.gotIns)
 }
 
@@ -544,8 +538,8 @@ func TestFacade_ShareAboutToExpireWithoutOwnerTokenIsRefused(t *testing.T) {
 	})
 }
 
-// An expired share is no share: without the creator's token the resume check
-// is indeterminate and a reset is refused, and the binding stays.
+// An expired share is no share: without the creator's token the binding stays
+// unverified and a reset is refused, and the binding stays.
 func TestFacade_ExpiredShareLeavesTheBindingAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		agent := newFakeAgent(completedTurn()...)
@@ -556,9 +550,7 @@ func TestFacade_ExpiredShareLeavesTheBindingAlone(t *testing.T) {
 		bound := threadRow(t, routes).AgentInstanceID
 
 		time.Sleep(2 * time.Hour)
-		exists, checked := f.SessionResumable(t.Context(), collaboratorMsg("back", ""))
-		require.False(t, checked)
-		require.False(t, exists)
+		require.Equal(t, channels.BindingUnverified, f.ReconcileBinding(t.Context(), collaboratorMsg("back", "")))
 		require.Zero(t, agent.gotIns)
 
 		reset, err := f.ResetSession(t.Context(), collaboratorMsg("reset", ""))

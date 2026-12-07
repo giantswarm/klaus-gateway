@@ -246,14 +246,6 @@ type Adapter struct {
 	promptPresentationLocks map[string]*promptPresentationLock
 	accountLinkResponses    map[userThread]accountLinkResponse
 
-	// seenThreadsMu guards seenThreads, the threads this process has handled a
-	// turn in. Deliberately in-memory: "first sight" means first sight by THIS
-	// process, which is what the post-restart checks (a leftover turn to
-	// deliver, a session to confirm) are about — the thread record in the
-	// store survives the restart and cannot tell.
-	seenThreadsMu sync.Mutex
-	seenThreads   map[store.Key]ttlEntry[struct{}]
-
 	// Task-ID cooldowns bound repeated recovery attempts during dependency failures.
 	deliveryRecoveryCooldownsMu sync.Mutex
 	deliveryRecoveryCooldowns   map[string]ttlEntry[struct{}]
@@ -308,12 +300,6 @@ type Adapter struct {
 	usageMu      sync.Mutex
 	threadUsage  map[store.Key]ttlEntry[usageTotals] // keyed by the routing thread key
 	channelUsage map[string]ttlEntry[usageTotals]    // keyed by Slack channel ID; DMs only
-
-	// resumeChecked records threads whose resume existence-check ran to a
-	// conclusive result, so the "starting fresh" notice posts at most once per
-	// thread. Values are entry expiries (threadStateTTL).
-	resumeMu      sync.Mutex
-	resumeChecked map[store.Key]time.Time
 
 	// toolLogMu guards toolLogs: the per-thread retained tool-call log behind
 	// the "Inspect agent steps" message shortcut (see inspect.go). Entries are
@@ -1481,10 +1467,6 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 		bound = e.AgentRef
 	}
 
-	// Resume announcements are once per process; a paused HITL task already
-	// belongs to this process's active conversation state.
-	firstSight := markOnce(&a.seenThreadsMu, &a.seenThreads, slackThreadKey(slackChannel, msg.ThreadID), threadStateTTL) && !a.hasInterruptedTask(ctx, msg.ChannelID, msg.ThreadID)
-
 	// Access control. The first user to interact becomes the thread initiator and
 	// instructs freely. A different user is gated: authenticate first (unknown
 	// identity -> sign-in), then ask the initiator to approve them (the agent
@@ -1749,18 +1731,14 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 
 	return a.runTurn(ctx, msg, slackChannel, msg.MessageID, initiator, task, agentSource, turnHooks{
 		onIdentityResolved: func(msg channels.InboundMessage) {
-			// A reply into a thread this process did not start may be resuming a
-			// kagent session that has since been evicted. Announce the "starting
-			// fresh" degradation up front so the user is not surprised by lost
-			// context. Only for genuine replies — never a conversation-opening
-			// message: on the assistant pane every first message arrives as a
-			// thread reply (the chat's Slack-created anchor is its thread_ts),
-			// and greeting each new chat with "starting fresh" reads as an
-			// error, so the opener flag decides, not root equality. At most once
-			// per thread. Advisory: never aborts the turn, and bounded by a
-			// short timeout so a slow REST endpoint cannot stall the first reply.
-			if firstSight && !opener {
-				a.maybeAnnounceResume(ctx, msg, slackChannel)
+			// A reply whose Session the controller no longer has starts
+			// fresh: the turn that clears the binding tells the thread, once
+			// across the processes sharing the store. A conversation-opening
+			// message has no earlier Session (on the assistant pane it arrives
+			// as a thread reply, so opener decides, not root equality), and a
+			// reply that resumes a paused task is using its Session.
+			if !opener && task == nil && a.gw.ReconcileBinding(ctx, msg) == channels.BindingCleared {
+				a.postStartingFreshNotice(ctx, slackChannel, msg.ThreadID)
 			}
 		},
 		onFailure: func(err error) { a.postDispatchFailureNote(ctx, slackChannel, msg.ThreadID, msg.Attachments, err) },

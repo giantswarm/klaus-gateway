@@ -244,13 +244,13 @@ func TestAgentSelection_PaneRosterThenSelectOpensThePicker(t *testing.T) {
 // the process does not know still announces when the session is conclusively
 // gone.
 func TestPane_NewChatNotGreetedWithStartingFresh(t *testing.T) {
-	sessionGone := func(channels.InboundMessage) (bool, bool) { return false, true }
+	bindingCleared := func(channels.InboundMessage) channels.BindingResult { return channels.BindingCleared }
 
 	t.Run("the picker's opener is silent", func(t *testing.T) {
 		fake := newFakeSlackAPI()
 		gw := &stubGateway{
 			deltas:             []channels.OutboundDelta{{Content: "hi"}, {Done: true}},
-			onSessionResumable: sessionGone,
+			onReconcileBinding: bindingCleared,
 		}
 		_, srv := newEventsAdapter(t, gw, fake.server(t).URL, withSelection(pickerRoster(), pickerCards()))
 
@@ -268,7 +268,7 @@ func TestPane_NewChatNotGreetedWithStartingFresh(t *testing.T) {
 		fake := newFakeSlackAPI()
 		gw := &stubGateway{
 			deltas:             []channels.OutboundDelta{{Content: "hi"}, {Done: true}},
-			onSessionResumable: sessionGone,
+			onReconcileBinding: bindingCleared,
 		}
 		// The conversation exists — the thread's record names an agent — while
 		// nobody has instructed in it yet: a resume, not an opener.

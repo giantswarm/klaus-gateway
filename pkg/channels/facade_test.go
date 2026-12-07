@@ -771,54 +771,94 @@ func TestFacade_StoppedTurnCancelsTheTaskServerSide(t *testing.T) {
 	require.NotNil(t, agent.streamCtx)
 }
 
-func TestFacade_SessionResumable(t *testing.T) {
+func TestFacade_ReconcileBinding(t *testing.T) {
 	msg := slackMsg("still there?")
 	key := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
 
-	t.Run("no binding: starting fresh", func(t *testing.T) {
+	t.Run("a thread never bound has no binding to reconcile", func(t *testing.T) {
 		f, _ := newA2AFacade(newFakeAgent())
-		exists, checked := f.SessionResumable(t.Context(), msg)
-		require.True(t, checked)
-		require.False(t, exists)
+		require.Equal(t, channels.BindingAbsent, f.ReconcileBinding(t.Context(), msg))
 	})
 
-	t.Run("bound to a live session", func(t *testing.T) {
+	t.Run("a binding to a live Session stays", func(t *testing.T) {
 		agent := newFakeAgent()
 		agent.sessions["inst-1"] = pkga2a.Session{ID: "inst-1", State: "RUNTIME_STATE_SUSPENDED"}
 		f, routes := newA2AFacade(agent)
 		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-1"}))
-		exists, checked := f.SessionResumable(t.Context(), msg)
-		require.True(t, checked)
-		require.True(t, exists)
+		require.Equal(t, channels.BindingLive, f.ReconcileBinding(t.Context(), msg))
 	})
 
-	t.Run("bound to a deleted session clears the binding and keeps the thread", func(t *testing.T) {
+	t.Run("a binding to a deleted Session is cleared once and the thread kept", func(t *testing.T) {
 		f, routes := newA2AFacade(newFakeAgent())
 		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-gone", Initiator: "U1"}))
-		exists, checked := f.SessionResumable(t.Context(), msg)
-		require.True(t, checked)
-		require.False(t, exists)
+		require.Equal(t, channels.BindingCleared, f.ReconcileBinding(t.Context(), msg))
 		entry, ok, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Empty(t, entry.AgentInstanceID, "the next turn must create a fresh session")
 		require.Equal(t, "kagent/worker", entry.AgentRef, "the thread keeps its agent")
 		require.Equal(t, "U1", entry.Initiator, "and its initiator")
+		require.Equal(t, channels.BindingAbsent, f.ReconcileBinding(t.Context(), msg), "the binding is cleared once")
 	})
 
-	t.Run("lookup error is indeterminate", func(t *testing.T) {
+	t.Run("a binding to another Session since the read is left alone", func(t *testing.T) {
+		agent := newFakeAgent()
+		agent.sessions["inst-new"] = pkga2a.Session{ID: "inst-new"}
+		_, routes := newA2AFacade(agent)
+		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-new"}))
+		f := &channels.Facade{Agent: agent, Routes: staleRead{Store: routes, entry: store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-gone"}}, ThreadTTL: channels.DefaultThreadTTL}
+		require.Equal(t, channels.BindingUnverified, f.ReconcileBinding(t.Context(), msg))
+		entry, _, err := routes.Get(t.Context(), key)
+		require.NoError(t, err)
+		require.Equal(t, "inst-new", entry.AgentInstanceID)
+	})
+
+	t.Run("a lookup error leaves the binding unverified", func(t *testing.T) {
 		agent := newFakeAgent()
 		agent.getErr = errors.New("boom")
 		f, routes := newA2AFacade(agent)
 		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-1"}))
-		_, checked := f.SessionResumable(t.Context(), msg)
-		require.False(t, checked)
+		require.Equal(t, channels.BindingUnverified, f.ReconcileBinding(t.Context(), msg))
 	})
 
-	t.Run("no agent client configured", func(t *testing.T) {
-		_, checked := (&channels.Facade{}).SessionResumable(t.Context(), msg)
-		require.False(t, checked)
+	t.Run("without an agent client the binding is unverified", func(t *testing.T) {
+		require.Equal(t, channels.BindingUnverified, (&channels.Facade{}).ReconcileBinding(t.Context(), msg))
 	})
+}
+
+// staleRead answers Get with entry, as a read taken before another writer
+// changed the row; Update works on the row as stored.
+type staleRead struct {
+	store.Store
+	entry store.Entry
+}
+
+func (s staleRead) Get(context.Context, store.Key) (store.Entry, bool, error) {
+	return s.entry, true, nil
+}
+
+// Replicas sharing the routing store reconcile one lost Session: exactly one of
+// them clears its binding, whichever comes first.
+func TestFacade_ReconcileBindingClearsOnceAcrossReplicas(t *testing.T) {
+	msg := slackMsg("still there?")
+	key := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
+	open := durableStores["valkey"](t)
+	var replicas []*channels.Facade
+	for range 4 {
+		routes := open()
+		t.Cleanup(func() { _ = routes.Close() })
+		replicas = append(replicas, &channels.Facade{Agent: newFakeAgent(), Routes: routes, ThreadTTL: channels.DefaultThreadTTL, Durable: true})
+	}
+	require.NoError(t, storetest.Put(t.Context(), replicas[0].Routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-gone"}))
+
+	results := make([]channels.BindingResult, len(replicas))
+	var wg sync.WaitGroup
+	for i, replica := range replicas {
+		wg.Go(func() { results[i] = replica.ReconcileBinding(t.Context(), msg) })
+	}
+	wg.Wait()
+
+	require.ElementsMatch(t, []channels.BindingResult{channels.BindingCleared, channels.BindingAbsent, channels.BindingAbsent, channels.BindingAbsent}, results)
 }
 
 func TestFacade_ResetSession(t *testing.T) {

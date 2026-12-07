@@ -963,9 +963,9 @@ const corruptSessionResetNotice = "An earlier interrupted turn corrupted this co
 // session could not be deleted; the thread cannot recover.
 const corruptSessionStuckNotice = "An earlier interrupted turn corrupted this conversation's history, and the session could not be reset. Start a new thread."
 
-// resumeStartingFreshNotice is posted when a reply lands in a thread whose
-// kagent session no longer exists, so the user is not confused by lost context.
-const resumeStartingFreshNotice = "The earlier conversation in this thread was not found, so the agent starts fresh."
+// startingFreshNotice tells a thread that the controller no longer has its
+// Session, so the agent answers without the earlier conversation.
+const startingFreshNotice = "The earlier conversation in this thread was not found, so the agent starts fresh."
 
 // threadClosedNotice tells the author of a reply in a thread whose
 // conversation ended — no message for the whole thread lifetime — why nobody

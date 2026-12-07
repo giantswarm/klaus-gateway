@@ -191,10 +191,9 @@ creates one, which a turn that switches agents does mid-thread.
   the share only for a granted user.
 - When the thread holds no usable share (none yet, or one expired) and the
   initiator's token cannot be minted, the gateway refuses the collaborator's turn and tells the thread that
-  the initiator has to be signed in. The resume check on such a turn is
-  indeterminate rather than a miss (the collaborator's own token cannot see the
-  session), so it neither posts the starting-fresh notice nor clears the
-  binding.
+  the initiator has to be signed in. The binding reconcile on such a turn
+  leaves the binding unverified (the collaborator's own token cannot see the
+  session): it neither clears the binding nor posts the starting-fresh notice.
 - A collaborator whose turn opens the thread's binding while the initiator is
   signed out starts the session under their own token. The row records that
   collaborator as the session's creator (`instance_creator`): their turns need
@@ -227,10 +226,12 @@ creates one, which a turn that switches agents does mid-thread.
   a fresh session under a new request id: the controller keeps a deleted session's
   request id and refuses a start under it, so the same write records it as spent
   (`request_generations`, [kagent-a2a.md](kagent-a2a.md)). A session the controller
-  no longer has is found by the resume check that runs on the first reply this process
-  sees in a thread: that reply gets the starting-fresh notice ("The earlier conversation in this thread was not found, so the
-  agent starts fresh."), and a loss found in the middle of a conversation posts no
-  notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
+  no longer has is found by the binding reconcile that runs before every reply that
+  continues a conversation (not the message that opens one, nor an answer to a paused
+  task): the reply whose reconcile clears the binding gets the starting-fresh notice
+  ("The earlier conversation in this thread was not found, so the agent starts
+  fresh."), once across the processes sharing the store. A reply into a thread that
+  has no binding gets no notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
   instead — "An earlier interrupted turn corrupted this conversation's history … I've
   reset the session: please resend your message …" — so the person knows to resend.
   A session deleted where the row keeps no record of it — agent-manager deletes the
