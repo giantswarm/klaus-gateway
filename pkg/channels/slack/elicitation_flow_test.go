@@ -38,7 +38,7 @@ func elicitationTurn(server, link string) [][]channels.OutboundDelta {
 	return [][]channels.OutboundDelta{
 		{{
 			Kind: channels.DeltaPrompt, TaskID: "task-1", Content: approvalMessage,
-			Prompt: &channels.HitlPrompt{SignIn: &channels.HitlSignIn{
+			Prompt: &channels.HitlPrompt{URLElicitation: &channels.HitlURLElicitation{
 				ID: "elicit-1", Server: server, Message: approvalMessage,
 				URL: link, ElicitationID: approvalElicitationID,
 			}, RequestID: "elicit-1"},

@@ -142,11 +142,7 @@ nothing of structured data without one; a denial also shows the typed reason. An
 a refusal (the manager finding the person outside the team, or the author of the change) and is
 written once, as a status line under the buttons naming the clicker, the decision and the reason,
 where the clicker and the team both read it; the review stays open.
-A sign-in muster asks for (the tool's server holds no grant for the person yet) is not a
-refusal: the clicker gets a Connect prompt with muster's link, and their click on it accepts the
-sign-in. The gateway retries the call with the `accept`, muster waits for the sign-in and runs
-it, so the decision (the approval, or the denial with its reason) is submitted as the person
-without a second click on the review.
+A URL mode elicitation muster asks for, such as signing in or approving a tool call, is not a refusal: the clicker gets a Connect prompt with muster's message and URL. Opening the URL decides nothing. *Done* or the elicitation return requests a retry with `accept`; muster determines whether the interaction succeeded, then runs the call or asks again. A successful retry submits the decision as the person without a second click on the review.
 
 ### `POST /reviews/{id}/results`
 

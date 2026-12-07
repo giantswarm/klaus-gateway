@@ -310,12 +310,12 @@ func authorizeModalBlocks(servers []grantServer) []any {
 }
 
 // authorizeRow is one server's row. A server waiting for the person's grant
-// shows the link its Authorize button opens, as signInLinkText does; a link
+// shows the link its Authorize button opens, as externalLinkText does; a link
 // that cannot be shown as written gets no button.
 func authorizeRow(s grantServer) map[string]any {
 	state := ":large_green_circle: Authorized"
 	link := s.AuthURL
-	if link != "" && muster.ValidateSignInURL(link) != nil {
+	if link != "" && muster.ValidateElicitationURL(link) != nil {
 		link = ""
 		if s.Error == "" {
 			s.Error = authorizeLinkUnusable
@@ -335,7 +335,7 @@ func authorizeRow(s grantServer) map[string]any {
 	}
 	text := fmt.Sprintf("*%s*\n%s", escapeMrkdwn(s.Name), state)
 	if s.needsGrant() && link != "" {
-		text += "\n" + signInLinkText(link)
+		text += "\n" + externalLinkText(link)
 	}
 	row := map[string]any{
 		bkType: bkSection,
@@ -358,7 +358,7 @@ func authorizeRow(s grantServer) map[string]any {
 }
 
 // authorizeLinkUnusable is a row's state when its grant link is not one the
-// app opens (muster.ValidateSignInURL).
+// app opens (muster.ValidateElicitationURL).
 const authorizeLinkUnusable = "Its authorization link is not one the app opens. Authorize it from another muster client."
 
 // errAuthorizeModalUnknown is a Refresh on a modal the gateway no longer

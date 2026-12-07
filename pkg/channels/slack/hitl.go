@@ -131,8 +131,8 @@ func formRenderable(p *channels.HitlPrompt) bool {
 // can always answer by replying in-thread.
 func (a *Adapter) postHitlPrompt(ctx context.Context, client *slackAPIClient, slackChannel, threadID, slackUser string, pd *channels.OutboundDelta) error {
 	p := pd.Prompt
-	if p.IsSignIn() {
-		return a.postMCPSignInPrompt(ctx, client, slackChannel, threadID, slackUser, pd)
+	if p.IsURLElicitation() {
+		return a.postURLElicitationPrompt(ctx, client, slackChannel, threadID, slackUser, pd)
 	}
 
 	// The pending task is already stored when this runs, so a prompt that never
@@ -346,8 +346,8 @@ func (a *Adapter) markPromptDecided(ctx context.Context, slackChannel string, ta
 	if task.Prompt == nil {
 		line = fmt.Sprintf(formAnsweredFormat, slackUser, slackTime(now))
 		blocks = approvalCardBlocks(approvalCard(nil, task.PromptText), line)
-	} else if task.Prompt.IsSignIn() {
-		line = signInDecided(decision, slackUser)
+	} else if task.Prompt.IsURLElicitation() {
+		line = urlElicitationDecided(decision, slackUser)
 		blocks = []any{contextBlock(line)}
 	} else if task.Prompt.IsAskUser() {
 		line, blocks = questionAnsweredBlocks(task.Prompt, decision.AskUserAnswers, slackUser, now)
@@ -403,8 +403,8 @@ func decisionFromText(p *channels.HitlPrompt, text string) *channels.HitlDecisio
 	if p == nil {
 		return nil
 	}
-	if p.IsSignIn() {
-		return signInDecision(text)
+	if p.IsURLElicitation() {
+		return urlElicitationDecision(text)
 	}
 	if p.IsAskUser() {
 		return &channels.HitlDecision{

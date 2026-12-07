@@ -128,8 +128,8 @@ func (s *Starter) Target(ctx context.Context, bearer, namespace, name string) (p
 // pkga2a.ErrInvalidSessionName; a refusal for a cause no other error names
 // (a failed muster bind) is a pkga2a.StartRefusedError with agent-manager's
 // reason, and one of a request id that belongs to a deleted Session is
-// pkga2a.ErrRequestOfDeletedSession (refusal). The sign-in muster asks for
-// first (the person has not connected a server the start goes through) is a
+// pkga2a.ErrRequestOfDeletedSession (refusal). A URL elicitation muster
+// requires before running the start is a
 // pkga2a.ConnectRequiredError.
 //
 // A target with an organization names the Agent by the organization's name
@@ -177,8 +177,8 @@ func (s *Starter) StartSession(ctx context.Context, bearer string, target pkga2a
 		}
 		return pkga2a.Session{}, fmt.Errorf("agentmanager: start a Session of %s: %w", ref, err)
 	}
-	if res.SignIn != nil {
-		return pkga2a.Session{}, &pkga2a.ConnectRequiredError{SignIn: res.SignIn}
+	if res.URLElicitation != nil {
+		return pkga2a.Session{}, &pkga2a.ConnectRequiredError{URLElicitation: res.URLElicitation}
 	}
 	if callerUnauthenticated(res) {
 		return pkga2a.Session{}, &pkga2a.TokenRefusedError{Reason: res.Text}
@@ -296,7 +296,7 @@ func refusesPublic(text string) bool {
 // person's with namespace, refuses the start with a
 // pkga2a.OrganizationLookupError: agent-manager takes namespace for its
 // platform namespaces only. A refused token (muster's or agent-manager's) and
-// a sign-in muster asks for are returned as the start would meet them.
+// a URL elicitation muster asks for are returned as the start would meet them.
 func (s *Starter) organizationOf(ctx context.Context, bearer, namespace, name string) (string, error) {
 	if namespace == "" || slices.Contains(s.platform, namespace) {
 		return "", nil
@@ -311,8 +311,8 @@ func (s *Starter) organizationOf(ctx context.Context, bearer, namespace, name st
 		return "", fmt.Errorf("%w: muster refused the caller's token for %s: %v", pkga2a.ErrNoIdentity, s.listOrganizations, err)
 	case err != nil:
 		return "", unanswered(err)
-	case res.SignIn != nil:
-		return "", &pkga2a.ConnectRequiredError{SignIn: res.SignIn}
+	case res.URLElicitation != nil:
+		return "", &pkga2a.ConnectRequiredError{URLElicitation: res.URLElicitation}
 	case callerUnauthenticated(res):
 		return "", &pkga2a.TokenRefusedError{Reason: res.Text}
 	case res.Dispatched && res.IsError && errors.Is(refusal(ref, res.Text), pkga2a.ErrNoIdentity):

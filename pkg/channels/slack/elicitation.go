@@ -98,7 +98,7 @@ func (a *Adapter) promptLink(link, promptID string) (shown, returnKey string) {
 		key := randomToken()
 		value := promptID + returnValueSeparator + key
 		withReturn := muster.ReturnLink(link, a.MusterURL, a.ElicitationReturnURL+"?"+url.Values{returnPromptParam: {value}}.Encode())
-		if withReturn != link && muster.ValidateSignInURL(withReturn) == nil {
+		if withReturn != link && muster.ValidateElicitationURL(withReturn) == nil {
 			return withReturn, key
 		}
 	}

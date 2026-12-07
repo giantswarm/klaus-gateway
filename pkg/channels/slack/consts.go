@@ -135,24 +135,24 @@ const (
 )
 
 // Texts of a task paused on an MCP server's URL elicitation
-// (postMCPSignInPrompt): a sign-in, a tool approval or any later one, which
+// (postURLElicitationPrompt): a sign-in, a tool approval or any later one, which
 // the gateway does not tell apart. The server's own message is the heading,
 // followed by who asked (the MCP server, muster for a platform agent).
-// signInWaitingNote names the person (a Slack user ID) and the server;
-// signInPromptLead stands in for a server that sent no message.
+// elicitationWaitingNote names the person (a Slack user ID) and the server;
+// elicitationPromptLead stands in for a server that sent no message.
 const (
-	signInWaitingNote        = "Waiting for <@%s> (asked by *%s*)."
-	signInPromptLead         = "*%s* asks you to open a link so the agent can continue."
-	signInAskedBy            = "Asked by *%s*."
-	signInPromptTail         = "Open it, then choose *Done* here: the agent continues."
-	signInLinkUnusableNotice = "Its link is not one the app opens (it must be https, short enough to show whole, and written out without spaces, hidden characters or credentials). Reply here or choose *Not now*."
-	signInAcceptedLine       = "<@%s> is done."
-	signInDeclinedLine       = "<@%s> chose not now."
-	signInDismissedNotice    = "Not now. The agent continues without it."
-	signInContinuingNotice   = "Done. The agent continues."
-	signInResumeText         = "Done, continue"
-	signInMessageMaxRunes    = 500
-	signInServerNameMaxRunes = 100
+	elicitationWaitingNote        = "Waiting for <@%s> (asked by *%s*)."
+	elicitationPromptLead         = "*%s* asks you to open a link so the agent can continue."
+	elicitationAskedBy            = "Asked by *%s*."
+	elicitationPromptTail         = "Open it, then choose *Done* here: the agent continues."
+	elicitationLinkUnusableNotice = "Its link is not one the app opens (it must be https, short enough to show whole, and written out without spaces, hidden characters or credentials). Reply here or choose *Not now*."
+	elicitationAcceptedLine       = "<@%s> is done."
+	elicitationDeclinedLine       = "<@%s> chose not now."
+	elicitationDismissedNotice    = "Not now. The agent continues without it."
+	elicitationContinuingNotice   = "Done. The agent continues."
+	elicitationResumeText         = "Done, continue"
+	elicitationMessageMaxRunes    = 500
+	elicitationServerNameMaxRunes = 100
 )
 
 // sessionConnectNote is the context line of the prompt that answers a
@@ -227,12 +227,12 @@ const (
 	connectorDeclinedNotice   = "Not now. What waited for it was not sent; try again when you're ready."
 )
 
-// signInLinkOpensLead leads the domain a sign-in link opens, shown in bold
-// above the whole link; signInLinkPunycodeWarning follows an
+// externalLinkOpensLead leads the domain a sign-in link opens, shown in bold
+// above the whole link; externalLinkPunycodeWarning follows an
 // internationalized domain, shown in its punycode form.
 const (
-	signInLinkOpensLead       = "Opens "
-	signInLinkPunycodeWarning = ":warning: This domain is internationalized (shown in its `xn--` punycode form) and may imitate another one. Open it only if you expected this address."
+	externalLinkOpensLead       = "Opens "
+	externalLinkPunycodeWarning = ":warning: This domain is internationalized (shown in its `xn--` punycode form) and may imitate another one. Open it only if you expected this address."
 )
 
 // payloadTypeBlockActions is the interaction payload type for Block Kit button

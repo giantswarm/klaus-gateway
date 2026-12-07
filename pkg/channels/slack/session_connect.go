@@ -186,7 +186,7 @@ func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.Inbound
 		}
 		return
 	}
-	signIn := challenge.SignIn
+	elicitation := challenge.URLElicitation
 	lockedCtx, release, err := a.lockSessionConnect(ctx, msg.ChannelID, msg.ThreadID)
 	if err != nil {
 		a.Logger.Warn("slack: session connect presentation unavailable", "thread", msg.ThreadID, "error", err)
@@ -198,14 +198,14 @@ func (a *Adapter) promptSessionConnect(ctx context.Context, msg channels.Inbound
 	surfaces, _ := a.sessionConnectFor(ctx, msg.ChannelID, slackUser, msg.ThreadID)
 	surfaces.Channel, surfaces.ThreadTS = slackChannel, msg.ThreadID
 	held := heldMessageOf(msg, slackChannel, time.Now())
-	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: slackUser, channel: slackChannel, threadTS: msg.ThreadID, signIn: signIn, held: &held}, signIn.URL)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: slackUser, channel: slackChannel, threadTS: msg.ThreadID, elicitation: elicitation, held: &held}, elicitation.URL)
 	if err != nil {
 		a.Logger.Warn("slack: post session connect prompt failed", "thread", msg.ThreadID, "error", err)
 		a.tellPromptUnavailable(ctx, slackChannel, slackUser, msg.ThreadID)
 		return
 	}
 	surfaces.PromptIDs = append(surfaces.PromptIDs, promptID)
-	text := elicitationPromptText(signIn.Message, fmt.Sprintf(sessionConnectNote, elicitationAskedLead), link, sessionConnectTail)
+	text := elicitationPromptText(elicitation.Message, fmt.Sprintf(sessionConnectNote, elicitationAskedLead), link, sessionConnectTail)
 
 	if isDMChannelID(slackChannel) {
 		ts, err := client.postConnectPromptMessage(ctx, slackChannel, msg.ThreadID, text, link, promptID)

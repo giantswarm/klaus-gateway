@@ -1,8 +1,7 @@
 // Package mustertest is a fake muster for tests: an MCP server whose call_tool
 // answers each tool from a function, wrapped in call_tool's envelope the way
-// muster returns a dispatched tool's result. A tool that needs the person's
-// sign-in answers with a URL elicitation, as muster does for a client that
-// declared URL mode elicitation.
+// muster returns a dispatched tool's result. A call requiring a browser
+// interaction returns a URL mode elicitation.
 package mustertest
 
 import (
@@ -20,26 +19,26 @@ import (
 
 // Answer is a tool's result: its text, its structured content and whether it
 // is an error. Undispatched makes it call_tool's own refusal, no envelope, as
-// muster answers a tool it does not know. SignIn makes it muster's sign-in
-// instead: the call does not run, and the person is asked to open the link.
+// muster answers a tool it does not know. URLElicitation asks the person to
+// act at a URL instead of running the call.
 type Answer struct {
-	Text         string
-	Structured   any
-	IsError      bool
-	Undispatched bool
-	SignIn       *SignIn
+	Text           string
+	Structured     any
+	IsError        bool
+	Undispatched   bool
+	URLElicitation *URLElicitation
 }
 
-// SignIn is the URL elicitation a call is answered with. ElicitationID is
+// URLElicitation is the URL elicitation a call is answered with. ElicitationID is
 // its elicitationId, "mustertest-<tool>" when empty.
-type SignIn struct {
+type URLElicitation struct {
 	Message       string
 	URL           string
 	ElicitationID string
 }
 
 // Call is one tools/call the fake served. Accepted is a retry carrying the
-// person's accept of the sign-in the call was answered with, Declined one
+// person's accept of the elicitation the call was answered with, Declined one
 // carrying their decline (the tool did not run). SessionID is the client's
 // MCP session (Mcp-Session-Id), which muster binds a pending approval to.
 type Call struct {
@@ -51,11 +50,10 @@ type Call struct {
 	Declined  bool
 }
 
-// signInKey and signInState are the input request key and request state the
-// fake asks a sign-in under; a retry must echo the state.
+// elicitationKey and elicitationState correlate the input request with its retry.
 const (
-	signInKey   = "sign_in"
-	signInState = "mustertest-sign-in"
+	elicitationKey   = "sign_in"
+	elicitationState = "mustertest-sign-in"
 )
 
 // Server is the fake. Tools answers each tool by name; a tool it does not
@@ -122,7 +120,7 @@ func (s *Server) callTool(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 	bearer, _ := ctx.Value(bearerKey{}).(string)
 	sessionID, _ := ctx.Value(sessionKey{}).(string)
 	call := Call{Bearer: bearer, SessionID: sessionID, Tool: tool, Args: inner}
-	if answer := server.ElicitationResponse(req.Params.InputResponses, signInKey); answer != nil && req.Params.RequestState == signInState {
+	if answer := server.ElicitationResponse(req.Params.InputResponses, elicitationKey); answer != nil && req.Params.RequestState == elicitationState {
 		if answer.Action != mcp.ElicitationResponseActionAccept {
 			call.Declined = true
 			s.mu.Lock()
@@ -145,23 +143,23 @@ func (s *Server) callTool(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 	case ok:
 		a = byArgs(call.Args)
 	}
-	if a.SignIn != nil {
+	if a.URLElicitation != nil {
 		if !declaredURLElicitation(ctx) {
 			return mcp.NewToolResultError("auth_required: the client did not declare URL elicitation"), nil
 		}
-		elicitationID := a.SignIn.ElicitationID
+		elicitationID := a.URLElicitation.ElicitationID
 		if elicitationID == "" {
 			elicitationID = "mustertest-" + call.Tool
 		}
 		if s.Legacy {
 			return nil, mcp.URLElicitationRequiredError{Elicitations: []mcp.ElicitationParams{{
-				Mode: mcp.ElicitationModeURL, Message: a.SignIn.Message, URL: a.SignIn.URL, ElicitationID: elicitationID,
+				Mode: mcp.ElicitationModeURL, Message: a.URLElicitation.Message, URL: a.URLElicitation.URL, ElicitationID: elicitationID,
 			}}}
 		}
-		return server.NewInputRequestBuilder(signInState).Elicit(signInKey, mcp.ElicitationParams{
+		return server.NewInputRequestBuilder(elicitationState).Elicit(elicitationKey, mcp.ElicitationParams{
 			Mode:          mcp.ElicitationModeURL,
-			Message:       a.SignIn.Message,
-			URL:           a.SignIn.URL,
+			Message:       a.URLElicitation.Message,
+			URL:           a.URLElicitation.URL,
 			ElicitationID: elicitationID,
 		}).ToolResult(), nil
 	}
