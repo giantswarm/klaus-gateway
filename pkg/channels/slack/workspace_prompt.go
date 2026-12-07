@@ -638,7 +638,7 @@ func workspaceChallenge(err error) *muster.URLElicitation {
 // providerConnect is a sign-in the person gives before the workspace is
 // theirs: a provider they grant in muster, with the workspace-manager's word
 // on how (signIn) and the link muster issued for it, empty when it issued
-// none; or, with no provider, muster's own sign-in for the workspace-manager,
+// none; or, with no provider, muster's URL elicitation for the workspace-manager,
 // with its message.
 type providerConnect struct {
 	provider, signIn, link, message string

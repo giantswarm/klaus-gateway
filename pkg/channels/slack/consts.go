@@ -227,7 +227,7 @@ const (
 	connectorDeclinedNotice   = "Not now. What waited for it was not sent; try again when you're ready."
 )
 
-// externalLinkOpensLead leads the domain a sign-in link opens, shown in bold
+// externalLinkOpensLead leads the domain an external link opens, shown in bold
 // above the whole link; externalLinkPunycodeWarning follows an
 // internationalized domain, shown in its punycode form.
 const (
