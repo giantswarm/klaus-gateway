@@ -359,8 +359,8 @@ func (c *Client) SignInLink(ctx context.Context, bearer, signIn string) (string,
 	if err != nil {
 		return "", fmt.Errorf("workspaces: %s %s: %w", musterAuthLoginTool, m[1], err)
 	}
-	if res.SignIn != nil {
-		return res.SignIn.URL, nil
+	if res.URLElicitation != nil {
+		return res.URLElicitation.URL, nil
 	}
 	if res.IsError {
 		return "", &ToolError{Tool: musterAuthLoginTool, Message: res.Text}
@@ -378,15 +378,14 @@ func (e *MalformedError) Error() string {
 	return fmt.Sprintf("workspaces: %s answered a malformed result: %s", e.Tool, e.Reason)
 }
 
-// AuthRequiredError is the sign-in muster asks for before it runs the
-// workspace-manager's tool as the person; the call succeeds once they signed
-// in.
+// AuthRequiredError carries a URL mode elicitation muster requires before
+// running the workspace-manager's tool as the person.
 type AuthRequiredError struct {
-	SignIn *muster.SignIn
+	URLElicitation *muster.URLElicitation
 }
 
 func (e *AuthRequiredError) Error() string {
-	return "workspaces: sign-in required"
+	return "workspaces: URL elicitation required"
 }
 
 // call runs the tool as the person and decodes its structured result into
@@ -400,8 +399,8 @@ func (c *Client) call(ctx context.Context, bearer, tool string, args map[string]
 	if err != nil {
 		return fmt.Errorf("workspaces: %s: %w", name, err)
 	}
-	if res.SignIn != nil {
-		return &AuthRequiredError{SignIn: res.SignIn}
+	if res.URLElicitation != nil {
+		return &AuthRequiredError{URLElicitation: res.URLElicitation}
 	}
 	if res.IsError {
 		if !res.Dispatched {

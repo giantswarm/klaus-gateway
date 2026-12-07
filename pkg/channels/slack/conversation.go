@@ -171,18 +171,18 @@ func (a *Adapter) settleConversationReply(ctx context.Context, rv store.Review, 
 	case err != nil:
 		a.Logger.Warn("slack: conversation reply tool call failed", "conversation", rv.ID, "tool", rv.Tool, "slack_user", user, "error", err)
 		note = fmt.Sprintf(conversationFailed, from)
-	case res.SignIn != nil:
+	case res.URLElicitation != nil:
 		// Asked again after Done (accepted), the reply stays held behind a
 		// new prompt: it goes only on the person's next Done.
 		a.Logger.Info("slack: conversation reply waits for the person at muster's link", "record", "conversation_connect",
 			"conversation", rv.ID, "tool", rv.Tool, "slack_user", user, "still_asked", accepted)
-		promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: user, channel: rv.Channel, threadTS: rv.TS, signIn: res.SignIn, conversation: rv.ID, reply: reply}, res.SignIn.URL)
+		promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: user, channel: rv.Channel, threadTS: rv.TS, elicitation: res.URLElicitation, conversation: rv.ID, reply: reply}, res.URLElicitation.URL)
 		if err != nil {
 			a.Logger.Warn("slack: conversation connect prompt failed", "conversation", rv.ID, "error", err)
 			a.tellPromptUnavailable(ctx, rv.Channel, user, rv.TS)
 			return
 		}
-		text := elicitationPromptText(res.SignIn.Message, fmt.Sprintf(conversationConnectNotice, elicitationLead(accepted), from), link, fmt.Sprintf(conversationConnectTail, from))
+		text := elicitationPromptText(res.URLElicitation.Message, fmt.Sprintf(conversationConnectNotice, elicitationLead(accepted), from), link, fmt.Sprintf(conversationConnectTail, from))
 		if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, rv.TS, user, text, link, promptID); err != nil {
 			a.Logger.Warn("slack: conversation connect prompt failed", "conversation", rv.ID, "error", err)
 		}
@@ -210,15 +210,14 @@ func (a *Adapter) settleConversationReply(ctx context.Context, rv store.Review, 
 	}
 }
 
-// resumeConversationReply accepts the sign-in a conversation reply was asked
-// for, as its writer: muster waits for the sign-in, then delivers the reply.
+// resumeConversationReply retries the reply with the writer's elicitation accept.
 func (a *Adapter) resumeConversationReply(ctx context.Context, entry elicitationContinuation) {
 	rv, found, err := a.reviews().GetReview(ctx, entry.conversation)
 	if err != nil || !found || rv.Conversation == nil {
 		a.Logger.Warn("slack: conversation lookup after Done failed", "conversation", entry.conversation, "found", found, "error", err)
 		return
 	}
-	if a.SignIns == nil || a.OBO == nil {
+	if a.URLElicitations == nil || a.OBO == nil {
 		return
 	}
 	token, err := a.OBO.TokenFor(ctx, entry.slackUser)
@@ -226,7 +225,7 @@ func (a *Adapter) resumeConversationReply(ctx context.Context, entry elicitation
 		a.Logger.Warn("slack: token to accept an elicitation unavailable", "user", entry.slackUser, "error", err)
 		return
 	}
-	res, err := a.SignIns.Accept(ctx, token, entry.signIn)
+	res, err := a.URLElicitations.Accept(ctx, token, entry.elicitation)
 	a.settleConversationReply(ctx, rv, entry.slackUser, entry.reply, res, err, true)
 }
 

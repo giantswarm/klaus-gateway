@@ -534,19 +534,19 @@ func TestStartSession_OnlyMusterAuthenticationErrorsAreTokenRefusals(t *testing.
 // Connect prompt, not the sign-in prompt.
 func TestStartSession_MusterSignInIsConnectRequired(t *testing.T) {
 	const link = "https://muster.example/oauth/proxy/start?state=abc"
-	starter, _ := starterAnswering(t, mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in to agent-manager to continue.", URL: link}})
+	starter, _ := starterAnswering(t, mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in to agent-manager to continue.", URL: link}})
 	_, err := start(starter, "kagent", "sre-agent", "", workspaces.Grant{})
 	var connect *pkga2a.ConnectRequiredError
 	require.ErrorAs(t, err, &connect)
-	require.Equal(t, link, connect.SignIn.URL)
-	require.Equal(t, "Sign in to agent-manager to continue.", connect.SignIn.Message)
+	require.Equal(t, link, connect.URLElicitation.URL)
+	require.Equal(t, "Sign in to agent-manager to continue.", connect.URLElicitation.Message)
 	require.NotErrorIs(t, err, pkga2a.ErrNoIdentity, "a consent the person can give is not a missing identity")
 
 	// The sign-in asked for the lookup of the person's organizations is the
 	// same Connect prompt, and nothing is started before it.
 	starter, srv := starterWith(t, map[string]func(map[string]any) mustertest.Answer{
 		prefix + "list_organizations": func(map[string]any) mustertest.Answer {
-			return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Sign in to agent-manager to continue.", URL: link}}
+			return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Sign in to agent-manager to continue.", URL: link}}
 		},
 		tool: func(map[string]any) mustertest.Answer {
 			return mustertest.Answer{Text: `{"session":{"id":"` + sessionID + `"}}`}
@@ -554,7 +554,7 @@ func TestStartSession_MusterSignInIsConnectRequired(t *testing.T) {
 	})
 	_, err = start(starter, "agents-acme", "billing", "", workspaces.Grant{})
 	require.ErrorAs(t, err, &connect)
-	require.Equal(t, link, connect.SignIn.URL)
+	require.Equal(t, link, connect.URLElicitation.URL)
 	require.Len(t, srv.Calls(), 1)
 
 	// agent-manager's own auth_required, without a link, is a caller the
@@ -621,7 +621,7 @@ func TestStartSession_ReplayAfterAnApprovedRetryDoesNotAskAgain(t *testing.T) {
 			return mustertest.Answer{Text: `{"session":{"id":"` + sessionID + `","contextId":"` + sessionID + `","state":"RUNTIME_STATE_READY"}}`}
 		}
 		asked = append(asked, c.Bearer)
-		return mustertest.Answer{SignIn: &mustertest.SignIn{Message: "Confirm Start session in agent-manager.", URL: "https://muster.example/approvals/1"}}
+		return mustertest.Answer{URLElicitation: &mustertest.URLElicitation{Message: "Confirm Start session in agent-manager.", URL: "https://muster.example/approvals/1"}}
 	}}
 	client := muster.NewClient(srv.URL)
 	starter := agentmanager.New(client, prefix, options)
@@ -633,7 +633,7 @@ func TestStartSession_ReplayAfterAnApprovedRetryDoesNotAskAgain(t *testing.T) {
 	mu.Lock()
 	approved[asked[len(asked)-1]] = true
 	mu.Unlock()
-	res, err := client.Accept(context.Background(), bearer, challenge.SignIn)
+	res, err := client.Accept(context.Background(), bearer, challenge.URLElicitation)
 	require.NoError(t, err)
 	require.True(t, res.Dispatched, "the accepted retry ran the start")
 

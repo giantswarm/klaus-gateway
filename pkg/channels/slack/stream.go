@@ -2991,7 +2991,7 @@ func connectPromptBlocks(text, label, link, connectValue string, declinable, aut
 	if declinable {
 		elements = append(elements, elicitationDoneButton(connectValue), map[string]any{
 			bkType:     bkButton,
-			bkText:     map[string]any{bkType: bkPlainText, bkText: signInDeclineText},
+			bkText:     map[string]any{bkType: bkPlainText, bkText: urlElicitationDeclineText},
 			bkActionID: connectorDecline,
 			bkValue:    connectValue,
 		})

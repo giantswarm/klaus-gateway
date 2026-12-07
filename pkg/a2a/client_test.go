@@ -1159,18 +1159,18 @@ func TestAttachAndParseHITL_RoundTrip(t *testing.T) {
 }
 
 func TestParseHITLRequest_URLElicitation(t *testing.T) {
-	signIn := pkga2a.URLElicitationRequest{
+	elicitation := pkga2a.URLElicitationRequest{
 		Type: pkga2a.HITLTypeURLElicitationRequest, ID: "sign-in-1", Server: "github",
 		Message: "Sign in to github", URL: "https://gateway.example/oauth/proxy/start?s=1", ElicitationID: "e1",
 	}
 	msg := a2apkg.NewMessage(a2apkg.MessageRoleAgent, a2apkg.NewTextPart("Sign in to github"))
-	require.NoError(t, pkga2a.AttachHITL(msg, signIn))
+	require.NoError(t, pkga2a.AttachHITL(msg, elicitation))
 	request, err := pkga2a.ParseHITLRequest(msg)
 	require.NoError(t, err)
-	require.Equal(t, &signIn, request.URLElicitation)
+	require.Equal(t, &elicitation, request.URLElicitation)
 
 	for name, broken := range map[string]pkga2a.URLElicitationRequest{
-		"no id":          {Type: pkga2a.HITLTypeURLElicitationRequest, URL: signIn.URL},
+		"no id":          {Type: pkga2a.HITLTypeURLElicitationRequest, URL: elicitation.URL},
 		"no URL":         {Type: pkga2a.HITLTypeURLElicitationRequest, ID: "sign-in-1"},
 		"a relative URL": {Type: pkga2a.HITLTypeURLElicitationRequest, ID: "sign-in-1", URL: "/oauth/start"},
 		"another scheme": {Type: pkga2a.HITLTypeURLElicitationRequest, ID: "sign-in-1", URL: "javascript:alert(1)"},

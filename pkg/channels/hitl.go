@@ -38,20 +38,18 @@ type HitlPrompt struct {
 	Tools []HitlTool
 	// Questions is populated only when ToolName == "ask_user".
 	Questions []HitlQuestion
-	// SignIn is set, and every other field empty, for a task paused on an
-	// MCP server's sign-in link.
-	SignIn *HitlSignIn
+	// URLElicitation is set for a task paused on an MCP URL mode elicitation.
+	URLElicitation *HitlURLElicitation `json:"SignIn"`
 	// RequestID identifies the request this prompt shows; a HitlDecision
 	// answering it carries the same value.
 	RequestID string
 }
 
-// HitlSignIn is an MCP server's URL elicitation: the person opens URL, does
-// what Message asks there (sign in to Server, approve a tool call), and the
-// paused task resumes. The link is minted for the person whose turn asked for
-// it. ElicitationID is the server's id of the elicitation, empty when it gave
-// none; muster appends it to the return after the person acted.
-type HitlSignIn struct {
+// HitlURLElicitation describes the MCP URL mode elicitation a task awaits.
+// The URL belongs to the person whose turn requested it. Accepting requests
+// a retry; only the server determines whether the interaction succeeded.
+// ElicitationID is empty when the server supplied none.
+type HitlURLElicitation struct {
 	ID            string
 	Server        string
 	Message       string
@@ -59,9 +57,9 @@ type HitlSignIn struct {
 	ElicitationID string
 }
 
-// IsSignIn reports whether this prompt is an MCP server's sign-in link.
-func (p *HitlPrompt) IsSignIn() bool {
-	return p != nil && p.SignIn != nil
+// IsURLElicitation reports whether this prompt is an MCP URL mode elicitation.
+func (p *HitlPrompt) IsURLElicitation() bool {
+	return p != nil && p.URLElicitation != nil
 }
 
 // HitlTool is one tool call awaiting approval.
@@ -92,8 +90,8 @@ type HitlQuestion struct {
 // HitlDecision is the user's structured answer to a HitlPrompt, sent back as
 // the HITL response payload on the message that resumes the paused task.
 type HitlDecision struct {
-	// Type is "approve" or "reject"; for a sign-in, "approve" means the person
-	// signed in and "reject" that they will not.
+	// Type is "approve" or "reject"; for a URL elicitation these map to
+	// MCP accept and decline, without asserting an outcome at the URL.
 	Type string
 	// AskUserAnswers is positional, 1:1 with HitlPrompt.Questions. Each entry is
 	// the selected (or typed) answer label(s) for that question. Only set for
@@ -121,12 +119,12 @@ const (
 // answers of an ask_user request under its correlation id, or the action on a
 // URL elicitation.
 func hitlResponse(request *pkga2a.HITLRequest, decision *HitlDecision) any {
-	if signIn := request.URLElicitation; signIn != nil {
+	if elicitation := request.URLElicitation; elicitation != nil {
 		action := pkga2a.URLElicitationDecline
 		if decision.Type == DecisionApprove {
 			action = pkga2a.URLElicitationAccept
 		}
-		return pkga2a.URLElicitationResponse{Type: pkga2a.HITLTypeURLElicitationResponse, ID: signIn.ID, Action: action}
+		return pkga2a.URLElicitationResponse{Type: pkga2a.HITLTypeURLElicitationResponse, ID: elicitation.ID, Action: action}
 	}
 	if request.AskUser != nil {
 		answers := make([]pkga2a.AskUserAnswer, 0, len(decision.AskUserAnswers))

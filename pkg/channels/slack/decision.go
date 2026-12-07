@@ -518,11 +518,11 @@ func (a *Adapter) decisionFor(ctx context.Context, id, user string) (store.Revie
 // answerDecision submits the answer as the person who gave it: they must be
 // linked (an unlinked one is asked to sign in, the decision stays open), the
 // decision must be open (a later answer is told how it closed), and the
-// answer tool is called as them. A sign-in muster asks for is a Connect
-// prompt whose click accepts it, which submits the answer once they signed in
-// (accepted set); a refusal or a failure is a status line under the buttons,
+// answer tool is called as them. A URL elicitation becomes a Connect prompt;
+// its accept retries the call (accepted set).
+// A refusal or a failure is a status line under the buttons,
 // the decision open; a success rewrites the message to the answer.
-func (a *Adapter) answerDecision(ctx context.Context, rv store.Review, user string, ans decisionAnswer, trigger signInTrigger, accepted *muster.SignIn) {
+func (a *Adapter) answerDecision(ctx context.Context, rv store.Review, user string, ans decisionAnswer, trigger signInTrigger, accepted *muster.URLElicitation) {
 	token, ok, signIn := a.humanToken(ctx, rv.Channel, "", user)
 	if signIn {
 		a.promptAccountLink(ctx, rv.Channel, "", user, false, trigger)
@@ -551,9 +551,9 @@ func (a *Adapter) answerDecision(ctx context.Context, rv store.Review, user stri
 		a.showDecisionStatus(ctx, rv, fmt.Sprintf(decisionStatusFailed, user))
 		return
 	}
-	if res.SignIn != nil {
+	if res.URLElicitation != nil {
 		a.releaseTeamReview(ctx, rv.ID)
-		a.promptDecisionConnect(ctx, rv, user, ans, res.SignIn, accepted != nil)
+		a.promptDecisionConnect(ctx, rv, user, ans, res.URLElicitation, accepted != nil)
 		return
 	}
 	if res.IsError {
@@ -584,7 +584,7 @@ func (a *Adapter) answerDecision(ctx context.Context, rv store.Review, user stri
 // and the person gets a prompt whose Done submits the answer. stillAsked is
 // set when muster asked again on the retry of an earlier prompt's Done (an
 // approval not decided yet): the prompt is posted again, saying so.
-func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, user string, ans decisionAnswer, signIn *muster.SignIn, stillAsked bool) {
+func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, user string, ans decisionAnswer, elicitation *muster.URLElicitation, stillAsked bool) {
 	a.Logger.Info("slack: decision answer waits for the person at muster's link", "record", "decision_connect",
 		"decision", rv.ID, "tool", rv.Tool, "slack_user", user, "still_asked", stillAsked)
 	status := decisionStatusConnecting
@@ -593,13 +593,13 @@ func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, us
 	}
 	a.showDecisionStatus(ctx, rv, fmt.Sprintf(status, user))
 
-	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: user, channel: rv.Channel, signIn: signIn, review: rv.ID, answer: &ans}, signIn.URL)
+	promptID, link, err := a.mintPrompt(ctx, elicitationContinuation{slackUser: user, channel: rv.Channel, elicitation: elicitation, review: rv.ID, answer: &ans}, elicitation.URL)
 	if err != nil {
 		a.Logger.Warn("slack: decision connect prompt failed", "decision", rv.ID, "user", user, "error", err)
 		a.tellPromptUnavailable(ctx, rv.Channel, user, "")
 		return
 	}
-	text := elicitationPromptText(signIn.Message, fmt.Sprintf(decisionConnectNotice, elicitationLead(stillAsked)), link, decisionConnectTail)
+	text := elicitationPromptText(elicitation.Message, fmt.Sprintf(decisionConnectNotice, elicitationLead(stillAsked)), link, decisionConnectTail)
 	if err := a.apiClient().postConnectPrompt(ctx, rv.Channel, "", user, text, link, promptID); err != nil {
 		a.Logger.Warn("slack: decision connect prompt failed", "decision", rv.ID, "user", user, "error", err)
 	}
@@ -607,13 +607,13 @@ func (a *Adapter) promptDecisionConnect(ctx context.Context, rv store.Review, us
 
 // resumeDecisionAnswer is the continuation of a Connect prompt posted for an
 // answer: the person agreed to open the link, so their answer is submitted
-// again, accepting the sign-in.
+// again, accepting the URL elicitation.
 func (a *Adapter) resumeDecisionAnswer(ctx context.Context, entry elicitationContinuation) {
 	rv, ok := a.decisionFor(ctx, entry.review, entry.slackUser)
 	if !ok {
 		return
 	}
-	a.answerDecision(ctx, rv, entry.slackUser, *entry.answer, signInForClick, entry.signIn)
+	a.answerDecision(ctx, rv, entry.slackUser, *entry.answer, signInForClick, entry.elicitation)
 }
 
 // showDecisionStatus records status as the decision's status line and

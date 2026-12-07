@@ -140,15 +140,15 @@ type fakeAccepter struct {
 	mu       sync.Mutex
 	result   muster.Result
 	err      error
-	accepted []*muster.SignIn
-	declined []*muster.SignIn
+	accepted []*muster.URLElicitation
+	declined []*muster.URLElicitation
 	bearers  []string
 }
 
-func (f *fakeAccepter) Decline(_ context.Context, bearer string, signIn *muster.SignIn) error {
+func (f *fakeAccepter) Decline(_ context.Context, bearer string, elicitation *muster.URLElicitation) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.declined = append(f.declined, signIn)
+	f.declined = append(f.declined, elicitation)
 	f.bearers = append(f.bearers, bearer)
 	return nil
 }
@@ -159,10 +159,10 @@ func (f *fakeAccepter) declines() int {
 	return len(f.declined)
 }
 
-func (f *fakeAccepter) Accept(_ context.Context, bearer string, signIn *muster.SignIn) (muster.Result, error) {
+func (f *fakeAccepter) Accept(_ context.Context, bearer string, elicitation *muster.URLElicitation) (muster.Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.accepted = append(f.accepted, signIn)
+	f.accepted = append(f.accepted, elicitation)
 	f.bearers = append(f.bearers, bearer)
 	return f.result, f.err
 }

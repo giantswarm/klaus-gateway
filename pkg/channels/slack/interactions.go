@@ -275,8 +275,8 @@ func (a *Adapter) routeInteraction(ctx context.Context, payload interactionPaylo
 		// replace it, so it is associated with that prompt's identity.
 		a.recordSignInClick(ctx, payload.Channel.ID, payload.User.ID, action.Value, payload.ResponseURL)
 		return
-	case signInDecline:
-		a.handleSignInDecline(ctx, payload.Channel.ID, payload.User.ID, action.Value, payload.ResponseURL)
+	case urlElicitationDecline:
+		a.handleURLElicitationDecline(ctx, payload.Channel.ID, payload.User.ID, action.Value, payload.ResponseURL)
 		return
 	case authorizeAllOpen:
 		a.openAuthorizeModal(ctx, payload.User.ID, payload.TriggerID)

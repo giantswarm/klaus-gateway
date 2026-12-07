@@ -12,12 +12,11 @@ import (
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
 )
 
-// SignInAnswerer answers a muster sign-in as the person: Accept retries the
-// call it was asked for with their accept, Decline with their decline.
+// URLElicitationAnswerer answers muster's URL mode elicitations as the person.
 // *muster.Client satisfies it.
-type SignInAnswerer interface {
-	Accept(ctx context.Context, bearer string, signIn *muster.SignIn) (muster.Result, error)
-	Decline(ctx context.Context, bearer string, signIn *muster.SignIn) error
+type URLElicitationAnswerer interface {
+	Accept(ctx context.Context, bearer string, elicitation *muster.URLElicitation) (muster.Result, error)
+	Decline(ctx context.Context, bearer string, elicitation *muster.URLElicitation) error
 }
 
 // elicitationContinuation is application state for retrying a call or resuming
@@ -28,27 +27,19 @@ type elicitationContinuation struct {
 	slackUser string // raw Slack user ID (U…) the prompt is for
 	channel   string // Slack channel the prompt was posted in
 	threadTS  string // thread root ("" for a channel-level prompt)
-	// signIn is the sign-in muster asked the gateway's own call for: the
-	// continuation accepts it, which runs the call again once the person
-	// signed in. Nil for a task paused on a runtime's sign-in.
-	signIn *muster.SignIn
-	// review is the team review the prompt was posted for, when the sign-in
-	// was needed to submit a decision: the continuation submits that decision
-	// (an approval, or a denial with its reason) as the person.
+	// elicitation retains the gateway's own call for retry. Nil when the
+	// runtime owns the call and its paused A2A task must be resumed instead.
+	elicitation *muster.URLElicitation
+	// review names the team review whose decision awaits this elicitation.
 	review   string
 	decision teamReviewDecision
-	// answer, set with review naming a decision, is the answer the sign-in
-	// was needed for.
+	// answer is the decision answer awaiting this elicitation.
 	answer *decisionAnswer
-	// held, set for the prompt that answered a Session start muster asked a
-	// sign-in for, is the message the start was for: the continuation runs it
-	// as the thread's first turn.
+	// held is the first message awaiting a Session start.
 	held *heldMessage
 	// taskID names the A2A task awaiting this URL elicitation.
 	taskID string
-	// conversation, set for the prompt of a conversation reply muster asked
-	// a sign-in for, is the conversation's ID and reply the reply: the
-	// continuation accepts the sign-in, which delivers it.
+	// conversation and reply identify the reply awaiting this elicitation.
 	conversation string
 	reply        conversationReply
 	// elicitationID is the elicitation's id, which muster appends to the
@@ -119,14 +110,12 @@ func (a *Adapter) handleConnectorDecline(ctx context.Context, click promptClick)
 	})
 }
 
-// dropAfterDecline answers muster's sign-in with decline, then settles what
-// the prompt held: a held Session start is not sent, and a decision or a team
-// review loses the status line naming the person signing in.
+// dropAfterDecline declines muster's elicitation and settles its continuation.
 func (a *Adapter) dropAfterDecline(ctx context.Context, entry elicitationContinuation, responseURL string) {
-	if a.SignIns != nil && a.OBO != nil && entry.signIn != nil {
+	if a.URLElicitations != nil && a.OBO != nil && entry.elicitation != nil {
 		if token, err := a.OBO.TokenFor(ctx, entry.slackUser); err != nil {
 			a.Logger.Warn("slack: token to decline an elicitation unavailable", "user", entry.slackUser, "error", err)
-		} else if err := a.SignIns.Decline(ctx, token, entry.signIn); err != nil {
+		} else if err := a.URLElicitations.Decline(ctx, token, entry.elicitation); err != nil {
 			a.Logger.Warn("slack: decline elicitation failed", "user", entry.slackUser, "thread", entry.threadTS, "error", err)
 		}
 	}
@@ -162,7 +151,7 @@ func (a *Adapter) dropAfterDecline(ctx context.Context, entry elicitationContinu
 func (a *Adapter) continueAfterElicitation(ctx context.Context, entry elicitationContinuation, responseURL string) {
 	notice := connectorContinuingNotice
 	if entry.taskID != "" {
-		notice = signInContinuingNotice
+		notice = elicitationContinuingNotice
 	}
 	if responseURL != "" {
 		if err := respondURL(ctx, responseURL, entry.threadTS, notice); err != nil {
@@ -183,12 +172,10 @@ func (a *Adapter) continueAfterElicitation(ctx context.Context, entry elicitatio
 	}
 }
 
-// acceptSignIn accepts entry's sign-in as its person: muster waits for the
-// sign-in, then runs the call it was asked for. ok is false when there was
-// nothing to accept or the person's token or the call failed; the failure is
-// logged.
-func (a *Adapter) acceptSignIn(ctx context.Context, entry elicitationContinuation) (muster.Result, bool) {
-	if a.SignIns == nil || a.OBO == nil || entry.signIn == nil {
+// acceptURLElicitation retries the saved call as the person with their accept.
+// ok is false when no call can be retried or the attempt failed.
+func (a *Adapter) acceptURLElicitation(ctx context.Context, entry elicitationContinuation) (muster.Result, bool) {
+	if a.URLElicitations == nil || a.OBO == nil || entry.elicitation == nil {
 		return muster.Result{}, false
 	}
 	token, err := a.OBO.TokenFor(ctx, entry.slackUser)
@@ -196,7 +183,7 @@ func (a *Adapter) acceptSignIn(ctx context.Context, entry elicitationContinuatio
 		a.Logger.Warn("slack: token to accept an elicitation unavailable", "user", entry.slackUser, "error", err)
 		return muster.Result{}, false
 	}
-	res, err := a.SignIns.Accept(ctx, token, entry.signIn)
+	res, err := a.URLElicitations.Accept(ctx, token, entry.elicitation)
 	if err != nil {
 		a.Logger.Warn("slack: accept elicitation failed", "user", entry.slackUser, "thread", entry.threadTS, "error", err)
 		return muster.Result{}, false
@@ -216,9 +203,9 @@ func (a *Adapter) acceptSignIn(ctx context.Context, entry elicitationContinuatio
 // message is dropped. When the accept failed, the replayed start settles them
 // or refreshes them with a new prompt.
 func (a *Adapter) resumeHeldStart(ctx context.Context, entry elicitationContinuation) {
-	res, ok := a.acceptSignIn(ctx, entry)
+	res, ok := a.acceptURLElicitation(ctx, entry)
 	switch {
-	case ok && res.SignIn == nil && res.IsError:
+	case ok && res.URLElicitation == nil && res.IsError:
 		a.Logger.Info("slack: session start refused after Done", "record", "session_connect_refused", "user", entry.slackUser, "thread", entry.threadTS, "reason", res.Text)
 		reason := "muster refused it"
 		if res.Text != "" {
@@ -230,11 +217,11 @@ func (a *Adapter) resumeHeldStart(ctx context.Context, entry elicitationContinua
 			a.Logger.Warn("slack: session start refusal note failed", "thread", entry.threadTS, "error", err)
 		}
 		return
-	case ok && res.SignIn != nil:
+	case ok && res.URLElicitation != nil:
 		// Still asked (an approval not decided yet): the person gets the
 		// prompt again for the elicitation muster answered the retry with.
 		// A replay would only call the start again to be asked the same.
-		a.promptSessionConnect(ctx, entry.held.Msg, entry.held.SlackChannel, entry.slackUser, "", false, &pkga2a.ConnectRequiredError{SignIn: res.SignIn})
+		a.promptSessionConnect(ctx, entry.held.Msg, entry.held.SlackChannel, entry.slackUser, "", false, &pkga2a.ConnectRequiredError{URLElicitation: res.URLElicitation})
 		return
 	case ok:
 		a.settleSessionConnect(ctx, entry.channel, entry.slackUser, entry.threadTS, sessionConnectDelivered)
@@ -263,7 +250,7 @@ func (a *Adapter) resumeElicitationTask(ctx context.Context, entry elicitationCo
 		a.Logger.Info("slack: Done for a task no longer paused on it", "user", entry.slackUser, "thread", entry.threadTS, "task", entry.taskID)
 		return
 	}
-	if entry.requestID == "" || entry.requestID != task.Prompt.RequestID || entry.elicitationID != task.Prompt.SignIn.ElicitationID {
+	if entry.requestID == "" || entry.requestID != task.Prompt.RequestID || entry.elicitationID != task.Prompt.URLElicitation.ElicitationID {
 		a.Logger.Info("slack: Done for a superseded URL elicitation", "thread", entry.threadTS, "task", entry.taskID)
 		return
 	}
@@ -271,7 +258,7 @@ func (a *Adapter) resumeElicitationTask(ctx context.Context, entry elicitationCo
 		Channel:   ChannelName,
 		ChannelID: entry.channel,
 		ThreadID:  entry.threadTS,
-		Text:      signInResumeText,
+		Text:      elicitationResumeText,
 		SenderID:  entry.slackUser,
 		TaskID:    task.TaskID,
 		Decision:  &channels.HitlDecision{Type: channels.DecisionApprove, RequestID: entry.requestID},
