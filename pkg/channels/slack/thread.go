@@ -159,7 +159,7 @@ func (a *Adapter) releaseThread(slackChannel, threadID string) {
 // stopThread cancels the thread's in-flight turn, here or, through the
 // controller, on the process that holds the thread (stopTurnElsewhere),
 // reporting whether there was one to stop. A turn spends its network-bound start window (email lookup,
-// initiator token mint, resume check, agent resolve) holding the slot before
+// initiator token mint, binding reconcile, agent resolve) holding the slot before
 // it registers a cancelable turn; a stop landing in that window is recorded
 // on the slot for registerTurn to consume, so it still stops the turn. The
 // sender's own token mint runs before the slot is taken, so a "stop" sent

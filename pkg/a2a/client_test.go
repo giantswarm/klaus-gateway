@@ -1021,6 +1021,18 @@ func TestClient_GetAndDeleteSession(t *testing.T) {
 	require.NoError(t, client.DeleteSession(ctx, sessionID), "a missing session is gone either way")
 }
 
+func TestClient_GetSessionBeingDeletedIsNotFound(t *testing.T) {
+	f := readyFake(t)
+	client := f.serve(t, pkga2a.Config{})
+	ctx := asUser(t.Context(), userToken)
+	f.mu.Lock()
+	f.sessions[sessionID].State = apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETING
+	f.mu.Unlock()
+
+	_, err := client.GetSession(ctx, sessionID)
+	require.True(t, pkga2a.IsNotFound(err), "got %v", err)
+}
+
 func TestClient_CreateAndRevokeShare(t *testing.T) {
 	f := readyFake(t)
 	client := f.serve(t, pkga2a.Config{})

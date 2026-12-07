@@ -258,6 +258,14 @@ or `helm/`. Add a line when a review finds a new one.
   live (a GET and a compare-and-set on Valkey), bounded by the dedup store timeout. When the
   store fails, the pod marks the notice in its own memory with a warning, so a person may hear
   it once per pod, and a store failure never suppresses it (#690).
+- **The starting-fresh notice follows the binding's clear.** Every reply that continues a
+  conversation reconciles the thread's binding with the controller before its turn. The reply
+  whose compare-and-set clears the binding of a Session the controller no longer has posts the
+  notice; a reply that finds no binding, or one bound to another Session since its read, posts
+  none. So one reply per lost Session posts it across the pods sharing the store and across
+  restarts, with no mark kept anywhere. A crash between the clear and the post loses the
+  notice: Slack's `chat.postMessage` takes no idempotency key, so the notice is at most once
+  rather than at least once (#695).
 - **The controller's create is idempotent per caller and request id.** The same person gets
   the earlier session back; a different person gets a new one (giantswarm#37896).
 - **muster revokes a sign-in when a rotated refresh token comes back.** mcp-oauth's reuse

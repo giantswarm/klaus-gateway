@@ -14,9 +14,9 @@ import (
 // tail of a Slack turn. Every field is optional (nil = nothing).
 type turnHooks struct {
 	// onIdentityResolved runs once the sender's email is resolved and the
-	// turn's forwarded identity is final, so it may probe the session under
-	// the identity the turn will run as (e.g. the resume-degradation
-	// announcement).
+	// turn's forwarded identity is final, so it may look up the Session under
+	// the identity the turn will run as (the binding reconcile behind the
+	// starting-fresh notice).
 	onIdentityResolved func(msg channels.InboundMessage)
 	// onFailure posts the user-visible note when the send fails with err: the
 	// turn dies before any streamed reply, so silence reads as success. Not
@@ -112,8 +112,9 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	}
 
 	// A Session start that went through settles the thread's Connect prompt
-	// surfaces, however the person connected; the message a prompt held
-	// stays unsent, this turn is the new message.
+	// surfaces, however the person connected. The card does not say the held
+	// message is on its way: this turn is a new message, or the held one that
+	// another thread's settled prompt retried (retryHeldStartsOf).
 	a.settleSessionConnect(ctx, msg.ChannelID, slackUser, msg.ThreadID, sessionConnectSignedIn)
 
 	// The turn context feeds the whole stream so a stop cancels the turn, and an
