@@ -158,12 +158,12 @@ podDisruptionBudget:
   unhealthyPodEvictionPolicy: ""  # @schema enum: ["", IfHealthyBudget, AlwaysAllow]
 
 # -- Seconds the kubelet gives the pod to stop before it is killed. The
-# shutdown drains the HTTP servers (up to 15 s), then stops the channel
-# adapters (up to 15 s more), which is when a Slack turn cut short posts its
-# restart notice and clears its progress reaction; the rest is margin for the
-# client and store closes. Lower than the drain plus the stop and a turn
-# interrupted by a restart ends in silence.
-terminationGracePeriodSeconds: 45
+# pre-stop hook waits 10 s for endpoint removal, then shutdown drains the HTTP
+# servers (up to 15 s), then stops the channel adapters (up to 15 s more),
+# which is when a Slack turn cut short posts its restart notice and clears its
+# progress reaction; the rest is margin for the client and store closes.
+# Shorter grace periods can interrupt the adapter's cleanup.
+terminationGracePeriodSeconds: 55
 
 podSecurityContext:
   seccompProfile:
