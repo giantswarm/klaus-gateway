@@ -180,6 +180,37 @@ func TestPostReview_AllowedCallerPostsTheAsk(t *testing.T) {
 	require.Equal(t, map[string]any{"pr": float64(4711)}, got.Approve.Arguments, "arguments reach the poster verbatim")
 }
 
+// The body is one JSON object: anything but whitespace after it is refused,
+// whatever the first object holds.
+func TestPostReview_DataAfterTheBodyIsRefused(t *testing.T) {
+	poster := &recordingPoster{}
+	srv := newServer(t, &stubAuth{tokens: map[string]string{"good": managerSA}}, poster)
+	review, err := json.Marshal(validReview())
+	require.NoError(t, err)
+	for name, testCase := range map[string]struct {
+		trailer string
+		status  int
+	}{
+		"whitespace":       {" \n\t\r\n", http.StatusCreated},
+		"garbage":          {" garbage", http.StatusBadRequest},
+		"a second object":  {"{}", http.StatusBadRequest},
+		"a second review":  {"\n" + string(review), http.StatusBadRequest},
+		"a stray brace":    {"}", http.StatusBadRequest},
+		"a trailing comma": {",", http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/reviews", strings.NewReader(string(review)+testCase.trailer))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer good")
+			response, err := srv.Client().Do(request)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = response.Body.Close() })
+			require.Equal(t, testCase.status, response.StatusCode)
+		})
+	}
+	require.Len(t, poster.reviews, 1, "only the body followed by whitespace posts")
+}
+
 func TestPostReview_InvalidBodies(t *testing.T) {
 	poster := &recordingPoster{}
 	srv := newServer(t, &stubAuth{tokens: map[string]string{"good": managerSA}}, poster)
