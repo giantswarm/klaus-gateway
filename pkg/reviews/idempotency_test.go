@@ -299,12 +299,11 @@ func TestIdempotencyKey_ReservationExpiresAndTheAnswerIsRetained(t *testing.T) {
 	poster := &recordingPoster{}
 	srv := newHandlerServer(t, keyedHandler(records, poster))
 	body := validReview()
-	payload, err := json.Marshal(body)
-	require.NoError(t, err)
+	fingerprint := reviewFingerprint(t, http.MethodPost, "/reviews", mustMarshal(t, body))
 	id := idempotencyRecordID(satoken.Identity{Username: managerSA}, "k1")
 	require.NoError(t, records.UpdateIdempotencyRecord(t.Context(), id, func(r *store.IdempotencyRecord, _ bool) bool {
 		reservedAt := time.Now().Add(-reservationTimeout - time.Second)
-		*r = store.IdempotencyRecord{Fingerprint: requestFingerprint(http.MethodPost, "/reviews", payload), ReservedAt: reservedAt, ExpiresAt: reservedAt.Add(reservationTimeout)}
+		*r = store.IdempotencyRecord{Fingerprint: fingerprint, ReservedAt: reservedAt, ExpiresAt: reservedAt.Add(reservationTimeout)}
 		return true
 	}))
 
@@ -379,4 +378,120 @@ func TestIdempotencyRecordID_ScopedToTheServiceAccountUID(t *testing.T) {
 	after := satoken.Identity{Username: managerSA, UID: "93fe"}
 	require.NotEqual(t, idempotencyRecordID(before, "k1"), idempotencyRecordID(after, "k1"))
 	require.Equal(t, idempotencyRecordID(before, "k1"), idempotencyRecordID(before, "k1"))
+}
+
+func mustMarshal(t *testing.T, value any) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	require.NoError(t, err)
+	return string(encoded)
+}
+
+// reviewFingerprint is the fingerprint of body as POST /reviews decodes it.
+func reviewFingerprint(t *testing.T, method, path, body string) string {
+	t.Helper()
+	var review channels.TeamReview
+	decoder := json.NewDecoder(strings.NewReader(body))
+	decoder.DisallowUnknownFields()
+	require.NoError(t, decoder.Decode(&review))
+	fingerprint, err := idempotencyFingerprint(method, path, review)
+	require.NoError(t, err)
+	return fingerprint
+}
+
+// The fingerprint matches field values, so it follows how the route reads the
+// body: bodies decoded to the same request share it, bodies decoded to
+// different requests never do.
+func TestIdempotencyFingerprint_MatchesDecodedFieldValues(t *testing.T) {
+	const base = `{"team":"a","channel":"C1","text":"b","approve":{"tool":"t","arguments":{"pr":1,"repo":"r"}}}`
+	for name, testCase := range map[string]struct {
+		other string
+		equal bool
+	}{
+		"field order":            {`{"approve":{"arguments":{"repo":"r","pr":1},"tool":"t"},"text":"b","channel":"C1","team":"a"}`, true},
+		"whitespace":             {"\n{ \"team\" : \"a\", \"channel\":\"C1\",\t\"text\":\"b\", \"approve\":{\"tool\":\"t\",\"arguments\":{\"pr\":1,\"repo\":\"r\"}}} ", true},
+		"escaped string":         {`{"team":"\u0061","channel":"C1","text":"b","approve":{"tool":"t","arguments":{"pr":1,"repo":"r"}}}`, true},
+		"argument number":        {`{"team":"a","channel":"C1","text":"b","approve":{"tool":"t","arguments":{"pr":1.0,"repo":"r"}}}`, true},
+		"field name case":        {`{"Team":"a","channel":"C1","text":"b","approve":{"tool":"t","arguments":{"pr":1,"repo":"r"}}}`, true},
+		"changed value":          {`{"team":"a","channel":"C1","text":"c","approve":{"tool":"t","arguments":{"pr":1,"repo":"r"}}}`, false},
+		"changed argument":       {`{"team":"a","channel":"C1","text":"b","approve":{"tool":"t","arguments":{"pr":2,"repo":"r"}}}`, false},
+		"argument type":          {`{"team":"a","channel":"C1","text":"b","approve":{"tool":"t","arguments":{"pr":"1","repo":"r"}}}`, false},
+		"argument name case":     {`{"team":"a","channel":"C1","text":"b","approve":{"tool":"t","arguments":{"PR":1,"repo":"r"}}}`, false},
+		"string whitespace":      {`{"team":"a","channel":"C1","text":"b ","approve":{"tool":"t","arguments":{"pr":1,"repo":"r"}}}`, false},
+		"last of two names wins": {`{"team":"a","channel":"C1","text":"b","Text":"c","approve":{"tool":"t","arguments":{"pr":1,"repo":"r"}}}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first := reviewFingerprint(t, http.MethodPost, "/reviews", base)
+			second := reviewFingerprint(t, http.MethodPost, "/reviews", testCase.other)
+			if testCase.equal {
+				require.Equal(t, first, second)
+			} else {
+				require.NotEqual(t, first, second)
+			}
+		})
+	}
+}
+
+func TestIdempotencyFingerprint_MethodAndPath(t *testing.T) {
+	body := mustMarshal(t, validReview())
+	first := reviewFingerprint(t, http.MethodPost, "/reviews", body)
+	require.NotEqual(t, first, reviewFingerprint(t, http.MethodPut, "/reviews", body))
+	require.NotEqual(t, first, reviewFingerprint(t, http.MethodPost, "/notices", body))
+}
+
+func postRawWithKey(t *testing.T, srv *httptest.Server, path, key, body string) *http.Response {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+path, strings.NewReader(body))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer good")
+	request.Header.Set(idempotencyKeyHeader, `"`+key+`"`)
+	response, err := srv.Client().Do(request)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = response.Body.Close() })
+	return response
+}
+
+// A retry encoded again, its fields in another order and other whitespace, is
+// the same request: it posts nothing and gets the first answer.
+func TestIdempotencyKey_ReencodedBodyIsReplayed(t *testing.T) {
+	poster := &recordingPoster{}
+	srv := newHandlerServer(t, keyedHandler(memoryIdempotency(t), poster))
+	first := postRawWithKey(t, srv, "/reviews", "k1",
+		`{"team":"team-bumblebee","channel":"C0123ABCDE","text":"Review this","approve":{"tool":"approve_change","arguments":{"change":1,"repository":"example"}}}`)
+	require.Equal(t, http.StatusCreated, first.StatusCode)
+	again := postRawWithKey(t, srv, "/reviews", "k1", ` {
+		"approve": {"arguments": {"repository": "example", "change": 1}, "tool": "approve_change"},
+		"text": "Review this", "channel": "C0123ABCDE", "team": "team-bumblebee"
+	} `)
+	require.Equal(t, http.StatusCreated, again.StatusCode)
+	require.Equal(t, readBody(t, first), readBody(t, again))
+	require.Len(t, poster.reviews, 1)
+}
+
+// Two names of one field in another order decode to another value, so the
+// retry is another request.
+func TestIdempotencyKey_ReorderedFieldNameVariantsAreAnotherRequest(t *testing.T) {
+	poster := &recordingPoster{}
+	srv := newHandlerServer(t, keyedHandler(memoryIdempotency(t), poster))
+	require.Equal(t, http.StatusCreated, postRawWithKey(t, srv, "/reviews", "k1",
+		`{"team":"team-bumblebee","channel":"C0123ABCDE","text":"first","Text":"second","approve":{"tool":"t"}}`).StatusCode)
+	requireProblem(t, postRawWithKey(t, srv, "/reviews", "k1",
+		`{"team":"team-bumblebee","channel":"C0123ABCDE","Text":"second","text":"first","approve":{"tool":"t"}}`), http.StatusUnprocessableEntity)
+	require.Len(t, poster.reviews, 1)
+	require.Equal(t, "second", poster.reviews[0].Text)
+}
+
+// A body the route cannot decode is refused before the key is reserved, so the
+// key stays free for the corrected request.
+func TestIdempotencyKey_UndecodableBodyLeavesTheKeyFree(t *testing.T) {
+	records := memoryIdempotency(t)
+	poster := &recordingPoster{}
+	srv := newHandlerServer(t, keyedHandler(records, poster))
+	require.Equal(t, http.StatusBadRequest, postRawWithKey(t, srv, "/reviews", "k1", `{"team":`).StatusCode)
+	require.NoError(t, records.UpdateIdempotencyRecord(t.Context(), idempotencyRecordID(satoken.Identity{Username: managerSA}, "k1"), func(_ *store.IdempotencyRecord, found bool) bool {
+		require.False(t, found)
+		return false
+	}))
+	require.Equal(t, http.StatusCreated, postWithKey(t, srv, "/reviews", "good", "k1", validReview()).StatusCode)
+	require.Len(t, poster.reviews, 1)
 }
