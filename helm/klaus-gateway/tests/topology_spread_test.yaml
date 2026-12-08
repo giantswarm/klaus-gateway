@@ -1,0 +1,81 @@
+suite: Topology spread of the gateway pods
+templates:
+  - templates/deployment.yaml
+release:
+  name: klaus-gateway
+  namespace: agent-platform
+set:
+  obo:
+    stateKey: state
+    storeKey: store
+    musterUrl: https://muster.example
+    callbackBaseUrl: https://gateway.example
+tests:
+  - it: spreads the gateway pods across nodes by default
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              matchLabelKeys:
+                - pod-template-hash
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: klaus-gateway
+                  app.kubernetes.io/instance: klaus-gateway
+
+  - it: selects the pods by the Deployment's own selector
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].labelSelector.matchLabels
+          value:
+            app.kubernetes.io/name: klaus-gateway
+            app.kubernetes.io/instance: klaus-gateway
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: klaus-gateway
+            app.kubernetes.io/instance: klaus-gateway
+
+  - it: replaces the default with the constraints set
+    set:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - maxSkew: 1
+              topologyKey: topology.kubernetes.io/zone
+              whenUnsatisfiable: DoNotSchedule
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: klaus-gateway
+                  app.kubernetes.io/instance: klaus-gateway
+
+  - it: keeps a labelSelector the constraint sets
+    set:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: other
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].labelSelector
+          value:
+            matchLabels:
+              app: other
+
+  - it: renders no spread for an empty list
+    set:
+      topologySpreadConstraints: []
+    asserts:
+      - notExists:
+          path: spec.template.spec.topologySpreadConstraints

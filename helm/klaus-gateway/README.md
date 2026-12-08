@@ -138,3 +138,4 @@ Slack channel gateway for the Agent Platform's kagent agents
 | nodeSelector | object | `{}` |  |
 | tolerations | list | `[]` |  |
 | affinity | object | `{}` |  |
+| topologySpreadConstraints | list | `[{"matchLabelKeys":["pod-template-hash"],"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"ScheduleAnyway"}]` | Topology spread of the gateway pods, rendered as the pod's topologySpreadConstraints. The default puts the replicas on different nodes when it can; ScheduleAnyway still schedules every pod on a one-node cluster. matchLabelKeys: [pod-template-hash] spreads a rollout's new pods against each other, not against the pods they replace, which otherwise can leave every new pod on one node once the old ones are gone. An entry without a labelSelector selects this release's gateway pods. Setting the list replaces the default; [] renders none. |

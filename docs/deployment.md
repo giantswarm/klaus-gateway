@@ -173,6 +173,11 @@ link. The Deployment then rolls with `RollingUpdate`. It keeps `Recreate` while 
 claim is mounted (`obo.persistence.enabled`, the import from bolt; drop it once the links are in
 the Secret), and on every other store, where two Slack pods must not overlap.
 
+`topologySpreadConstraints` spreads the replicas across nodes by default
+(`kubernetes.io/hostname`, `ScheduleAnyway`), so a second replica also covers the loss of a
+node, not only a rollout. A constraint without a `labelSelector` selects the release's gateway
+pods; setting the list replaces the default and `[]` renders none.
+
 The Valkey user needs `GET`, `SET`, `DEL`, `EVAL`, `EVALSHA` and `PEXPIREAT` on the gateway's
 prefixes: `klaus-gateway:route:`, `review:`, `dedup:`, `elicitation:` and `lock:` (each the
 routing prefix with `route:` swapped). Client tracking is not used.
