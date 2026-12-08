@@ -427,6 +427,16 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range . }}
+        {{- $constraint := . }}
+        {{- if not (hasKey $constraint "labelSelector") }}
+        {{- $constraint = merge (dict "labelSelector" (dict "matchLabels" (include "labels.selector" $ | fromYaml))) $constraint }}
+        {{- end }}
+        - {{ toYaml $constraint | indent 10 | trim }}
+        {{- end }}
+      {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}

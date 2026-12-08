@@ -9,6 +9,17 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next - gateway replicas spread across nodes
+
+The chart now sets `topologySpreadConstraints` on the gateway pods: one constraint on
+`kubernetes.io/hostname` with `whenUnsatisfiable: ScheduleAnyway` and
+`matchLabelKeys: [pod-template-hash]`, selecting the release's pods. With several replicas the
+scheduler places them on different nodes when it can, so losing one node no longer takes every
+gateway pod down; a one-node cluster still schedules them all. Pods already running stay where
+they are until the next rollout. An installation that spreads the gateway through `affinity`
+sets `topologySpreadConstraints: []` to keep only its own rule, or sets its own list to replace
+the default.
+
 ## 4.23.0 - several Slack replicas
 
 With `slack.enabled`, `replicaCount` above 1 is now allowed on `routing.store: valkey` with

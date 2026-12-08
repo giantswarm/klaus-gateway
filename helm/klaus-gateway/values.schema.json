@@ -713,6 +713,31 @@
         "tolerations": {
             "type": "array"
         },
+        "topologySpreadConstraints": {
+            "type": "array",
+            "description": "Topology spread of the gateway pods, rendered as the pod's topologySpreadConstraints. The default puts the replicas on different nodes when it can; ScheduleAnyway still schedules every pod on a one-node cluster. matchLabelKeys: [pod-template-hash] spreads a rollout's new pods against each other, not against the pods they replace, which otherwise can leave every new pod on one node once the old ones are gone. An entry without a labelSelector selects this release's gateway pods. Setting the list replaces the default; [] renders none.",
+            "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                    "matchLabelKeys": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "maxSkew": {
+                        "type": "integer"
+                    },
+                    "topologyKey": {
+                        "type": "string"
+                    },
+                    "whenUnsatisfiable": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
         "workspaces": {
             "type": "object",
             "additionalProperties": false,
