@@ -69,9 +69,11 @@ caller without posting twice:
 - The first request with a key runs, and when it succeeds its answer is kept for **seven days**
   (the draft's expiration policy, section 2.3). The same request sent again with the key in that
   time posts nothing and gets that answer, the same status and body byte for byte.
-- A request is the same when its method, path and body are, byte for byte (the draft's
-  idempotency fingerprint, section 2.4): a body encoded again with its fields in another order is
-  another request. The key on another request answers `422` and posts nothing. A key is its
+- A request is the same when its method and path match and its body sets the same fields to the
+  same values, as the gateway reads them (the draft's idempotency fingerprint, section 2.4, by
+  field value match). Field order, whitespace and how a string is escaped do not matter; array
+  order, string contents and every value do. The key on another request answers `422` and posts
+  nothing; a body the gateway cannot read answers `400` and leaves the key free. A key is its
   caller's own: two ServiceAccounts never share one, nor do two ServiceAccounts of one name that
   were deleted and created again in between.
 - The same request sent while the first is still running answers `409` with `Retry-After: 1`

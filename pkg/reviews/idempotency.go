@@ -42,28 +42,36 @@ const (
 	reservationTimeout = 5 * time.Minute
 )
 
-// callerHandler serves one route for an authenticated caller.
-type callerHandler func(w http.ResponseWriter, r *http.Request, caller satoken.Identity)
+// requestHandler serves one route for an authenticated caller and the request
+// decoded from its body.
+type requestHandler[T any] func(w http.ResponseWriter, r *http.Request, caller satoken.Identity, request T)
 
-// serve authenticates the caller, then runs next: once per Idempotency-Key
-// when the request carries one.
-func (h *Handler) serve(next callerHandler) http.HandlerFunc {
+// serve authenticates the caller, decodes the body into the route's request,
+// then runs next: once per Idempotency-Key when the request carries one.
+func serve[T any](h *Handler, next requestHandler[T]) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := h.authenticate(w, r)
 		if !ok {
 			return
 		}
 		fieldLines := r.Header.Values(idempotencyKeyHeader)
+		var key string
+		if len(fieldLines) > 0 {
+			var err error
+			if key, err = parseIdempotencyKey(strings.Join(fieldLines, ", ")); err != nil {
+				writeProblem(w, http.StatusBadRequest, "Idempotency-Key is invalid", err.Error())
+				return
+			}
+		}
+		var request T
+		if !decodeBody(w, r, &request) {
+			return
+		}
 		if len(fieldLines) == 0 {
-			next(w, r, caller)
+			next(w, r, caller, request)
 			return
 		}
-		key, err := parseIdempotencyKey(strings.Join(fieldLines, ", "))
-		if err != nil {
-			writeProblem(w, http.StatusBadRequest, "Idempotency-Key is invalid", err.Error())
-			return
-		}
-		h.once(w, r, caller, key, next)
+		once(h, w, r, caller, key, request, next)
 	}
 }
 
@@ -71,16 +79,17 @@ func (h *Handler) serve(next callerHandler) http.HandlerFunc {
 // from its idempotency record. The reservation is a compare-and-set in the
 // store, so of requests sent at once, on any replica, one runs and the others
 // are told it is running.
-func (h *Handler) once(w http.ResponseWriter, r *http.Request, caller satoken.Identity, key string, next callerHandler) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+func once[T any](h *Handler, w http.ResponseWriter, r *http.Request, caller satoken.Identity, key string, request T, next requestHandler[T]) {
+	fingerprint, err := idempotencyFingerprint(r.Method, r.URL.EscapedPath(), request)
 	if err != nil {
-		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
+		h.Logger.Error("idempotency: the request could not be fingerprinted", "caller", caller.Username, "path", r.URL.Path, "error", err)
+		http.Error(w, "the request could not be fingerprinted", http.StatusInternalServerError)
 		return
 	}
 	id := idempotencyRecordID(caller, key)
 	now := time.Now()
 	reservation := store.IdempotencyRecord{
-		Fingerprint: requestFingerprint(r.Method, r.URL.EscapedPath(), body),
+		Fingerprint: fingerprint,
 		ReservedAt:  now,
 		ExpiresAt:   now.Add(reservationTimeout),
 	}
@@ -102,7 +111,7 @@ func (h *Handler) once(w http.ResponseWriter, r *http.Request, caller satoken.Id
 		h.Logger.Error("idempotency: the key could not be reserved", "record", "idempotency_store_failed", "caller", caller.Username, "path", r.URL.Path, "error", err)
 		writeProblem(w, http.StatusServiceUnavailable, "Idempotency-Key could not be checked", "the routing store did not answer; send the request again")
 	case reserved:
-		h.run(w, r, caller, id, reservation, body, next)
+		run(h, w, r, caller, id, reservation, request, next)
 	case held.Fingerprint != reservation.Fingerprint:
 		h.Logger.Warn("idempotency: the key was sent with a different request", "record", "idempotency_key_reused", "caller", caller.Username, "path", r.URL.Path)
 		writeProblem(w, http.StatusUnprocessableEntity, "Idempotency-Key is already used", "this Idempotency-Key was sent with another method, path or body")
@@ -118,19 +127,16 @@ func (h *Handler) once(w http.ResponseWriter, r *http.Request, caller satoken.Id
 	}
 }
 
-// run serves the request that reserved the key, its body read already, and
-// keeps its answer: a success under the key for idempotencyRetention; any
-// other answer frees the key, since the gateway reports the request as not
-// done and it may be sent again. The request keeps running when its caller
-// hangs up, so that the caller's retry finds the answer instead of posting a
-// second time.
-func (h *Handler) run(w http.ResponseWriter, r *http.Request, caller satoken.Identity, id string, reservation store.IdempotencyRecord, body []byte, next callerHandler) {
+// run serves the request that reserved the key and keeps its answer: a
+// success under the key for idempotencyRetention; any other answer frees the
+// key, since the gateway reports the request as not done and it may be sent
+// again. The request keeps running when its caller hangs up, so that the
+// caller's retry finds the answer instead of posting a second time.
+func run[T any](h *Handler, w http.ResponseWriter, r *http.Request, caller satoken.Identity, id string, reservation store.IdempotencyRecord, request T, next requestHandler[T]) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), reservedRunTimeout)
 	defer cancel()
-	detached := r.WithContext(ctx)
-	detached.Body = io.NopCloser(bytes.NewReader(body))
 	recorded := &recorder{header: http.Header{}}
-	next(recorded, detached, caller)
+	next(recorded, r.WithContext(ctx), caller, request)
 	succeeded := recorded.status >= 200 && recorded.status < 300
 	err := h.Idempotency.UpdateIdempotencyRecord(context.WithoutCancel(r.Context()), id, func(record *store.IdempotencyRecord, found bool) bool {
 		if !found || record.Fingerprint != reservation.Fingerprint || !record.ReservedAt.Equal(reservation.ReservedAt) {
@@ -160,13 +166,20 @@ func idempotencyRecordID(caller satoken.Identity, key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// requestFingerprint is the draft's idempotency fingerprint (section 2.4): a
-// digest of the request's method, path and body.
-func requestFingerprint(method, path string, body []byte) string {
+// idempotencyFingerprint is the draft's idempotency fingerprint (section 2.4),
+// by field value match: a digest of the request's method, path and the request
+// as the route decoded it, encoded again. Two bodies the route reads as the
+// same request share a fingerprint, whatever their field order, whitespace or
+// escaping; bodies it reads differently never do.
+func idempotencyFingerprint(method, path string, request any) (string, error) {
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		return "", err
+	}
 	h := sha256.New()
 	_, _ = io.WriteString(h, method+" "+path+"\n")
-	_, _ = h.Write(body)
-	return hex.EncodeToString(h.Sum(nil))
+	_, _ = h.Write(encoded)
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // recorder holds the answer of the request that reserved a key until the
