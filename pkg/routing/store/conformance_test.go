@@ -425,6 +425,76 @@ func runConformance(t *testing.T, factory func(t *testing.T) store.Store) {
 		require.False(t, found, "an expired record is removed")
 	})
 
+	t.Run("idempotency-reserve-answer-release", func(t *testing.T) {
+		// A request reserves its key, then keeps its answer under it; an
+		// answer that is not kept is written expired, which frees the key.
+		s := factory(t)
+		ctx := t.Context()
+		reserved := store.IdempotencyRecord{Fingerprint: "h1", ReservedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+		require.NoError(t, s.UpdateIdempotencyRecord(ctx, "k1", func(r *store.IdempotencyRecord, found bool) bool {
+			require.False(t, found)
+			require.Equal(t, store.IdempotencyRecord{}, *r)
+			*r = reserved
+			return true
+		}))
+		const answer = `{"id":"rv1","channel":"C1","ts":"1.000"}` + "\n"
+		require.NoError(t, s.UpdateIdempotencyRecord(ctx, "k1", func(r *store.IdempotencyRecord, found bool) bool {
+			require.True(t, found)
+			require.Equal(t, "h1", r.Fingerprint)
+			require.True(t, reserved.ReservedAt.Equal(r.ReservedAt))
+			r.Status, r.Body = 201, answer
+			return true
+		}))
+		got, found := idempotencyRecordAt(t, s, "k1")
+		require.True(t, found)
+		require.Equal(t, 201, got.Status)
+		require.Equal(t, answer, got.Body, "the answer comes back byte for byte")
+
+		require.NoError(t, s.UpdateIdempotencyRecord(ctx, "k1", func(r *store.IdempotencyRecord, _ bool) bool {
+			*r = store.IdempotencyRecord{}
+			return true
+		}))
+		_, found = idempotencyRecordAt(t, s, "k1")
+		require.False(t, found, "a record written expired is gone")
+	})
+
+	t.Run("idempotency-reserved-once-under-contention", func(t *testing.T) {
+		// Every request sent with one key tries to reserve it at once; the
+		// store is the arbiter and exactly one reservation lands.
+		s := factory(t)
+		ctx := t.Context()
+		const requests = 32
+		var wg sync.WaitGroup
+		wins := make([]bool, requests)
+		errs := make([]error, requests)
+		for i := range requests {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = s.UpdateIdempotencyRecord(ctx, "k1", func(r *store.IdempotencyRecord, found bool) bool {
+					wins[i] = !found
+					if found {
+						return false
+					}
+					*r = store.IdempotencyRecord{Fingerprint: fmt.Sprintf("h%02d", i), ReservedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+					return true
+				})
+			}()
+		}
+		wg.Wait()
+		var winners []int
+		for i := range requests {
+			require.NoError(t, errs[i])
+			if wins[i] {
+				winners = append(winners, i)
+			}
+		}
+		require.Len(t, winners, 1, "one reservation lands, every other request finds it")
+		got, found := idempotencyRecordAt(t, s, "k1")
+		require.True(t, found)
+		require.Equal(t, fmt.Sprintf("h%02d", winners[0]), got.Fingerprint)
+	})
+
 	t.Run("ttl-expired-filtered", func(t *testing.T) {
 		s := factory(t)
 		ctx := context.Background()
@@ -678,6 +748,18 @@ func sampleReview(id string, postedAt time.Time) store.Review {
 		Status:   "",
 		PostedAt: postedAt.UTC().Truncate(time.Millisecond), TTL: 7 * 24 * time.Hour,
 	}
+}
+
+// idempotencyRecordAt reads the idempotency record at id through an update that writes nothing.
+func idempotencyRecordAt(t *testing.T, s store.Store, id string) (store.IdempotencyRecord, bool) {
+	t.Helper()
+	var got store.IdempotencyRecord
+	var found bool
+	require.NoError(t, s.UpdateIdempotencyRecord(t.Context(), id, func(r *store.IdempotencyRecord, ok bool) bool {
+		got, found = *r, ok
+		return false
+	}))
+	return got, found
 }
 
 func TestMemoryStore_Conformance(t *testing.T) {

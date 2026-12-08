@@ -22,6 +22,7 @@ type Store struct {
 	reviews            map[string]store.Review
 	dedup              map[string]store.DedupRecord
 	elicitationPrompts map[string]store.ElicitationPromptRecord
+	idempotency        map[string]store.IdempotencyRecord
 	now                func() time.Time
 
 	evictOnce sync.Once
@@ -36,6 +37,7 @@ func New() *Store {
 		reviews:            make(map[string]store.Review),
 		dedup:              make(map[string]store.DedupRecord),
 		elicitationPrompts: make(map[string]store.ElicitationPromptRecord),
+		idempotency:        make(map[string]store.IdempotencyRecord),
 		now:                time.Now,
 		stopEvict:          make(chan struct{}),
 		evictDone:          make(chan struct{}),
@@ -152,12 +154,18 @@ func (s *Store) UpdateElicitationPrompt(_ context.Context, id string, mutate fun
 	return nil
 }
 
+// UpdateIdempotencyRecord atomically updates an idempotency record, deleting expired records.
+func (s *Store) UpdateIdempotencyRecord(_ context.Context, id string, mutate func(r *store.IdempotencyRecord, found bool) bool) error {
+	updateExpiring(s, s.idempotency, id, mutate)
+	return nil
+}
+
 // expiring is a record that ends at a time of its own.
 type expiring interface {
 	Expired(now time.Time) bool
 }
 
-// updateExpiring is UpdateDedup and UpdateElicitationPrompt on records, one of the
+// updateExpiring is UpdateDedup, UpdateElicitationPrompt and UpdateIdempotencyRecord on records, one of the
 // store's maps of records that expire.
 func updateExpiring[R expiring](s *Store, records map[string]R, key string, mutate func(r *R, found bool) bool) {
 	s.mu.Lock()
@@ -230,6 +238,7 @@ func (s *Store) evict() {
 	}
 	evictExpired(s.dedup, now)
 	evictExpired(s.elicitationPrompts, now)
+	evictExpired(s.idempotency, now)
 }
 
 func evictExpired[R expiring](records map[string]R, now time.Time) {

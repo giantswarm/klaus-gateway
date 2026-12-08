@@ -1,5 +1,6 @@
 // Package valkey persists routing entries, reviews, delivery deduplication
-// records and URL elicitation prompt records as JSON under separate key prefixes with
+// records, URL elicitation prompt records and idempotency records as JSON
+// under separate key prefixes with
 // server-side expiry.
 // Compare-and-set coordinates concurrent updates across replicas.
 //
@@ -48,6 +49,7 @@ const (
 	reviewSuffix      = "review:"
 	dedupSuffix       = "dedup:"
 	elicitationSuffix = "elicitation:"
+	idempotencySuffix = "idempotency:"
 	maxUpdateAttempts = 32
 )
 
@@ -100,6 +102,9 @@ type Store struct {
 	// elicitationPrefix namespaces the elicitation prompt keys, derived from
 	// KeyPrefix as reviewPrefix is, with "elicitation:".
 	elicitationPrefix string
+	// idempotencyPrefix namespaces the idempotency record keys, derived from
+	// KeyPrefix as reviewPrefix is, with "idempotency:".
+	idempotencyPrefix string
 	// locker takes the locks of processes sharing the server (Locker).
 	locker *Locker
 
@@ -133,6 +138,7 @@ func New(opts Options) (*Store, error) {
 		reviewPrefix:      base + reviewSuffix,
 		dedupPrefix:       base + dedupSuffix,
 		elicitationPrefix: base + elicitationSuffix,
+		idempotencyPrefix: base + idempotencySuffix,
 		locker:            newLocker(opts, base+lockSuffix),
 	}, nil
 }
@@ -398,7 +404,12 @@ func (s *Store) UpdateElicitationPrompt(ctx context.Context, id string, mutate f
 	return updateExpiring(ctx, s, s.elicitationKey(id), "elicitation prompt record", func(p store.ElicitationPromptRecord) time.Time { return p.ExpiresAt }, mutate)
 }
 
-// updateExpiring is UpdateDedup and UpdateElicitationPrompt on key, a record named what
+// UpdateIdempotencyRecord atomically updates an idempotency record with server-side expiry.
+func (s *Store) UpdateIdempotencyRecord(ctx context.Context, id string, mutate func(r *store.IdempotencyRecord, found bool) bool) error {
+	return updateExpiring(ctx, s, s.idempotencyKey(id), "idempotency record", func(r store.IdempotencyRecord) time.Time { return r.ExpiresAt }, mutate)
+}
+
+// updateExpiring is UpdateDedup, UpdateElicitationPrompt and UpdateIdempotencyRecord on key, a record named what
 // that ends at expiresAt. A record is found while its key lives: the server's
 // expiry decides, so a reader's clock cannot end another pod's record early.
 func updateExpiring[R any](ctx context.Context, s *Store, key, what string, expiresAt func(R) time.Time, mutate func(r *R, found bool) bool) error {
@@ -462,6 +473,8 @@ func (s *Store) reviewKey(id string) string { return s.reviewPrefix + id }
 func (s *Store) dedupKey(key string) string { return s.dedupPrefix + key }
 
 func (s *Store) elicitationKey(id string) string { return s.elicitationPrefix + id }
+
+func (s *Store) idempotencyKey(id string) string { return s.idempotencyPrefix + id }
 
 // conn returns the client, dialing on first use. A failed dial is not
 // remembered: the next call tries again.
