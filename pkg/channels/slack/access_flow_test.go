@@ -287,11 +287,12 @@ func TestHITL_ApprovedResumePostsNoPlaceholder(t *testing.T) {
 		Prompt: &channels.HitlPrompt{ToolName: "kubectl_delete"},
 	}
 	gw := &stubGateway{sendQueue: [][]channels.OutboundDelta{{prompt}, {{Content: "deleted"}, {Done: true}}}}
-	_, srv := newEventsAdapter(t, gw, fake.server(t).URL)
+	a, srv := newEventsAdapter(t, gw, fake.server(t).URL)
 
 	gw.openConversation(t, "D1", "400.000", "U1", "test-agent")
 	sendEvent(t, srv, dmEvent("U1", "clean up", "400.000"))
 	fake.waitForPath(t, "chat.postMessage", 1)
+	waitThreadIdle(t, a, "400.000")
 	posted := len(fake.pathCalls("chat.postMessage"))
 
 	clickPosted(t, srv, fake, "hitl_approve", "400.000")
