@@ -49,6 +49,9 @@ volumes:
 | Slack refused the post | 502 |
 | The `Idempotency-Key` could not be checked: the routing store did not answer | 503 |
 
+A body is one JSON object: an unknown field, or anything but whitespace after the object, is an
+invalid body.
+
 ### Retries: `Idempotency-Key`
 
 Every POST of this page (the team reviews, the decisions and the conversations) takes an
