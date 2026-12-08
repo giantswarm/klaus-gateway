@@ -2,7 +2,8 @@
 // Entries survive process restarts; one bucket ("routes") holds the
 // canonicalised key -> JSON-encoded entry mapping, a second ("reviews") the
 // team-review records by id, a third ("dedup") delivery deduplication records
-// by key, a fourth ("elicitations") URL elicitation prompt records by id.
+// by key, a fourth ("elicitations") URL elicitation prompt records by id, a
+// fifth ("idempotency") idempotency records by id.
 package bolt
 
 import (
@@ -26,6 +27,7 @@ var (
 	reviewsBucket      = []byte("reviews")
 	dedupBucket        = []byte("dedup")
 	elicitationsBucket = []byte("elicitations")
+	idempotencyBucket  = []byte("idempotency")
 	// legacyPromptsBucket held elicitation prompt records in 4.22.4. Its
 	// records lived 30 minutes, so Open drops it instead of moving them.
 	legacyPromptsBucket = []byte("prompts")
@@ -47,7 +49,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("open bolt %s: %w", path, err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketName, reviewsBucket, dedupBucket, elicitationsBucket} {
+		for _, name := range [][]byte{bucketName, reviewsBucket, dedupBucket, elicitationsBucket, idempotencyBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -230,12 +232,17 @@ func (s *Store) UpdateElicitationPrompt(_ context.Context, id string, mutate fun
 	return updateExpiring(s, elicitationsBucket, id, mutate)
 }
 
+// UpdateIdempotencyRecord atomically updates an idempotency record, deleting expired records.
+func (s *Store) UpdateIdempotencyRecord(_ context.Context, id string, mutate func(r *store.IdempotencyRecord, found bool) bool) error {
+	return updateExpiring(s, idempotencyBucket, id, mutate)
+}
+
 // expiring is a record that ends at a time of its own.
 type expiring interface {
 	Expired(now time.Time) bool
 }
 
-// updateExpiring is UpdateDedup and UpdateElicitationPrompt on bucket, one of the
+// updateExpiring is UpdateDedup, UpdateElicitationPrompt and UpdateIdempotencyRecord on bucket, one of the
 // buckets of records that expire.
 func updateExpiring[R expiring](s *Store, bucket []byte, key string, mutate func(r *R, found bool) bool) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
@@ -302,7 +309,10 @@ func (s *Store) evict() error {
 	if err := s.evictBucket(dedupBucket, expiredRecord[store.DedupRecord](now)); err != nil {
 		return err
 	}
-	return s.evictBucket(elicitationsBucket, expiredRecord[store.ElicitationPromptRecord](now))
+	if err := s.evictBucket(elicitationsBucket, expiredRecord[store.ElicitationPromptRecord](now)); err != nil {
+		return err
+	}
+	return s.evictBucket(idempotencyBucket, expiredRecord[store.IdempotencyRecord](now))
 }
 
 // expiredRecord reports whether an encoded R has expired at now.

@@ -165,6 +165,23 @@ func TestReviewKeyLayout(t *testing.T) {
 	require.Empty(t, m.Keys(), "the server dropped the key")
 }
 
+// An idempotency record lives next to the routing keys under its own prefix,
+// what is left until ExpiresAt as the key's expiry: the shared server drops it
+// on its own.
+func TestIdempotencyRecordKeyLayout(t *testing.T) {
+	m := miniredis.RunT(t)
+	s := newStore(t, m.Addr())
+	require.NoError(t, s.UpdateIdempotencyRecord(t.Context(), "3a7f", func(r *store.IdempotencyRecord, _ bool) bool {
+		*r = store.IdempotencyRecord{Fingerprint: "h", Status: 201, Body: "{}\n", ReservedAt: time.Now().Add(-24 * time.Hour), ExpiresAt: time.Now().Add(6 * 24 * time.Hour)}
+		return true
+	}))
+	require.Equal(t, []string{"klaus-gateway:idempotency:3a7f"}, m.Keys())
+	require.InDelta(t, 6*24*time.Hour, m.TTL("klaus-gateway:idempotency:3a7f"), float64(2*time.Second))
+
+	m.FastForward(6 * 24 * time.Hour)
+	require.Empty(t, m.Keys(), "the server dropped the key")
+}
+
 // The review prefix follows the routing prefix, so a gateway that moves its
 // keys moves its reviews with them.
 func TestReviewKeyPrefixFollowsRoutePrefix(t *testing.T) {

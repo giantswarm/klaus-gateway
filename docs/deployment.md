@@ -198,7 +198,9 @@ approve one review. A thread's row is updated the same way, so two processes wri
 keep each other's fields. A URL elicitation prompt (a sign-in or an approval at muster's link)
 keeps what its *Done*, *Not now* or muster's return continues under `klaus-gateway:elicitation:` +
 the prompt's id for 30 minutes, so any process continues it, once. A thread's turn is held
-through a lock under `klaus-gateway:lock:`. The gateway needs no volume and no API-server access.
+through a lock under `klaus-gateway:lock:`. The answer to a service request sent with an
+`Idempotency-Key` is kept under `klaus-gateway:idempotency:` for seven days
+([api.md](api.md#retries-idempotency-key)). The gateway needs no volume and no API-server access.
 The agent platform runs a Valkey for muster's token store (`muster-valkey:6379`, password under
 `valkey-password` in the platform Secret), which the gateway can share:
 

@@ -519,8 +519,44 @@ type ElicitationPromptStore interface {
 	UpdateElicitationPrompt(ctx context.Context, id string, mutate func(record *ElicitationPromptRecord, found bool) bool) error
 }
 
-// Store is the routing-table backend, and the review, deduplication and
-// elicitation prompt stores with it: one durable state for the gateway.
+// IdempotencyRecord is the result of a service request sent with an
+// Idempotency-Key (draft-ietf-httpapi-idempotency-key-header, which leaves
+// the stored result unnamed): the same request sent again is answered from it
+// instead of running a second time. While Status is 0 the request that
+// reserved the key has not answered. It is application state, not an OAuth
+// grant or a token.
+type IdempotencyRecord struct {
+	// Fingerprint is the draft's idempotency fingerprint (section 2.4) of the
+	// request the key was first sent with.
+	Fingerprint string `json:"fingerprint"`
+	// ReservedAt is when that request reserved the key.
+	ReservedAt time.Time `json:"reserved_at"`
+	// Status and Body are the answer to keep.
+	Status int    `json:"status,omitempty"`
+	Body   string `json:"body,omitempty"`
+	// ExpiresAt ends the record; the key is free again after it.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Expired reports whether the record has expired; the zero record is expired.
+func (r IdempotencyRecord) Expired(now time.Time) bool {
+	return !now.Before(r.ExpiresAt)
+}
+
+// IdempotencyStore keeps idempotency records by id.
+type IdempotencyStore interface {
+	// UpdateIdempotencyRecord applies mutate to the record at id, the zero
+	// IdempotencyRecord when none is live, and writes the result when mutate
+	// returns true; a record mutate leaves expired is removed. The
+	// read-modify-write is atomic against every other writer of the id,
+	// replicas included, as UpdateDedup's is: mutate may run more than once
+	// and must derive what it reports from the record it is given.
+	UpdateIdempotencyRecord(ctx context.Context, id string, mutate func(record *IdempotencyRecord, found bool) bool) error
+}
+
+// Store is the routing-table backend, and the review, deduplication,
+// elicitation prompt and idempotency stores with it: one durable state for
+// the gateway.
 type Store interface {
 	Get(ctx context.Context, k Key) (Entry, bool, error)
 	List(ctx context.Context) ([]KeyEntry, error)
@@ -536,5 +572,6 @@ type Store interface {
 	ReviewStore
 	DedupStore
 	ElicitationPromptStore
+	IdempotencyStore
 	Close() error
 }
