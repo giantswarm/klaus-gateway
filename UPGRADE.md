@@ -9,7 +9,7 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
-## Next - gateway replicas spread across nodes
+## 4.24.0 - gateway replicas spread across nodes
 
 The chart now sets `topologySpreadConstraints` on the gateway pods: one constraint on
 `kubernetes.io/hostname` with `whenUnsatisfiable: ScheduleAnyway` and
