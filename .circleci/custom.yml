@@ -1,0 +1,3 @@
+# Temporary Nancy integration test for architect-orb PR 1088. Do not merge.
+orbs:
+  architect: giantswarm/architect@dev:c8a9db086e9f6ed74c55817995c77dfc5902d987
