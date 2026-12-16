@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
+	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 )
 
 // The action's review: one change by one person (U1, the actor) over several
@@ -282,6 +285,193 @@ func TestTeamReview_ResultIsPostedIntoTheThread(t *testing.T) {
 
 	_, err = a.PostTeamReviewResult(context.Background(), "no-such-review", channels.TeamReviewResult{Text: "merged"})
 	require.ErrorIs(t, err, channels.ErrReviewNotFound)
+}
+
+// A result that makes the review moot — its pull requests merged outside the
+// manager — closes it: one line in the channel, the ask in the thread ahead of
+// the result, and a late click is told why.
+func TestTeamReview_ResultWithOutcomeClosesTheReview(t *testing.T) {
+	tools := &recordingTools{}
+	a, srv, fake := teamReviewHarness(t, tools)
+	review := actionReview()
+	review.Summary = "*U1* asks to enable *agent-platform* on *a*, *b*"
+	receipt, err := a.PostTeamReview(context.Background(), review)
+	require.NoError(t, err)
+
+	result, err := a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{
+		Text: "Merged outside the manager by dave: " + actionPR1 + ". *a* is rolling out.", Outcome: "Merged outside the manager by dave.",
+	})
+	require.NoError(t, err)
+
+	updates := fake.pathCalls("chat.update")
+	var parent []map[string]any
+	for _, u := range updates {
+		if u.params["ts"] == receipt.TS {
+			parent = blocksOf(u)
+		}
+	}
+	require.Equal(t, []string{"*Merged outside the manager by dave* for team-bumblebee: *U1* asks to enable *agent-platform* on *a*, *b*"}, sectionTexts(parent))
+	require.Empty(t, actionIDs(parent), "the buttons are gone")
+
+	var thread []recordedCall
+	for _, p := range fake.pathCalls("chat.postMessage") {
+		if p.params["thread_ts"] == receipt.TS {
+			thread = append(thread, p)
+		}
+	}
+	require.Len(t, thread, 2, "the details, then the result")
+	require.Contains(t, shownText(thread[0]), "`agent-platform` on two installations")
+	require.Contains(t, shownText(thread[0]), "b-management-clusters#7", "the pull requests go into the thread")
+	require.Contains(t, shownText(thread[1]), "is rolling out")
+	require.Equal(t, result.TS, thread[1].ts)
+
+	clickApprove(t, srv, "U2", receipt.ID, receipt.TS)
+	waitFor(t, "a late click is told the review is closed", func() bool {
+		return ephemeralTo(fake, "U2", "This review is closed: Merged outside the manager by dave.")
+	})
+	require.Empty(t, tools.recorded(), "a closed review calls no tool")
+
+	_, err = a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "*a* is enabled.", Outcome: "Merged outside the manager by dave"})
+	require.NoError(t, err, "results keep coming into the thread of a closed review")
+	require.Len(t, fake.pathCalls("chat.update"), len(updates), "a closed review is not rewritten again")
+}
+
+// A close that arrives while a click's decision is in flight waits for it: a
+// decision that does not go through closes the review instead of reopening
+// it, one that goes through keeps its own line.
+func TestTeamReview_CloseDuringAClickInFlight(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer muster.Result
+		line   string
+	}{
+		"the click is refused":   {answer: muster.Result{IsError: true, Text: "the pull requests are merged already"}, line: "*Merged outside the manager by dave* for team-bumblebee."},
+		"the click goes through": {answer: muster.Result{Text: "approved"}, line: "*Approved* by <@U2> for team-bumblebee."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tools := &recordingTools{results: []muster.Result{tc.answer}, block: make(chan struct{})}
+			a, srv, fake := teamReviewHarness(t, tools)
+			review := actionReview()
+			review.Text = strings.Repeat("y", channels.TeamSummaryMax+1) + "\n" + review.Text // no summary: the line ends at the team
+			receipt, err := a.PostTeamReview(context.Background(), review)
+			require.NoError(t, err)
+
+			clickApprove(t, srv, "U2", receipt.ID, receipt.TS)
+			waitFor(t, "the click's tool call is in flight", func() bool { return len(tools.recorded()) == 1 })
+
+			_, err = a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "Merged outside the manager by dave.", Outcome: "Merged outside the manager by dave"})
+			require.NoError(t, err)
+			require.Empty(t, fake.pathCalls("chat.update"), "the click in flight settles the message")
+
+			close(tools.block)
+			waitFor(t, "the message takes one line", func() bool {
+				for _, u := range fake.pathCalls("chat.update") {
+					if u.params["ts"] == receipt.TS && len(sectionTexts(blocksOf(u))) == 1 && sectionTexts(blocksOf(u))[0] == tc.line {
+						return true
+					}
+				}
+				return false
+			})
+			for _, u := range fake.pathCalls("chat.update") {
+				if u.params["ts"] == receipt.TS {
+					require.Empty(t, actionIDs(blocksOf(u)), "the buttons never come back")
+				}
+			}
+		})
+	}
+}
+
+// A store that cannot record the close fails the request, so the manager
+// learns the review is still open; nothing is posted.
+func TestTeamReview_CloseFailsWhenTheStoreDoes(t *testing.T) {
+	mem := memory.New()
+	t.Cleanup(func() { _ = mem.Close() })
+	fail := &failingReviews{ReviewStore: mem}
+	a, _, fake := teamReviewHarness(t, &recordingTools{}, withReviews(fail))
+	receipt, err := a.PostTeamReview(context.Background(), actionReview())
+	require.NoError(t, err)
+	posts := len(fake.pathCalls("chat.postMessage"))
+
+	fail.failUpdate = true
+	_, err = a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "Merged outside the manager by dave.", Outcome: "Merged outside the manager by dave"})
+	require.ErrorIs(t, err, errStoreDown)
+	require.Len(t, fake.pathCalls("chat.postMessage"), posts)
+	require.Empty(t, fake.pathCalls("chat.update"))
+}
+
+// closingOnStatus is a review store that closes the review through a result
+// right after the first status line is recorded, before the status rewrite
+// reaches Slack.
+type closingOnStatus struct {
+	store.ReviewStore
+	once  sync.Once
+	close func()
+}
+
+func (c *closingOnStatus) UpdateReview(ctx context.Context, id string, mutate func(r *store.Review) bool) (bool, error) {
+	found, err := c.ReviewStore.UpdateReview(ctx, id, mutate)
+	if rv, ok, _ := c.GetReview(ctx, id); ok && rv.Status != "" && !rv.Done {
+		c.once.Do(c.close)
+	}
+	return found, err
+}
+
+// A status rewrite overtaken by a close does not bring the buttons back.
+func TestTeamReview_StatusRewriteDoesNotReopenAClosedReview(t *testing.T) {
+	mem := memory.New()
+	t.Cleanup(func() { _ = mem.Close() })
+	hooked := &closingOnStatus{ReviewStore: mem}
+	tools := &recordingTools{}
+	a, srv, fake := teamReviewHarness(t, tools, withReviews(hooked))
+	review := actionReview()
+	review.Summary = "enable *agent-platform*"
+	receipt, err := a.PostTeamReview(context.Background(), review)
+	require.NoError(t, err)
+	hooked.close = func() {
+		_, err := a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "Merged outside the manager by dave.", Outcome: "Merged outside the manager by dave"})
+		require.NoError(t, err)
+	}
+
+	clickApprove(t, srv, "U1", receipt.ID, receipt.TS) // the actor's own approval: a status line
+	waitFor(t, "the closed line is back on top", func() bool {
+		updates := fake.pathCalls("chat.update")
+		var mine []recordedCall
+		for _, u := range updates {
+			if u.params["ts"] == receipt.TS {
+				mine = append(mine, u)
+			}
+		}
+		return len(mine) >= 3 && len(actionIDs(blocksOf(mine[len(mine)-1]))) == 0 &&
+			sectionTexts(blocksOf(mine[len(mine)-1]))[0] == "*Merged outside the manager by dave* for team-bumblebee: enable *agent-platform*"
+	})
+	require.Empty(t, tools.recorded())
+}
+
+// A review somebody decided keeps the decision's line: a closing result only
+// adds to the thread.
+func TestTeamReview_ResultWithOutcomeLeavesADecidedReview(t *testing.T) {
+	tools := &recordingTools{results: []muster.Result{{Text: "approved"}}}
+	a, srv, fake := teamReviewHarness(t, tools)
+	receipt, err := a.PostTeamReview(context.Background(), actionReview())
+	require.NoError(t, err)
+	clickApprove(t, srv, "U2", receipt.ID, receipt.TS)
+	waitFor(t, "the review is decided", func() bool { return updatedWith(fake, receipt.TS, "Approved", "<@U2>") })
+	updates, posts := len(fake.pathCalls("chat.update")), len(fake.pathCalls("chat.postMessage"))
+
+	_, err = a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "Merged outside the manager by dave.", Outcome: "Merged outside the manager by dave"})
+	require.NoError(t, err)
+	require.Len(t, fake.pathCalls("chat.update"), updates, "the decided message is left alone")
+	require.Len(t, fake.pathCalls("chat.postMessage"), posts+1, "only the result is posted")
+}
+
+// A result without an outcome leaves the review open.
+func TestTeamReview_ResultWithoutOutcomeKeepsTheButtons(t *testing.T) {
+	a, _, fake := teamReviewHarness(t, &recordingTools{})
+	receipt, err := a.PostTeamReview(context.Background(), actionReview())
+	require.NoError(t, err)
+
+	_, err = a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "The pull requests are open."})
+	require.NoError(t, err)
+	require.Empty(t, fake.pathCalls("chat.update"))
 }
 
 // The link button and the inline link read what their URL points to (#289).

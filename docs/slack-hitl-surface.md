@@ -615,6 +615,11 @@ URL button for anything else, labelled by what it opens (*Open PR*, *Open run*, 
 - **The results come back into the thread.** The manager posts the action's outcome — merged,
   rolled out, probes green or the failing probe — through `POST /reviews/{id}/results`; each is a
   reply in the review message's thread, so one thread carries the whole action.
+- **A result can close a review nobody decided.** When the pull requests are merged or closed
+  outside the manager, the manager's result carries an `outcome` and the review is closed: the
+  buttons go, the message reads `*Merged outside the manager by sam* for team-bumblebee:
+  <summary>`, and the ask, pull requests and link go into the thread ahead of the result, as for
+  a decided review. A later click is told "This review is closed: <outcome>."
 - **The click calls the review's tool as that member.** The gateway calls the named muster tool
   (giantswarm-repo-manager's `approve_change`) with the clicking member's own token, so the
   manager acts under that person's GitHub grant and checks their membership of the named team

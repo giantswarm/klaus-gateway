@@ -68,6 +68,9 @@ type recordingTools struct {
 	results []muster.Result
 	err     error
 	calls   []toolCall
+	// block, when set, holds every answer until it is closed: a call in
+	// flight.
+	block chan struct{}
 }
 
 func (r *recordingTools) CallTool(_ context.Context, bearer, tool string, args map[string]any) (muster.Result, error) {
@@ -87,8 +90,14 @@ func (r *recordingTools) Decline(_ context.Context, bearer string, elicitation *
 
 func (r *recordingTools) answer(call toolCall) (muster.Result, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.calls = append(r.calls, call)
+	block := r.block
+	r.mu.Unlock()
+	if block != nil {
+		<-block
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.err != nil {
 		return muster.Result{}, r.err
 	}
