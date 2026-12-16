@@ -9,22 +9,27 @@ import (
 	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/stretchr/testify/require"
 
+	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store/memory"
 	"github.com/giantswarm/klaus-gateway/pkg/routing/store/storetest"
 )
 
+// usageTask is a completed task whose stored usage total is the sum of
+// counts, each an input and an output count; without counts it records none.
 func usageTask(id string, at time.Time, counts ...[2]int) *a2apkg.Task {
 	task := &a2apkg.Task{ID: a2apkg.TaskID(id), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted, Timestamp: &at}}
-	for i, count := range counts {
-		task.Artifacts = append(task.Artifacts, &a2apkg.Artifact{
-			ID: a2apkg.ArtifactID(id + "-" + string(rune('a'+i))),
-			Metadata: map[string]any{"kagent.dev/a2a/usage": map[string]any{
-				"promptTokenCount": float64(count[0]), "candidatesTokenCount": float64(count[1]), "totalTokenCount": float64(count[0] + count[1]),
-			}},
-		})
+	if len(counts) == 0 {
+		return task
 	}
+	var input, output int
+	for _, count := range counts {
+		input, output = input+count[0], output+count[1]
+	}
+	task.Metadata = map[string]any{pkga2a.UsageExtensionURI: map[string]any{
+		"inputTokens": float64(input), "outputTokens": float64(output), "totalTokens": float64(input + output),
+	}}
 	return task
 }
 
@@ -38,7 +43,7 @@ func usageFacade(t *testing.T, entry store.Entry, agent *fakeAgent) (*channels.F
 	return &channels.Facade{Agent: agent, Routes: routes}, msg
 }
 
-// The Session's usage is summed from every listed task's artifacts, across
+// The Session's usage is summed from every listed task's stored total, across
 // pages, as the caller; the last task is the most recently updated one.
 func TestSessionUsage_SumsTheSessionTasks(t *testing.T) {
 	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
@@ -61,7 +66,7 @@ func TestSessionUsage_SumsTheSessionTasks(t *testing.T) {
 	require.Len(t, agent.listed, 2)
 	first := agent.listed[0]
 	require.Equal(t, "session-1", first.ContextID)
-	require.True(t, first.IncludeArtifacts)
+	require.False(t, first.IncludeArtifacts, "the usage is on the task, not its artifacts")
 	require.Equal(t, 0, *first.HistoryLength)
 	require.Equal(t, "1", agent.listed[1].PageToken)
 	require.Equal(t, []string{"fixture-person-token", "fixture-person-token"}, agent.listedAs)

@@ -2,9 +2,9 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.2
 // - protoc             (unknown)
-// source: kagent/api/v1alpha1/models.proto
+// source: kagent/api/v1/models.proto
 
-package apiv1alpha1
+package apiv1
 
 import (
 	context "context"
@@ -20,15 +20,15 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ModelService_ListModelConfigs_FullMethodName            = "/kagent.api.v1alpha1.ModelService/ListModelConfigs"
-	ModelService_GetModelConfig_FullMethodName              = "/kagent.api.v1alpha1.ModelService/GetModelConfig"
-	ModelService_CreateModelConfig_FullMethodName           = "/kagent.api.v1alpha1.ModelService/CreateModelConfig"
-	ModelService_UpdateModelConfig_FullMethodName           = "/kagent.api.v1alpha1.ModelService/UpdateModelConfig"
-	ModelService_DeleteModelConfig_FullMethodName           = "/kagent.api.v1alpha1.ModelService/DeleteModelConfig"
-	ModelService_ListSupportedModelProviders_FullMethodName = "/kagent.api.v1alpha1.ModelService/ListSupportedModelProviders"
-	ModelService_ListConfiguredProviders_FullMethodName     = "/kagent.api.v1alpha1.ModelService/ListConfiguredProviders"
-	ModelService_ListProviderModels_FullMethodName          = "/kagent.api.v1alpha1.ModelService/ListProviderModels"
-	ModelService_ListSupportedModels_FullMethodName         = "/kagent.api.v1alpha1.ModelService/ListSupportedModels"
+	ModelService_ListModelConfigs_FullMethodName            = "/kagent.api.v1.ModelService/ListModelConfigs"
+	ModelService_GetModelConfig_FullMethodName              = "/kagent.api.v1.ModelService/GetModelConfig"
+	ModelService_CreateModelConfig_FullMethodName           = "/kagent.api.v1.ModelService/CreateModelConfig"
+	ModelService_UpdateModelConfig_FullMethodName           = "/kagent.api.v1.ModelService/UpdateModelConfig"
+	ModelService_DeleteModelConfig_FullMethodName           = "/kagent.api.v1.ModelService/DeleteModelConfig"
+	ModelService_ListSupportedModelProviders_FullMethodName = "/kagent.api.v1.ModelService/ListSupportedModelProviders"
+	ModelService_ListConfiguredProviders_FullMethodName     = "/kagent.api.v1.ModelService/ListConfiguredProviders"
+	ModelService_ListProviderModels_FullMethodName          = "/kagent.api.v1.ModelService/ListProviderModels"
+	ModelService_ListSupportedModels_FullMethodName         = "/kagent.api.v1.ModelService/ListSupportedModels"
 )
 
 // ModelServiceClient is the client API for ModelService service.
@@ -381,7 +381,7 @@ func _ModelService_ListSupportedModels_Handler(srv interface{}, ctx context.Cont
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var ModelService_ServiceDesc = grpc.ServiceDesc{
-	ServiceName: "kagent.api.v1alpha1.ModelService",
+	ServiceName: "kagent.api.v1.ModelService",
 	HandlerType: (*ModelServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
@@ -422,5 +422,5 @@ var ModelService_ServiceDesc = grpc.ServiceDesc{
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
-	Metadata: "kagent/api/v1alpha1/models.proto",
+	Metadata: "kagent/api/v1/models.proto",
 }

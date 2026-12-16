@@ -13,7 +13,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/giantswarm/klaus-gateway/pkg/agentmanager"
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/muster/mustertest"
 )
@@ -57,8 +57,8 @@ func (f *fakeKagent) startSession(call mustertest.Call) mustertest.Answer {
 		return mustertest.Answer{IsError: true, Text: "invalid_request: invalid request: sessionName is longer than 200 characters"}
 	}
 	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", call.Bearer))
-	resp, err := f.CreateSession(ctx, &apiv1alpha1.CreateSessionRequest{
-		Agent:     &apiv1alpha1.ResourceReference{Namespace: namespace, Name: name},
+	resp, err := f.CreateSession(ctx, &apiv1.CreateSessionRequest{
+		Agent:     &apiv1.ResourceReference{Namespace: namespace, Name: name},
 		RequestId: str("requestId"),
 		Name:      str("sessionName"),
 	})
@@ -79,7 +79,7 @@ func (f *fakeKagent) startSession(call mustertest.Call) mustertest.Answer {
 	if f.bindRefusal != "" {
 		// agent-manager's abandonSession after bindingError
 		// (internal/agents/sessions.go).
-		if _, err := f.DeleteSession(ctx, &apiv1alpha1.DeleteSessionRequest{SessionId: resp.GetSession().GetId()}); err != nil {
+		if _, err := f.DeleteSession(ctx, &apiv1.DeleteSessionRequest{SessionId: resp.GetSession().GetId()}); err != nil {
 			return mustertest.Answer{IsError: true, Text: "backend_error: " + err.Error()}
 		}
 		return mustertest.Answer{IsError: true, Text: fmt.Sprintf(f.bindRefusal, resp.GetSession().GetId())}

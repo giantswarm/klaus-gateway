@@ -1721,18 +1721,17 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	// spends a Slack call on it.
 	a.attachCatchUp(ctx, &msg, slackChannel, slackUser, mutedAt)
 
+	// A reply whose Session the controller no longer has starts fresh: the
+	// turn that clears the binding tells the thread, once across the
+	// processes sharing the store. A conversation-opening message has no
+	// earlier Session (on the assistant pane it arrives as a thread reply, so
+	// opener decides, not root equality), and a reply that resumes a paused
+	// task is using its Session.
+	if !opener && task == nil {
+		threadID := msg.ThreadID
+		msg.StartingFresh = func() { a.postStartingFreshNotice(ctx, slackChannel, threadID) }
+	}
 	return a.runTurn(ctx, msg, slackChannel, msg.MessageID, initiator, task, agentSource, turnHooks{
-		onIdentityResolved: func(msg channels.InboundMessage) {
-			// A reply whose Session the controller no longer has starts
-			// fresh: the turn that clears the binding tells the thread, once
-			// across the processes sharing the store. A conversation-opening
-			// message has no earlier Session (on the assistant pane it arrives
-			// as a thread reply, so opener decides, not root equality), and a
-			// reply that resumes a paused task is using its Session.
-			if !opener && task == nil && a.gw.ReconcileBinding(ctx, msg) == channels.BindingCleared {
-				a.postStartingFreshNotice(ctx, slackChannel, msg.ThreadID)
-			}
-		},
 		onFailure: func(err error) { a.postDispatchFailureNote(ctx, slackChannel, msg.ThreadID, msg.Attachments, err) },
 	})
 }

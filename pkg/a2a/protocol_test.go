@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 )
 
 func TestClientNativeSendPreservesConfigurationAndMetadata(t *testing.T) {
@@ -43,18 +43,18 @@ func TestClientNativeSendPreservesConfigurationAndMetadata(t *testing.T) {
 	}
 }
 
-func TestClientNativeSendResumesSuspendedSession(t *testing.T) {
+func TestClientNativeSendRefusalIsSentOnce(t *testing.T) {
 	fake := readyFake(t)
-	fake.sessions[sessionID].State = apiv1alpha1.RuntimeState_RUNTIME_STATE_SUSPENDED
+	fake.sessions[sessionID].State = apiv1.RuntimeState_RUNTIME_STATE_FAILED
 	client := fake.serve(t, pkga2a.Config{})
-	_, err := client.SendMessage(asUser(t.Context(), userToken), sessionID, a2a.NewMessage(a2a.MessageRoleUser), &a2a.SendMessageConfig{ReturnImmediately: true})
-	require.NoError(t, err)
-	require.Equal(t, []string{sessionID}, fake.resumed)
-	require.Equal(t, 2, fake.callCount("SendMessage"))
-	fake.sessions[sessionID].State = apiv1alpha1.RuntimeState_RUNTIME_STATE_FAILED
-	_, err = client.SendMessage(asUser(t.Context(), userToken), sessionID, a2a.NewMessage(a2a.MessageRoleUser), nil)
+	_, err := client.SendMessage(asUser(t.Context(), userToken), sessionID, a2a.NewMessage(a2a.MessageRoleUser), nil)
 	require.ErrorIs(t, err, a2a.ErrUnsupportedOperation)
-	require.Len(t, fake.resumed, 1)
+	require.Equal(t, 1, fake.callCount("SendMessage"))
+
+	fake.sessions[sessionID].State = apiv1.RuntimeState_RUNTIME_STATE_READY
+	fake.busy = true
+	_, err = client.SendMessage(asUser(t.Context(), userToken), sessionID, a2a.NewMessage(a2a.MessageRoleUser), nil)
+	require.ErrorIs(t, err, pkga2a.ErrSessionBusy)
 }
 
 func TestClientStreamAndGetForwardHistoryLimit(t *testing.T) {

@@ -11,12 +11,12 @@ sees; nothing there depends on the carrier.
 | Concern | Carrier |
 |---|---|
 | Turns | A2A v1 over gRPC (`lf.a2a.v1.A2AService`: `SendStreamingMessage`, `GetTask`, `SubscribeToTask`, `CancelTask`) through the `a2a-go/v2` client on its gRPC transport |
-| Token usage (`usage`) | A2A `ListTasks` with the Session as `contextId` and `includeArtifacts`, as the caller: the usage the tasks' artifacts record |
-| Agent roster | `kagent.api.v1alpha1.AgentService/ListAgents`, with `AgentTemplateService/ListAgentTemplates` for what an Agent takes from the template it references |
-| Harness runtime (who may instruct an agent) | `kagent.api.v1alpha1.HarnessService/ListHarnesses`, on a turn by anyone but the Session's creator |
+| Token usage (`usage`) | A2A `ListTasks` with the Session as `contextId`, as the caller: the task-lifetime total each task records under kagent's usage extension (`https://kagent.dev/extensions/usage/v1`) |
+| Agent roster | `kagent.api.v1.AgentService/ListAgents`, with `AgentTemplateService/ListAgentTemplates` for what an Agent takes from the template it references; both are paged, and the gateway reads every page |
+| Who may instruct an agent | the controller: `CreateSessionShare` refuses a Session whose Harness is not `kagent` (`FailedPrecondition`), and the gateway relays its reason |
 | Starting a conversation | agent-manager's `start_session` MCP tool, called through muster as the person (see below); the gateway never calls `CreateSession` itself |
-| Conversations | `kagent.api.v1alpha1.SessionService` (`GetSession`, `ResumeSession`, `DeleteSession`, `CreateSessionShare`, `RevokeSessionShare`) |
-| Model line (`usage`) | `kagent.api.v1alpha1.ModelService/GetModelConfig` |
+| Conversations | `kagent.api.v1.SessionService` (`GetSession`, `DeleteSession`, `CreateSessionShare`, `RevokeSessionShare`) |
+| Model line (`usage`) | `kagent.api.v1.ModelService/GetModelConfig` |
 
 All of it goes to one gRPC target, `a2a.url`, reached through the platform's agentgateway:
 `grpc://host:port` for plaintext h2c (the in-cluster agentgateway Service, e.g.
@@ -266,16 +266,28 @@ thread to exactly one session:
    task id of a fresh turn; a `GetTask`, `CancelTask` or `SubscribeToTask` names the task and
    the tenant, and the controller finds the session from the task.
 
-The controller runs one task per session at a time. A turn it refuses because a task is still
-active surfaces to the channel as the "still working" notice. A session the controller reports
-`SUSPENDED` accepts no task: the gateway resumes it (`ResumeSession`, waited to READY) and
-sends the message again, once.
+The controller runs one task per session at a time. A send it refuses because a turn is still
+open carries the ErrorInfo metadata reason `KAGENT_TURN_ACTIVE`, and surfaces to the channel as
+the "still working" notice; the gateway goes by that reason, never by the refusal's text. Any
+other refusal of the send is the turn's failure, sent once. An idle Session stays `READY`: the
+controller suspends its runtime underneath it, and the next send resumes it, so the gateway
+never resumes a Session. A Session whose runtime crashed is recovered by the controller on the
+next send when the installation turns on kagent's `config.sessions.automaticRecovery`; one that
+reads `FAILED` is the end of that conversation for the gateway.
 
-**"Starting fresh" and resets.** Before each reply that continues a conversation the gateway
-reconciles the thread's binding (`ReconcileBinding`): a binding whose session the controller no
-longer has (`GetSession` → not found, or a Session in `DELETING`) is cleared, and the reply whose write cleared it gets the
-channel's starting-fresh notice. The clear is the row's compare-and-set, so one reply clears a
-lost session's binding across the processes sharing the store. A reply in a thread with no
+**"Starting fresh" and resets.** The controller answers a new task's send into a conversation
+it no longer has with A2A `TaskNotFound`, which also covers a Session the caller cannot see and
+an Agent that is gone. On that answer the gateway asks for the Session it sent to
+(`GetSession`, under the Session creator's token or the thread's share): when the controller no
+longer has it (not found, or a Session in `DELETING`) the binding is cleared, and the message is
+sent once more, on a fresh Session; the reply whose write cleared the binding gets the
+channel's starting-fresh notice first. The clear is the row's compare-and-set, so one reply
+clears a lost session's binding across the processes sharing the store; a reply that finds the
+thread already bound elsewhere goes on that binding without the notice. A `TaskNotFound` for a
+Session the controller still has, or one the gateway cannot ask about, is the turn's failure,
+and the binding stays. The answer to a paused task is never sent on a fresh Session. The
+controller itself recovers a send it accepted whose runtime stream ended (it returns the
+task's waiting or terminal state, or fails the turn), so the gateway adds nothing there. A reply in a thread with no
 binding, such as a thread from before the cut-over to Sessions, starts a new session without
 the notice. The corrupt-session recovery (`ResetSession`, which also calls `DeleteSession`)
 clears the binding too, with its own notice. Both clear only the row's binding fields (`agent_instance_id`, `task_id`,
@@ -298,7 +310,7 @@ the Session of a start it refuses after kagent created it (muster refused to bin
 to the person, the controller mounted no toolchains), a gateway before the record reset the
 thread's Session or found it deleted (`UPGRADE.md`), the store dropped the thread's row with
 its record (twice the thread's lifetime), or the Session was deleted on another surface while
-no reply reconciled the binding. The thread's next start then goes out under that Session's request
+no reply found it gone. The thread's next start then goes out under that Session's request
 id, and agent-manager refuses it (`conflict: requestId … belongs to a session that no longer
 exists`; kagent's `request_id belongs to a deleted Session` through an agent-manager older
 than 4.1.0). The gateway records that request id as spent too and starts once more under the
@@ -321,7 +333,8 @@ A tool bound with `requireApproval: true` (and the agent's built-in `ask_user` q
 pauses the task at `input-required`. The pause only carries a decidable request when the
 client asked for kagent's HITL extension, so the gateway requests
 `https://kagent.dev/extensions/hitl/v1` on every A2A call of a channel (the `A2A-Extensions`
-service parameter, gRPC metadata `a2a-extensions`). A call of the A2A server requests the
+service parameter, gRPC metadata `a2a-extensions`), beside the usage extension
+`https://kagent.dev/extensions/usage/v1` it reads. A call of the A2A server requests the
 extensions its client requests instead ([a2a-server.md](a2a-server.md), "Extensions"). The paused task's status message then carries a
 typed payload under the extension URI in its metadata:
 
@@ -425,7 +438,7 @@ Acknowledgment does not change A2A task state. The [glossary](../GLOSSARY.md) de
 | `a2a.fallbackIconUrlTemplate` | `--a2a-fallback-icon-url-template` | Icon when neither the Agent nor its template has an icon annotation; `{agent}` = technical name |
 
 Requirements: a kagent API v2 controller serving `api.kagent.dev/v1alpha3` Agents (the
-`lf.a2a.v1` and `kagent.api.v1alpha1` gRPC services on one port; the generated stubs' pin is in
+`lf.a2a.v1` and `kagent.api.v1` gRPC services on one port; the generated stubs' pin is in
 `pkg/kagent/gen/README.md`) behind a gRPC-capable route that matches `A2AService`,
 `AgentService`, `AgentTemplateService`, `SessionService` and `ModelService`, validates the
 person's token and preserves the `authorization` and `x-share-token` metadata. Conversations

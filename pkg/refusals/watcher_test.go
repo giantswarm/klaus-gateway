@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/klaus-gateway/pkg/channels"
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 	"github.com/giantswarm/klaus-gateway/pkg/refusals"
 )
 
@@ -206,16 +206,16 @@ agentgateway_requests_total{status="403"} 99
 // is deleted before the watcher's read. Its tombstone still names the Agent,
 // so both refusals count into one notice.
 func TestWatcher_SessionDeletedBeforeTheReadStillCountsIntoTheNotice(t *testing.T) {
-	controller := &fakeController{sessions: map[string]*apiv1alpha1.Session{
+	controller := &fakeController{sessions: map[string]*apiv1.Session{
 		"gone": {
 			Id:    "gone",
-			State: apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETED,
-			Agent: &apiv1alpha1.ResourceReference{Namespace: "org-otter", Name: "otter-coder"},
+			State: apiv1.RuntimeState_RUNTIME_STATE_DELETED,
+			Agent: &apiv1.AgentProvenance{Ref: &apiv1.ResourceReference{Namespace: "org-otter", Name: "otter-coder"}},
 		},
 		"kept": {
 			Id:    "kept",
-			State: apiv1alpha1.RuntimeState_RUNTIME_STATE_READY,
-			Agent: &apiv1alpha1.ResourceReference{Namespace: "org-otter", Name: "otter-coder"},
+			State: apiv1.RuntimeState_RUNTIME_STATE_READY,
+			Agent: &apiv1.AgentProvenance{Ref: &apiv1.ResourceReference{Namespace: "org-otter", Name: "otter-coder"}},
 		},
 	}}
 	src := &fakeSource{series: []refusals.Series{

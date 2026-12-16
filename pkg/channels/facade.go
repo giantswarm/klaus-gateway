@@ -101,73 +101,97 @@ func (f *Facade) clock() time.Time {
 	return time.Now()
 }
 
-// ReconcileBinding compares msg's thread's binding with the controller and
-// clears it when the controller no longer has its Session: the thread keeps
-// its agent, its initiator and its grants, and its next turn starts a fresh
-// Session under a new request id (clearBinding). The clear is the row's
+// bindingResult is what clearGoneBinding found of a thread's binding to a
+// Session.
+type bindingResult int
+
+const (
+	// bindingUnverified: the controller could not be asked or did not answer,
+	// or the caller cannot see the Session; the binding is left as it was.
+	bindingUnverified bindingResult = iota
+	// bindingConfirmed: the controller still has the bound Session, in any
+	// state but DELETING.
+	bindingConfirmed
+	// bindingCleared: the controller no longer has the bound Session, and this
+	// call cleared the binding.
+	bindingCleared
+	// bindingAbsent: the thread is no longer bound to the Session: another
+	// call cleared the binding first, or bound the thread to another Session.
+	bindingAbsent
+)
+
+func (r bindingResult) String() string {
+	switch r {
+	case bindingConfirmed:
+		return "confirmed"
+	case bindingCleared:
+		return "cleared"
+	case bindingAbsent:
+		return "absent"
+	default:
+		return "unverified"
+	}
+}
+
+// clearGoneBinding asks the controller for sessionID, the Session msg's
+// thread was bound to when the turn was sent, and clears the binding when the
+// controller no longer has it: the thread keeps its
+// agent, its initiator and its grants, and its next start gets a fresh Session
+// under a new request id (clearBinding). The clear is the row's
 // compare-and-set, so of the callers that find the same Session gone, on any
-// process sharing the store, one gets BindingCleared and the others
-// BindingAbsent. A collaborator's turn that holds neither the Session
+// process sharing the store, one gets bindingCleared and the others
+// bindingAbsent. A collaborator's turn that holds neither the Session
 // creator's token nor a usable share cannot see the Session, so its binding
-// stays unverified rather than cleared. The lookup is bounded by a short
-// timeout: it sits before the turn, so a slow controller must not stall the
-// reply.
-func (f *Facade) ReconcileBinding(ctx context.Context, msg InboundMessage) BindingResult {
-	result := f.reconcileBinding(ctx, msg)
+// stays unverified rather than cleared.
+func (f *Facade) clearGoneBinding(ctx context.Context, msg InboundMessage, sessionID string) bindingResult {
+	result := f.checkBinding(ctx, msg, sessionID)
 	level := slog.LevelDebug
-	if result == BindingCleared {
+	if result == bindingCleared {
 		level = slog.LevelInfo
 	}
 	slog.Log(ctx, level, "channels: thread's Session binding reconciled", "record", "binding_reconciled",
-		"channel", msg.Channel, "channel_id", msg.ChannelID, "thread", msg.ThreadID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "result", result)
+		"channel", msg.Channel, "channel_id", msg.ChannelID, "thread", msg.ThreadID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "session", sessionID, "result", result)
 	return result
 }
 
-func (f *Facade) reconcileBinding(ctx context.Context, msg InboundMessage) BindingResult {
-	if f == nil || f.Agent == nil || f.Routes == nil {
-		return BindingUnverified
-	}
+func (f *Facade) checkBinding(ctx context.Context, msg InboundMessage, sessionID string) bindingResult {
 	ctx = withOwnerAuth(ctx, msg)
 	ctx, cancel := context.WithTimeout(ctx, sessionCheckTimeout)
 	defer cancel()
 	key := threadKey(msg.Channel, msg.ChannelID, msg.ThreadID)
 	entry, ok, err := f.Routes.Get(ctx, key)
 	if err != nil {
-		return BindingUnverified
+		return bindingUnverified
 	}
 	entry, ok = f.liveEntry(entry, ok)
-	if !ok || entry.AgentInstanceID == "" {
-		return BindingAbsent
+	if !ok || entry.AgentInstanceID != sessionID {
+		return bindingAbsent
 	}
 	ctx, ok = f.withSessionAuth(ctx, msg, entry)
 	if !ok {
-		return BindingUnverified
+		return bindingUnverified
 	}
-	if _, err := f.Agent.GetSession(ctx, entry.AgentInstanceID); err != nil {
+	if _, err := f.Agent.GetSession(ctx, sessionID); err != nil {
 		if !pkga2a.IsNotFound(err) {
-			return BindingUnverified
+			return bindingUnverified
 		}
-		var result BindingResult
-		clearSession := clearBinding(key, entry.AgentInstanceID)
+		var result bindingResult
+		clearSession := clearBinding(key, sessionID)
 		if err := f.Routes.Update(ctx, key, func(e *store.Entry, found bool) bool {
-			switch {
-			case !found || e.AgentInstanceID == "":
-				result = BindingAbsent
-			case e.AgentInstanceID != entry.AgentInstanceID:
-				result = BindingUnverified
-			default:
-				result = BindingCleared
+			result = bindingAbsent
+			if found && e.AgentInstanceID == sessionID {
+				result = bindingCleared
 			}
 			return clearSession(e, found)
 		}); err != nil {
-			return BindingUnverified
+			return bindingUnverified
 		}
 		return result
 	}
-	return BindingConfirmed
+	return bindingConfirmed
 }
 
-// sessionCheckTimeout bounds the controller lookup of ReconcileBinding and
+// sessionCheckTimeout bounds the controller lookup of clearGoneBinding and
 // ResetSession, which run on the turn's critical path.
 const sessionCheckTimeout = 3 * time.Second
 
@@ -576,25 +600,55 @@ const bindingWriteTimeout = 5 * time.Second
 // unavailable agent, a session still working on a previous message, a
 // resume that names no paused prompt) is returned synchronously so channels
 // can render it; the stream's own failures arrive as error deltas.
+//
+// The controller answers a new task's send into a conversation it no longer
+// has with TaskNotFound, which also covers a Session the caller cannot see and
+// a missing Agent. GetSession tells them apart: when the Session is gone, the
+// binding is cleared (clearGoneBinding) and the message is sent once more, on a
+// fresh Session. The turn whose write cleared the binding runs
+// msg.StartingFresh first; a turn that finds the thread bound elsewhere
+// already goes on that binding without it.
 func (f *Facade) sendViaA2A(ctx context.Context, msg InboundMessage) (<-chan OutboundDelta, error) {
+	sessionID, deltas, err := f.sendOnSession(ctx, msg)
+	if msg.TaskID != "" || sessionID == "" || !errors.Is(err, a2apkg.ErrTaskNotFound) || ctx.Err() != nil {
+		return deltas, err
+	}
+	switch f.clearGoneBinding(ctx, msg, sessionID) {
+	case bindingCleared:
+		if msg.StartingFresh != nil {
+			msg.StartingFresh()
+		}
+	case bindingAbsent:
+	default:
+		return nil, err
+	}
+	_, deltas, err = f.sendOnSession(ctx, msg)
+	return deltas, err
+}
+
+// sendOnSession is one send of sendViaA2A on the Session the thread is bound
+// to, started when it has none. It returns that Session's id once the send
+// reached it, "" when the turn ended before.
+func (f *Facade) sendOnSession(ctx context.Context, msg InboundMessage) (string, <-chan OutboundDelta, error) {
 	ctx = withCallerAuth(ctx, msg)
 
 	sessionID, err := f.sessionFor(withOwnerAuth(ctx, msg), msg)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	ctx, err = f.withShare(ctx, msg, sessionID)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	message, err := f.outboundMessage(ctx, msg)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	// The task id is learned from the first event, also on a HITL resume: the
 	// paused task's record was dropped with the prompt, so the resumed segment
 	// is recorded afresh.
-	return f.streamTask(ctx, threadKey(msg.Channel, msg.ChannelID, msg.ThreadID), sessionID, "", msg.Recovery, msg.UpdateTaskRecord, f.Agent.Stream(ctx, sessionID, message))
+	deltas, err := f.streamTask(ctx, threadKey(msg.Channel, msg.ChannelID, msg.ThreadID), sessionID, "", msg.Recovery, msg.UpdateTaskRecord, f.Agent.Stream(ctx, sessionID, message))
+	return sessionID, deltas, err
 }
 
 // RecoversDeliveryAfterRestart reports whether delivery can survive process exit.
@@ -1050,7 +1104,7 @@ func (f *Facade) emitFinal(ctx context.Context, out chan<- OutboundDelta, mapper
 		if text.Len() > 0 && !f.emit(ctx, out, OutboundDelta{TaskID: string(taskID), Content: text.String()}) {
 			return false, nil
 		}
-		for _, delta := range mapper.taskUsageDeltas(task) {
+		for _, delta := range mapper.usageDeltas(task.Metadata) {
 			delta.TaskID = string(taskID)
 			if !f.emit(ctx, out, delta) {
 				return false, nil
@@ -1212,11 +1266,12 @@ func withCallerAuth(ctx context.Context, msg InboundMessage) context.Context {
 // eventMapper converts a task's A2A streaming events to OutboundDeltas. It
 // keeps the per-stream state the conversion needs: the text each artifact has
 // delivered so far, so an artifact update renders as what it adds, and the
-// artifacts whose usage the stream delivered, so a whole task does not count
-// it again.
+// task's usage total last seen, so a later total delivers only what it adds.
 type eventMapper struct {
 	artifacts artifactText
-	counted   map[a2apkg.ArtifactID]bool
+	// usage is the task-lifetime usage the stream last saw; nil before the
+	// first.
+	usage *TokenUsage
 	// joined marks a stream joined midway (a resubscription). Its artifact text
 	// is a tail with a gap in front, so it is neither rendered nor tracked: the
 	// tracker keeps what the channel received, which the answer read back at
@@ -1225,7 +1280,7 @@ type eventMapper struct {
 }
 
 func newEventMapper() *eventMapper {
-	return &eventMapper{artifacts: newArtifactText(), counted: map[a2apkg.ArtifactID]bool{}}
+	return &eventMapper{artifacts: newArtifactText()}
 }
 
 // deltas converts a single A2A streaming event to zero or more OutboundDeltas.
@@ -1234,9 +1289,10 @@ func newEventMapper() *eventMapper {
 // rejected, canceled) map to an error delta so channels surface them rather
 // than silently closing.
 //
-// kagent (1.2.2 and later) attaches each LLM call's token usage to the
-// metadata of an artifact update's artifact, once per call, so consumers sum
-// the usage-only deltas over the turn. Tool activity rides on
+// kagent's usage extension carries the task-lifetime token usage on the status
+// update that ends an execution and on the stored task; each usage-only delta
+// is what a total adds to the last one the stream saw, so consumers sum them
+// over the turn. Tool activity rides on
 // function_call/function_response DataParts. A paused task's prompt rides on
 // the input-required status message as the HITL extension payload.
 func (m *eventMapper) deltas(event a2apkg.Event) []OutboundDelta {
@@ -1249,19 +1305,14 @@ func (m *eventMapper) deltas(event a2apkg.Event) []OutboundDelta {
 		if !m.joined {
 			deltas = textDeltaOf(m.artifacts.delta(ev))
 		}
-		deltas = append(deltas, toolActivityDeltas(ev.Artifact.Parts)...)
-		if usage := parseTokenUsage(ev.Artifact.Metadata); usage != nil {
-			m.counted[ev.Artifact.ID] = true
-			deltas = append(deltas, OutboundDelta{Usage: usage})
-		}
-		return deltas
+		return append(deltas, toolActivityDeltas(ev.Artifact.Parts)...)
 	case *a2apkg.TaskStatusUpdateEvent:
-		return mapTaskStatus(ev.TaskID, ev.Status, func() []OutboundDelta {
+		return append(m.usageDeltas(ev.Metadata), mapTaskStatus(ev.TaskID, ev.Status, func() []OutboundDelta {
 			// Interim working event: surface the narration the agent wrote for the
 			// tool calls the same message carries, and the tool activity itself.
 			parts := messageParts(ev.Status.Message)
 			return append(narrationDeltas(parts), toolActivityDeltas(parts)...)
-		})
+		})...)
 	case *a2apkg.Task:
 		// A whole task arrives as the first event of a stream (the submitted
 		// task the controller stored), as the reply to a message the controller
@@ -1271,12 +1322,20 @@ func (m *eventMapper) deltas(event a2apkg.Event) []OutboundDelta {
 		// completed task carries its whole answer, rendered ahead of the
 		// terminal delta so a result produced while no gateway was listening
 		// still reaches the thread.
+		// The stored task's usage total is what earlier executions of a task
+		// this stream continues consumed: the snapshot that starts a send's
+		// stream records it as the base the turn's own usage counts from. A
+		// joined stream counts from nothing: no stream of this turn delivered
+		// the usage before it.
 		if ev.Status.State == a2apkg.TaskStateSubmitted || ev.Status.State == a2apkg.TaskStateWorking {
+			if total, ok := usageOf(ev.Metadata); ok && m.usage == nil && !m.joined {
+				m.usage = &total
+			}
 			return nil
 		}
-		deltas := mapTaskStatus(ev.ID, ev.Status, func() []OutboundDelta { return nil })
+		deltas := append(m.usageDeltas(ev.Metadata), mapTaskStatus(ev.ID, ev.Status, func() []OutboundDelta { return nil })...)
 		if ev.Status.State == a2apkg.TaskStateCompleted {
-			deltas = append(append(m.taskResultDeltas(ev), m.taskUsageDeltas(ev)...), deltas...)
+			deltas = append(m.taskResultDeltas(ev), deltas...)
 		}
 		return deltas
 	case *a2apkg.Message:
@@ -1343,21 +1402,24 @@ func (m *eventMapper) taskResultDeltas(task *a2apkg.Task) []OutboundDelta {
 	return textDeltaOf(lastAgentText(task.History))
 }
 
-// taskUsageDeltas returns a usage-only delta for each of a completed task's
-// artifacts whose usage the stream did not deliver: the calls made while no
-// gateway was listening.
-func (m *eventMapper) taskUsageDeltas(task *a2apkg.Task) []OutboundDelta {
-	var deltas []OutboundDelta
-	for _, artifact := range task.Artifacts {
-		if artifact == nil || m.counted[artifact.ID] {
-			continue
-		}
-		if usage := parseTokenUsage(artifact.Metadata); usage != nil {
-			m.counted[artifact.ID] = true
-			deltas = append(deltas, OutboundDelta{Usage: usage})
-		}
+// usageDeltas records the task-lifetime usage md carries, if any, and returns
+// a usage-only delta of what it adds to the total the stream saw last.
+func (m *eventMapper) usageDeltas(md map[string]any) []OutboundDelta {
+	total, ok := usageOf(md)
+	if !ok {
+		return nil
 	}
-	return deltas
+	var added TokenUsage
+	if m.usage == nil {
+		added = total
+	} else {
+		added = total.since(*m.usage)
+	}
+	m.usage = &total
+	if added == (TokenUsage{}) {
+		return nil
+	}
+	return []OutboundDelta{{Usage: &added}}
 }
 
 // lastAgentText is the text of the last agent message in history.
