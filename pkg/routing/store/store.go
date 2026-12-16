@@ -322,6 +322,9 @@ type Review struct {
 	// Status is the line the team reads under the buttons: the latest attempt
 	// that did not decide the review. "" shows none.
 	Status string `json:"status,omitempty"`
+	// Closed is the outcome a manager's result closed the review with, nobody
+	// having decided it; Done is set with it.
+	Closed string `json:"closed,omitempty"`
 
 	// Decision is set on a decision — a question put to a person or a team
 	// through POST /decisions — and nil on a team review. A decision keeps the

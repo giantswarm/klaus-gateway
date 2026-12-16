@@ -71,6 +71,11 @@ type TeamNotice struct {
 type TeamReviewResult struct {
 	Text string `json:"text"`
 	Link string `json:"link,omitempty"`
+	// Outcome, when given, closes a review nobody decided because the result
+	// made it moot (its pull requests merged or closed outside the manager):
+	// the buttons go and the message is shortened to this outcome, plain text,
+	// and the review's summary. At most TeamOutcomeMax characters, one line.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // ToolInvocation names a muster tool and the arguments to call it with, verbatim.
@@ -108,12 +113,18 @@ type TeamReviewPoster interface {
 // first click.
 var slackChannelID = regexp.MustCompile(`^[CDG][A-Z0-9]{5,}$`)
 
+// oneLineBreaks are the characters that break a line in Slack.
+const oneLineBreaks = "\r\n\u2028\u2029"
+
 // TeamTextMax bounds the text of a review, notice or result; it becomes one
 // Slack section block, whose limit is 3000 characters.
 const TeamTextMax = 3000
 
 // TeamSummaryMax bounds a review's summary: one line in the channel.
 const TeamSummaryMax = 300
+
+// TeamOutcomeMax bounds the outcome a result closes a review with.
+const TeamOutcomeMax = 150
 
 // TeamPullRequestsMax bounds the pull requests of a review or notice; the list
 // is one section block, and 25 links fit its 3000 characters.
@@ -131,7 +142,7 @@ func (r TeamReview) Validate() error {
 		return errors.New("deny.tool is required when deny is given")
 	case utf8.RuneCountInString(r.Summary) > TeamSummaryMax:
 		return fmt.Errorf("summary is longer than %d characters", TeamSummaryMax)
-	case strings.ContainsAny(r.Summary, "\r\n\u2028\u2029"):
+	case strings.ContainsAny(r.Summary, oneLineBreaks):
 		return errors.New("summary must be one line")
 	case r.Actor != "" && strings.TrimSpace(r.Actor) == "":
 		return errors.New("actor must not be blank")
@@ -155,6 +166,12 @@ func (r TeamReviewResult) Validate() error {
 		return errors.New("text is required")
 	case len(r.Text) > TeamTextMax:
 		return fmt.Errorf("text exceeds %d characters", TeamTextMax)
+	case utf8.RuneCountInString(r.Outcome) > TeamOutcomeMax:
+		return fmt.Errorf("outcome is longer than %d characters", TeamOutcomeMax)
+	case strings.ContainsAny(r.Outcome, oneLineBreaks):
+		return errors.New("outcome must be one line")
+	case r.Outcome != "" && strings.TrimSpace(r.Outcome) == "":
+		return errors.New("outcome must not be blank")
 	}
 	return validateLink("link", r.Link)
 }

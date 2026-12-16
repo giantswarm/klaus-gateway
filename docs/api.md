@@ -215,6 +215,17 @@ carries the whole action. Post as many as the action has stages.
 - `text` — Slack mrkdwn, at most 3000 characters, rendered as written. Required.
 - `link` — an http(s) URL, rendered as a context line labelled by its kind (see `link` above).
   Optional.
+- `outcome` — closes a review nobody decided, when the result makes it moot: its pull requests
+  were merged or closed outside the manager. Plain text, at most 150 characters, one line.
+  Optional. The buttons go and the message is shortened like a decided one, to
+  `*<outcome>* for <team>: <summary>`; the ask, the pull requests and the link go into a reply in
+  its thread ahead of the result. A later click is told the review is closed and why. A review
+  already decided, closed, or with a click's decision in flight keeps its message, and the result
+  is only posted.
+
+```json
+{"text": "Merged outside the manager by sam: <https://github.com/giantswarm/a-configs/pull/12|giantswarm/a-configs#12>. *rowan* is rolling out.", "outcome": "Merged outside the manager by sam"}
+```
 
 `{id}` is the `id` `POST /reviews` returned. Response `201` with `id`, `channel` and the reply's
 `ts`; `404` for a review the gateway does not hold — unknown, or past its seven days (on

@@ -284,6 +284,83 @@ func TestTeamReview_ResultIsPostedIntoTheThread(t *testing.T) {
 	require.ErrorIs(t, err, channels.ErrReviewNotFound)
 }
 
+// A result that makes the review moot — its pull requests merged outside the
+// manager — closes it: one line in the channel, the ask in the thread ahead of
+// the result, and a late click is told why.
+func TestTeamReview_ResultWithOutcomeClosesTheReview(t *testing.T) {
+	tools := &recordingTools{}
+	a, srv, fake := teamReviewHarness(t, tools)
+	review := actionReview()
+	review.Summary = "*U1* asks to enable *agent-platform* on *a*, *b*"
+	receipt, err := a.PostTeamReview(context.Background(), review)
+	require.NoError(t, err)
+
+	result, err := a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{
+		Text: "Merged outside the manager by dave: " + actionPR1 + ". *a* is rolling out.", Outcome: "Merged outside the manager by dave.",
+	})
+	require.NoError(t, err)
+
+	updates := fake.pathCalls("chat.update")
+	var parent []map[string]any
+	for _, u := range updates {
+		if u.params["ts"] == receipt.TS {
+			parent = blocksOf(u)
+		}
+	}
+	require.Equal(t, []string{"*Merged outside the manager by dave* for team-bumblebee: *U1* asks to enable *agent-platform* on *a*, *b*"}, sectionTexts(parent))
+	require.Empty(t, actionIDs(parent), "the buttons are gone")
+
+	var thread []recordedCall
+	for _, p := range fake.pathCalls("chat.postMessage") {
+		if p.params["thread_ts"] == receipt.TS {
+			thread = append(thread, p)
+		}
+	}
+	require.Len(t, thread, 2, "the details, then the result")
+	require.Contains(t, shownText(thread[0]), "`agent-platform` on two installations")
+	require.Contains(t, shownText(thread[0]), "b-management-clusters#7", "the pull requests go into the thread")
+	require.Contains(t, shownText(thread[1]), "is rolling out")
+	require.Equal(t, result.TS, thread[1].ts)
+
+	clickApprove(t, srv, "U2", receipt.ID, receipt.TS)
+	waitFor(t, "a late click is told the review is closed", func() bool {
+		return ephemeralTo(fake, "U2", "This review is closed: Merged outside the manager by dave.")
+	})
+	require.Empty(t, tools.recorded(), "a closed review calls no tool")
+
+	_, err = a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "*a* is enabled.", Outcome: "Merged outside the manager by dave"})
+	require.NoError(t, err, "results keep coming into the thread of a closed review")
+	require.Len(t, fake.pathCalls("chat.update"), len(updates), "a closed review is not rewritten again")
+}
+
+// A review somebody decided keeps the decision's line: a closing result only
+// adds to the thread.
+func TestTeamReview_ResultWithOutcomeLeavesADecidedReview(t *testing.T) {
+	tools := &recordingTools{results: []muster.Result{{Text: "approved"}}}
+	a, srv, fake := teamReviewHarness(t, tools)
+	receipt, err := a.PostTeamReview(context.Background(), actionReview())
+	require.NoError(t, err)
+	clickApprove(t, srv, "U2", receipt.ID, receipt.TS)
+	waitFor(t, "the review is decided", func() bool { return updatedWith(fake, receipt.TS, "Approved", "<@U2>") })
+	updates, posts := len(fake.pathCalls("chat.update")), len(fake.pathCalls("chat.postMessage"))
+
+	_, err = a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "Merged outside the manager by dave.", Outcome: "Merged outside the manager by dave"})
+	require.NoError(t, err)
+	require.Len(t, fake.pathCalls("chat.update"), updates, "the decided message is left alone")
+	require.Len(t, fake.pathCalls("chat.postMessage"), posts+1, "only the result is posted")
+}
+
+// A result without an outcome leaves the review open.
+func TestTeamReview_ResultWithoutOutcomeKeepsTheButtons(t *testing.T) {
+	a, _, fake := teamReviewHarness(t, &recordingTools{})
+	receipt, err := a.PostTeamReview(context.Background(), actionReview())
+	require.NoError(t, err)
+
+	_, err = a.PostTeamReviewResult(context.Background(), receipt.ID, channels.TeamReviewResult{Text: "The pull requests are open."})
+	require.NoError(t, err)
+	require.Empty(t, fake.pathCalls("chat.update"))
+}
+
 // The link button and the inline link read what their URL points to (#289).
 func TestTeamNotice_LinkReadsTheTargetsKind(t *testing.T) {
 	a, _, fake := teamReviewHarness(t, &recordingTools{})

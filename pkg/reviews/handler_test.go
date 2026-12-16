@@ -291,6 +291,10 @@ func TestPostResult_AllowedCallerPostsIntoTheThread(t *testing.T) {
 	require.Len(t, poster.results, 1)
 	require.Equal(t, "rv1", poster.results[0].id)
 	require.Equal(t, "https://github.com/giantswarm/a-configs/actions/runs/99", poster.results[0].result.Link)
+
+	resp = post(t, srv, "/reviews/rv1/results", "good", map[string]any{"text": "Merged outside the manager.", "outcome": "Merged outside the manager by dave"})
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	require.Equal(t, "Merged outside the manager by dave", poster.results[1].result.Outcome)
 }
 
 func TestPostResult_Refusals(t *testing.T) {
@@ -301,6 +305,11 @@ func TestPostResult_Refusals(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, post(t, srv, "/reviews/gone/results", "good", body).StatusCode, "a review the gateway does not hold")
 	require.Equal(t, http.StatusBadRequest, post(t, srv, "/reviews/rv1/results", "good", map[string]any{"text": ""}).StatusCode)
 	require.Equal(t, http.StatusBadRequest, post(t, srv, "/reviews/rv1/results", "good", map[string]any{"text": "x", "review": "rv1"}).StatusCode, "unknown field")
+	require.Equal(t, http.StatusBadRequest, post(t, srv, "/reviews/rv1/results", "good", map[string]any{"text": "x", "outcome": strings.Repeat("x", channels.TeamOutcomeMax+1)}).StatusCode, "an outcome too long")
+	for _, br := range []string{"\r", "\n", "\u2028", "\u2029"} {
+		require.Equal(t, http.StatusBadRequest, post(t, srv, "/reviews/rv1/results", "good", map[string]any{"text": "x", "outcome": "Merged" + br + "outside"}).StatusCode, "an outcome of two lines (%q)", br)
+	}
+	require.Equal(t, http.StatusBadRequest, post(t, srv, "/reviews/rv1/results", "good", map[string]any{"text": "x", "outcome": "  "}).StatusCode, "a blank outcome")
 	require.Equal(t, http.StatusUnauthorized, post(t, srv, "/reviews/rv1/results", "", body).StatusCode)
 	require.Equal(t, http.StatusForbidden, post(t, srv, "/reviews/rv1/results", "other", body).StatusCode)
 	require.Empty(t, poster.results)
