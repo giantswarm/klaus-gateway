@@ -287,7 +287,11 @@ func (a *Adapter) PostTeamReviewResult(ctx context.Context, id string, result ch
 		return channels.PostReceipt{}, channels.ErrReviewNotFound
 	}
 	if outcome := strings.TrimRight(strings.TrimSpace(result.Outcome), "."); outcome != "" {
-		if closed, ok := a.closeTeamReview(ctx, id, outcome); ok {
+		closed, ok, err := a.closeTeamReview(ctx, id, outcome)
+		if err != nil {
+			return channels.PostReceipt{}, fmt.Errorf("slack: close team review: %w", err)
+		}
+		if ok {
 			a.Logger.Info("slack: team review closed by a result", "record", "team_review_closed", "review", id, "team", closed.Team, "outcome", outcome)
 			a.shortenTeamReview(ctx, closed, closedHead(closed), "")
 		}
@@ -610,7 +614,9 @@ func (a *Adapter) decideTeamReview(ctx context.Context, rv store.Review, clicker
 	tool, args := decision.call(rv)
 	res, err := a.callOrAccept(ctx, token, tool, args, accepted)
 	if err != nil {
-		a.releaseTeamReview(ctx, rv.ID)
+		if a.reopenTeamReview(ctx, rv.ID) {
+			return
+		}
 		a.Logger.Warn("slack: team review tool call failed", "review", rv.ID, "team", rv.Team, "tool", tool, "user", clicker, "error", err)
 		a.showTeamReviewStatus(ctx, rv, fmt.Sprintf(teamReviewStatusFailed, clicker, decision.noun()))
 		return
@@ -618,12 +624,16 @@ func (a *Adapter) decideTeamReview(ctx context.Context, rv store.Review, clicker
 	if res.URLElicitation != nil {
 		// Asked again after Done, the person gets the prompt again: a new
 		// call happens only on their next Done, never on their behalf.
-		a.releaseTeamReview(ctx, rv.ID)
+		if a.reopenTeamReview(ctx, rv.ID) {
+			return
+		}
 		a.promptTeamReviewConnect(ctx, rv, clicker, decision, res.URLElicitation, accepted != nil)
 		return
 	}
 	if res.IsError {
-		a.releaseTeamReview(ctx, rv.ID)
+		if a.reopenTeamReview(ctx, rv.ID) {
+			return
+		}
 		a.Logger.Info("slack: team review decision refused by the tool", "record", "team_review_refused",
 			"review", rv.ID, "team", rv.Team, "tool", tool, "slack_user", clicker, "denial", decision.deny, "reason", res.Text)
 		reason := "the manager refused it"
@@ -824,7 +834,7 @@ func decidedNotice(rv store.Review) string {
 		return decisionNotice(rv)
 	}
 	switch {
-	case rv.Closed != "":
+	case rv.Done && rv.Closed != "":
 		return fmt.Sprintf(teamReviewClosedNotice, escapeMrkdwn(rv.Closed))
 	case !rv.Done:
 		return fmt.Sprintf(teamReviewPendingNotice, rv.DecidedBy, teamReviewDecision{deny: rv.Denied}.noun())
@@ -958,6 +968,25 @@ func (a *Adapter) showTeamReviewStatus(ctx context.Context, rv store.Review, sta
 	rv.Status = status
 	if err := a.apiClient().chatUpdate(ctx, rv.Channel, rv.TS, teamMessageFallback(rv.Team, rv.Text), teamReviewBlocks(rv)); err != nil {
 		a.Logger.Warn("slack: team review status rewrite failed", "review", rv.ID, "error", err)
+		return
+	}
+	// A decision or a close that lands between the record and this rewrite
+	// is overwritten by the buttons: put its line back.
+	if now, found, err := a.reviews().GetReview(ctx, rv.ID); err == nil && found && now.Done {
+		a.restoreTeamReviewLine(ctx, now)
+	}
+}
+
+// restoreTeamReviewLine rewrites a decided or closed review's message to its
+// one line again; its details are in the thread already.
+func (a *Adapter) restoreTeamReviewLine(ctx context.Context, rv store.Review) {
+	head := closedHead(rv)
+	if rv.Closed == "" {
+		head = decidedHead(rv, rv.DecidedBy, teamReviewDecision{deny: rv.Denied})
+	}
+	text := teamReviewOneLine(rv, head)
+	if err := a.apiClient().chatUpdate(ctx, rv.Channel, rv.TS, text, []any{sectionBlock(text)}); err != nil {
+		a.Logger.Warn("slack: team review line restore failed", "review", rv.ID, "error", err)
 	}
 }
 
@@ -1019,25 +1048,48 @@ func (a *Adapter) claimTeamReview(ctx context.Context, id, user string, deny boo
 	return current, found, claimed, err
 }
 
-// releaseTeamReview reopens a review whose decision did not go through. A
-// store that does not answer is logged: the lease frees the claim in time.
-func (a *Adapter) releaseTeamReview(ctx context.Context, id string) {
+// releaseTeamReview reopens a review whose decision did not go through; one
+// a result closed while the decision was in flight is closed instead, and
+// reported. A store that does not answer is logged: the lease frees the claim
+// in time.
+func (a *Adapter) releaseTeamReview(ctx context.Context, id string) (store.Review, bool) {
+	var closed store.Review
+	ok := false
 	if _, err := a.reviews().UpdateReview(ctx, id, func(r *store.Review) bool {
+		ok = false
 		if r.Done {
 			return false
 		}
 		r.DecidedBy, r.ClaimedAt, r.Denied = "", time.Time{}, false
+		if r.Closed != "" {
+			r.Done, r.Status = true, ""
+			closed, ok = *r, true
+		}
 		return true
 	}); err != nil {
 		a.Logger.Warn("slack: team review release failed", "record", "team_review_store_failed", "review", id, "error", err)
 	}
+	return closed, ok
+}
+
+// reopenTeamReview releases the review after a decision that did not go
+// through. It reports true when a result closed the review meanwhile: the
+// message is then shortened to that outcome, and the caller says nothing
+// more about the click.
+func (a *Adapter) reopenTeamReview(ctx context.Context, id string) bool {
+	closed, ok := a.releaseTeamReview(ctx, id)
+	if ok {
+		a.Logger.Info("slack: team review closed by a result", "record", "team_review_closed", "review", id, "team", closed.Team, "outcome", closed.Closed)
+		a.shortenTeamReview(ctx, closed, closedHead(closed), "")
+	}
+	return ok
 }
 
 // finishTeamReview records the decision as done; the record stays until its
 // TTL so a late click is told who decided, and how.
 func (a *Adapter) finishTeamReview(ctx context.Context, id string, denied bool) {
 	if _, err := a.reviews().UpdateReview(ctx, id, func(r *store.Review) bool {
-		r.Done, r.Denied, r.Status = true, denied, ""
+		r.Done, r.Denied, r.Status, r.Closed = true, denied, "", ""
 		return true
 	}); err != nil {
 		a.Logger.Warn("slack: team review finish failed", "record", "team_review_store_failed", "review", id, "error", err)
@@ -1045,28 +1097,32 @@ func (a *Adapter) finishTeamReview(ctx context.Context, id string, denied bool) 
 }
 
 // closeTeamReview records outcome as what closed the review, nobody having
-// decided it. It reports false for a review decided, closed or claimed by a
-// click in flight — whose own outcome rewrites the message — and for a store
-// that cannot say: the result is posted then without closing anything.
-func (a *Adapter) closeTeamReview(ctx context.Context, id, outcome string) (store.Review, bool) {
+// decided it, and reports the closed review. A review decided or closed
+// already is left alone. One claimed by a click in flight keeps the outcome
+// for that click to settle: a decision that goes through wins, one that does
+// not closes the review instead of reopening it (reopenTeamReview).
+func (a *Adapter) closeTeamReview(ctx context.Context, id, outcome string) (store.Review, bool, error) {
 	now := time.Now()
 	var closed store.Review
 	ok := false
 	found, err := a.reviews().UpdateReview(ctx, id, func(r *store.Review) bool {
 		ok = false
-		if r.Decision != nil || reviewHeld(*r, now) {
+		if r.Decision != nil || r.Done {
 			return false
 		}
-		r.Done, r.Closed, r.Status = true, outcome, ""
+		r.Closed = outcome
+		if reviewHeld(*r, now) {
+			return true
+		}
+		r.Done, r.Status = true, ""
 		r.DecidedBy, r.ClaimedAt, r.Denied = "", time.Time{}, false
 		closed, ok = *r, true
 		return true
 	})
 	if err != nil {
-		a.Logger.Warn("slack: team review close failed", "record", "team_review_store_failed", "review", id, "error", err)
-		return store.Review{}, false
+		return store.Review{}, false, err
 	}
-	return closed, found && ok
+	return closed, found && ok, nil
 }
 
 // setTeamReviewStatus records the status line of an open review. It reports

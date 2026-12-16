@@ -220,8 +220,10 @@ carries the whole action. Post as many as the action has stages.
   Optional. The buttons go and the message is shortened like a decided one, to
   `*<outcome>* for <team>: <summary>`; the ask, the pull requests and the link go into a reply in
   its thread ahead of the result. A later click is told the review is closed and why. A review
-  already decided, closed, or with a click's decision in flight keeps its message, and the result
-  is only posted.
+  already decided or closed keeps its message, and the result is only posted. While a click's
+  decision is in flight the outcome waits for it: a decision that goes through keeps its own
+  line, one that does not closes the review instead of reopening it. A store that cannot record
+  the close answers `502` and posts nothing.
 
 ```json
 {"text": "Merged outside the manager by sam: <https://github.com/giantswarm/a-configs/pull/12|giantswarm/a-configs#12>. *rowan* is rolling out.", "outcome": "Merged outside the manager by sam"}
