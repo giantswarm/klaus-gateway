@@ -47,8 +47,8 @@ or `helm/`. Add a line when a review finds a new one.
   or share revoke under a collaborator's token without a share gets NotFound for a session
   that exists. Never read that as "gone": do not clear the binding, report a reset or log a
   revoke on it. Only the creator's token, or a share, makes the answer mean something (#356).
-- **kagent 2.0 reports a task's token usage as a lifetime total.** Every runtime (kagent,
-  claude, codex) writes `https://kagent.dev/extensions/usage/v1` on the status update that ends
+- **kagent 2.0 reports a task's token usage as a lifetime total.** The kagent, claude and
+  codex runtimes write `https://kagent.dev/extensions/usage/v1` on the status update that ends
   an execution and on the stored task's metadata, covering the whole task: a later value
   replaces an earlier one, never adds to it. A turn counts what a total adds to the last one it
   saw, from the stored task's total when its stream continues a task. The per-call

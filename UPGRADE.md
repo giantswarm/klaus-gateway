@@ -33,8 +33,8 @@ installation on agent-platform 4.x stays on the previous gateway line.
   when the controller refuses the send with `TaskNotFound`, not as a `GetSession` before every
   reply. The routing store needs no migration.
 - Token counts (`usage`, the turn record's `input_tokens`, `output_tokens` and `total_tokens`) come from kagent's usage extension
-  (`https://kagent.dev/extensions/usage/v1`), which every runtime writes, claude and codex
-  included. Output tokens now include reasoning tokens, so dashboards on the turn's output
+  (`https://kagent.dev/extensions/usage/v1`), which the kagent, claude and codex runtimes
+  write; a BYO runtime reports no usage unless it implements the extension. Output tokens now include reasoning tokens, so dashboards on the turn's output
   tokens may read higher for reasoning models.
 
 ## 4.24.0 - gateway replicas spread across nodes

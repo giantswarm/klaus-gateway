@@ -2,10 +2,12 @@ package a2a
 
 import "encoding/json"
 
-// UsageExtensionURI identifies kagent's token usage A2A extension. The agent's
-// runtime, of every Harness, stores the task's token usage under this key in
-// the metadata of the status update that ends an execution (completed,
-// input-required, failed or canceled), and on the stored task. The value covers
+// UsageExtensionURI identifies kagent's token usage A2A extension. The kagent
+// (ADK), claude and codex runtimes store the task's token usage under this key
+// in the metadata of the status update that ends an execution (completed,
+// input-required, failed or canceled), and a2a-go merges it into the stored
+// task's metadata. A BYO runtime reports none unless it implements the
+// extension. The value covers
 // the whole task lifetime: a task that pauses and resumes continues from the
 // total persisted on it, so a later value replaces an earlier one.
 const UsageExtensionURI = "https://kagent.dev/extensions/usage/v1"
