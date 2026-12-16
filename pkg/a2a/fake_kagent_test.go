@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -28,7 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 	"github.com/giantswarm/klaus-gateway/pkg/muster/mustertest"
 )
 
@@ -40,17 +41,17 @@ import (
 // shapes.
 type fakeKagent struct {
 	a2apb.UnimplementedA2AServiceServer
-	apiv1alpha1.UnimplementedAgentServiceServer
-	apiv1alpha1.UnimplementedAgentTemplateServiceServer
-	apiv1alpha1.UnimplementedSessionServiceServer
-	apiv1alpha1.UnimplementedModelServiceServer
+	apiv1.UnimplementedAgentServiceServer
+	apiv1.UnimplementedAgentTemplateServiceServer
+	apiv1.UnimplementedSessionServiceServer
+	apiv1.UnimplementedModelServiceServer
 
 	mu sync.Mutex
 
-	agents       []*apiv1alpha1.Agent
-	templates    []*apiv1alpha1.AgentTemplate
+	agents       []*apiv1.Agent
+	templates    []*apiv1.AgentTemplate
 	modelConfigs map[string]map[string]any // name -> spec
-	sessions     map[string]*apiv1alpha1.Session
+	sessions     map[string]*apiv1.Session
 	byRequest    map[string]string // creator|request_id -> session id
 	tasks        map[string]*a2apkg.Task
 	cards        map[string]*a2apkg.AgentCard // tenant -> the Agent's card
@@ -63,11 +64,12 @@ type fakeKagent struct {
 	taskRequest       *a2apb.GetTaskRequest
 	listRequest       *a2apb.ListTasksRequest
 	busy              bool // refuse a new task: one is active
+	pageLimit         int  // the most items one roster page holds; 0 for the request's limit
 	// shareRefusal, when set, is the controller's refusal to share any
 	// session, answered to its creator as FailedPrecondition.
 	shareRefusal string
 	refuse       error // returned by SendStreamingMessage and SubscribeToTask
-	createState  apiv1alpha1.RuntimeState
+	createState  apiv1.RuntimeState
 	// permitted, when set, is the controller's RBAC answer: per caller (the
 	// authorization metadata, "Bearer <token>"), the namespaces whose Agents
 	// they may list and use. A caller it does not name may use none. Unset,
@@ -93,14 +95,13 @@ type fakeKagent struct {
 	calls     map[string][]metadata.MD // method -> incoming metadata per call
 	sent      []*a2apkg.Message
 	tenants   []string // the tenant of every A2A call, in order
-	created   []*apiv1alpha1.CreateSessionRequest
+	created   []*apiv1.CreateSessionRequest
 	muster    *mustertest.Server // the fake agent-manager behind muster (agentManager)
 	canceled  []string
 	deleted   []string
-	resumed   []string
 	shares    map[string]string // share id -> session id
 	tokens    map[string]string // share token -> session id
-	sharedAs  []apiv1alpha1.SessionSharePermission
+	sharedAs  []apiv1.SessionSharePermission
 	sharedTTL []*durationpb.Duration
 	revoked   []string
 }
@@ -108,13 +109,13 @@ type fakeKagent struct {
 func newFakeKagent() *fakeKagent {
 	return &fakeKagent{
 		modelConfigs: map[string]map[string]any{},
-		sessions:     map[string]*apiv1alpha1.Session{},
+		sessions:     map[string]*apiv1.Session{},
 		byRequest:    map[string]string{},
 		tasks:        map[string]*a2apkg.Task{},
 		shares:       map[string]string{},
 		tokens:       map[string]string{},
 		calls:        map[string][]metadata.MD{},
-		createState:  apiv1alpha1.RuntimeState_RUNTIME_STATE_READY,
+		createState:  apiv1.RuntimeState_RUNTIME_STATE_READY,
 	}
 }
 
@@ -153,10 +154,10 @@ func (f *fakeKagent) serveOn(t *testing.T, lis net.Listener) {
 	t.Helper()
 	srv := grpc.NewServer(f.serverOpts...)
 	a2apb.RegisterA2AServiceServer(srv, f)
-	apiv1alpha1.RegisterAgentServiceServer(srv, f)
-	apiv1alpha1.RegisterAgentTemplateServiceServer(srv, f)
-	apiv1alpha1.RegisterSessionServiceServer(srv, f)
-	apiv1alpha1.RegisterModelServiceServer(srv, f)
+	apiv1.RegisterAgentServiceServer(srv, f)
+	apiv1.RegisterAgentTemplateServiceServer(srv, f)
+	apiv1.RegisterSessionServiceServer(srv, f)
+	apiv1.RegisterModelServiceServer(srv, f)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 }
@@ -222,7 +223,7 @@ func (f *fakeKagent) listed(ctx context.Context, requested, namespace string) bo
 // reaches mirrors the controller's ownership check: a session is reachable
 // by its creator, and by anyone presenting one of its share tokens. The
 // caller holds f.mu.
-func (f *fakeKagent) reaches(ctx context.Context, session *apiv1alpha1.Session) bool {
+func (f *fakeKagent) reaches(ctx context.Context, session *apiv1.Session) bool {
 	who, err := creator(ctx)
 	if err != nil {
 		return false
@@ -241,7 +242,7 @@ func (f *fakeKagent) reaches(ctx context.Context, session *apiv1alpha1.Session) 
 // routedSession mirrors the A2A gateway's routing: the tenant names the
 // Agent, the message's context id (or its task) the session, which must be
 // the Agent's and READY.
-func (f *fakeKagent) routedSession(ctx context.Context, tenant, contextID, taskID string) (*apiv1alpha1.Session, error) {
+func (f *fakeKagent) routedSession(ctx context.Context, tenant, contextID, taskID string) (*apiv1.Session, error) {
 	if _, err := creator(ctx); err != nil {
 		return nil, err
 	}
@@ -259,11 +260,13 @@ func (f *fakeKagent) routedSession(ctx context.Context, tenant, contextID, taskI
 		}
 		contextID = string(task.ContextID)
 	}
+	// A conversation the controller does not have, or hides from the caller,
+	// is A2A's not-found, as kagent answers it.
 	session, ok := f.sessions[contextID]
 	if !ok || !f.reaches(ctx, session) {
-		return nil, status.Error(codes.PermissionDenied, "not authorized")
+		return nil, protocolError(codes.NotFound, "TASK_NOT_FOUND", "task not found")
 	}
-	if session.GetAgent().GetNamespace() != namespace || session.GetAgent().GetName() != name || !f.permits(ctx, namespace) {
+	if session.GetAgent().GetRef().GetNamespace() != namespace || session.GetAgent().GetRef().GetName() != name || !f.permits(ctx, namespace) {
 		return nil, status.Error(codes.PermissionDenied, "not authorized")
 	}
 	return session, nil
@@ -281,7 +284,7 @@ func (f *fakeKagent) SendMessage(ctx context.Context, request *a2apb.SendMessage
 	if err != nil {
 		return nil, err
 	}
-	if session.GetState() != apiv1alpha1.RuntimeState_RUNTIME_STATE_READY {
+	if session.GetState() != apiv1.RuntimeState_RUNTIME_STATE_READY {
 		return nil, unsupportedOperation("Session cannot accept work during a lifecycle operation")
 	}
 	f.mu.Lock()
@@ -290,10 +293,13 @@ func (f *fakeKagent) SendMessage(ctx context.Context, request *a2apb.SendMessage
 	metadataValues, _ := metadata.FromIncomingContext(ctx)
 	f.requestExtensions = metadataValues.Get("a2a-extensions")
 	f.sent = append(f.sent, message)
-	refusal := f.refuse
+	refusal, busy := f.refuse, f.busy
 	f.mu.Unlock()
 	if refusal != nil {
 		return nil, refusal
+	}
+	if busy && message.TaskID == "" {
+		return nil, turnActive()
 	}
 	task, err := pbconv.ToProtoTask(&a2apkg.Task{ID: "native-task", ContextID: session.GetId(), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateSubmitted}})
 	if err != nil {
@@ -322,7 +328,7 @@ func (f *fakeKagent) SendStreamingMessage(req *a2apb.SendMessageRequest, stream 
 	if msg.ContextID != "" && msg.ContextID != session.GetContextId() {
 		return invalidRequest("message context does not match task")
 	}
-	if session.GetState() != apiv1alpha1.RuntimeState_RUNTIME_STATE_READY {
+	if session.GetState() != apiv1.RuntimeState_RUNTIME_STATE_READY {
 		return unsupportedOperation("Session cannot accept work during a lifecycle operation")
 	}
 	f.mu.Lock()
@@ -333,7 +339,7 @@ func (f *fakeKagent) SendStreamingMessage(req *a2apb.SendMessageRequest, stream 
 		return refuse
 	}
 	if busy && msg.TaskID == "" {
-		return unsupportedOperation(fmt.Sprintf("session %s already has an active task: conflict", session.GetId()))
+		return turnActive()
 	}
 	for _, ev := range events {
 		pb, err := pbconv.ToProtoStreamResponse(ev)
@@ -352,6 +358,21 @@ func (f *fakeKagent) SendStreamingMessage(req *a2apb.SendMessageRequest, stream 
 // ErrorInfo reason.
 func unsupportedOperation(msg string) error {
 	return protocolError(codes.FailedPrecondition, "UNSUPPORTED_OPERATION", msg)
+}
+
+// turnActive mirrors kagent's refusal of a send while an earlier turn is
+// open: the protocol's unsupported operation, refined by the ErrorInfo
+// metadata reason KAGENT_TURN_ACTIVE.
+func turnActive() error {
+	st, err := status.New(codes.FailedPrecondition, "resource conflict").WithDetails(&errdetails.ErrorInfo{
+		Reason:   "UNSUPPORTED_OPERATION",
+		Domain:   a2apkg.ProtocolDomain,
+		Metadata: map[string]string{"reason": "KAGENT_TURN_ACTIVE"},
+	})
+	if err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+	return st.Err()
 }
 
 // invalidRequest mirrors the a2a-go gRPC error shape of
@@ -394,7 +415,7 @@ func (f *fakeKagent) ListTasks(ctx context.Context, req *a2apb.ListTasksRequest)
 	var tasks []*a2apkg.Task
 	for _, task := range f.tasks {
 		session, ok := f.sessions[string(task.ContextID)]
-		if !ok || !f.reaches(ctx, session) || session.GetAgent().GetNamespace()+"/"+session.GetAgent().GetName() != req.GetTenant() {
+		if !ok || !f.reaches(ctx, session) || session.GetAgent().GetRef().GetNamespace()+"/"+session.GetAgent().GetRef().GetName() != req.GetTenant() {
 			continue
 		}
 		if req.GetContextId() == "" || string(task.ContextID) == req.GetContextId() {
@@ -478,45 +499,83 @@ func (f *fakeKagent) GetExtendedAgentCard(ctx context.Context, req *a2apb.GetExt
 	return pbconv.ToProtoAgentCard(card)
 }
 
-// --- kagent.api.v1alpha1.AgentService ---
+// --- kagent.api.v1.AgentService ---
 
-func (f *fakeKagent) ListAgents(ctx context.Context, req *apiv1alpha1.ListAgentsRequest) (*apiv1alpha1.ListAgentsResponse, error) {
+func (f *fakeKagent) ListAgents(ctx context.Context, req *apiv1.ListAgentsRequest) (*apiv1.ListAgentsResponse, error) {
 	f.record(ctx, "ListAgents")
 	if _, err := creator(ctx); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []*apiv1alpha1.Agent
+	var out []*apiv1.Agent
 	for _, a := range f.agents {
 		if f.listed(ctx, req.GetNamespace(), a.GetRef().GetNamespace()) {
 			out = append(out, a)
 		}
 	}
-	return &apiv1alpha1.ListAgentsResponse{Agents: out}, nil
+	out, page, err := fakePage(out, req.GetPage(), f.pageLimit)
+	if err != nil {
+		return nil, err
+	}
+	return &apiv1.ListAgentsResponse{Agents: out, Page: page}, nil
 }
 
-// --- kagent.api.v1alpha1.AgentTemplateService ---
+// --- kagent.api.v1.AgentTemplateService ---
 
-func (f *fakeKagent) ListAgentTemplates(ctx context.Context, req *apiv1alpha1.ListAgentTemplatesRequest) (*apiv1alpha1.ListAgentTemplatesResponse, error) {
+func (f *fakeKagent) ListAgentTemplates(ctx context.Context, req *apiv1.ListAgentTemplatesRequest) (*apiv1.ListAgentTemplatesResponse, error) {
 	f.record(ctx, "ListAgentTemplates")
 	if _, err := creator(ctx); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []*apiv1alpha1.AgentTemplate
+	var out []*apiv1.AgentTemplate
 	for _, t := range f.templates {
 		if f.listed(ctx, req.GetNamespace(), t.GetRef().GetNamespace()) {
 			out = append(out, t)
 		}
 	}
-	return &apiv1alpha1.ListAgentTemplatesResponse{AgentTemplates: out}, nil
+	out, page, err := fakePage(out, req.GetPage(), f.pageLimit)
+	if err != nil {
+		return nil, err
+	}
+	return &apiv1.ListAgentTemplatesResponse{AgentTemplates: out, Page: page}, nil
 }
 
-// --- kagent.api.v1alpha1.ModelService ---
+// fakePage cuts items to the page req asks for, as kagent pages a listing:
+// at most the request's limit, capped by the fake's own pageLimit when set,
+// with the offset of the next page as its token.
+func fakePage[T any](items []T, req *apiv1.PageRequest, pageLimit int) ([]T, *apiv1.PageResponse, error) {
+	if req.GetLimit() > 100 {
+		return nil, nil, status.Error(codes.InvalidArgument, "page.limit must be at most 100")
+	}
+	limit := int(req.GetLimit())
+	if limit == 0 {
+		limit = 50
+	}
+	if pageLimit > 0 {
+		limit = min(limit, pageLimit)
+	}
+	start := 0
+	if token := req.GetPageToken(); token != "" {
+		n, err := strconv.Atoi(token)
+		if err != nil || n < 0 || n > len(items) {
+			return nil, nil, status.Error(codes.InvalidArgument, "invalid page token")
+		}
+		start = n
+	}
+	end := min(start+limit, len(items))
+	page := &apiv1.PageResponse{}
+	if end < len(items) {
+		page.NextPageToken = strconv.Itoa(end)
+	}
+	return items[start:end], page, nil
+}
 
-func (f *fakeKagent) GetModelConfig(ctx context.Context, req *apiv1alpha1.GetModelConfigRequest) (*apiv1alpha1.GetModelConfigResponse, error) {
+// --- kagent.api.v1.ModelService ---
+
+func (f *fakeKagent) GetModelConfig(ctx context.Context, req *apiv1.GetModelConfigRequest) (*apiv1.GetModelConfigResponse, error) {
 	f.record(ctx, "GetModelConfig")
 	if _, err := creator(ctx); err != nil {
 		return nil, err
@@ -531,15 +590,15 @@ func (f *fakeKagent) GetModelConfig(ctx context.Context, req *apiv1alpha1.GetMod
 	if err != nil {
 		return nil, err
 	}
-	return &apiv1alpha1.GetModelConfigResponse{ModelConfig: &apiv1alpha1.ModelConfig{
+	return &apiv1.GetModelConfigResponse{ModelConfig: &apiv1.ModelConfig{
 		Ref:      req.GetRef(),
-		Resource: &apiv1alpha1.StructuredObject{ApiVersion: "kagent.dev/v1alpha3", Kind: "ModelConfig", Value: value},
+		Resource: &apiv1.StructuredObject{ApiVersion: "kagent.dev/v1alpha3", Kind: "ModelConfig", Value: value},
 	}}, nil
 }
 
-// --- kagent.api.v1alpha1.SessionService ---
+// --- kagent.api.v1.SessionService ---
 
-func (f *fakeKagent) CreateSession(ctx context.Context, req *apiv1alpha1.CreateSessionRequest) (*apiv1alpha1.CreateSessionResponse, error) {
+func (f *fakeKagent) CreateSession(ctx context.Context, req *apiv1.CreateSessionRequest) (*apiv1.CreateSessionResponse, error) {
 	f.record(ctx, "CreateSession")
 	who, err := creator(ctx)
 	if err != nil {
@@ -570,33 +629,33 @@ func (f *fakeKagent) CreateSession(ctx context.Context, req *apiv1alpha1.CreateS
 			// kagent keeps the request id of a Session deleted on request.
 			return nil, status.Error(codes.FailedPrecondition, "request_id belongs to a deleted Session")
 		}
-		if existing.GetAgent().GetName() != req.GetAgent().GetName() {
+		if existing.GetAgent().GetRef().GetName() != req.GetAgent().GetName() {
 			return nil, status.Error(codes.AlreadyExists, "request_id was already used for a different Session")
 		}
-		return &apiv1alpha1.CreateSessionResponse{Session: existing}, nil
+		return &apiv1.CreateSessionResponse{Session: existing}, nil
 	}
 	if req.GetAgent().GetName() == "racy" {
 		return nil, status.Error(codes.FailedPrecondition, "Agent has no successful revision")
 	}
 	id := fmt.Sprintf("0192f1c2-7d1e-7a3b-9c4d-%012d", len(f.sessions)+1)
-	session := &apiv1alpha1.Session{
+	session := &apiv1.Session{
 		Id:        id,
 		Creator:   who,
-		Agent:     req.GetAgent(),
+		Agent:     &apiv1.AgentProvenance{Ref: req.GetAgent(), Uid: "uid-" + req.GetAgent().GetName()},
 		State:     f.createState,
-		Operation: apiv1alpha1.RuntimeOperation_RUNTIME_OPERATION_NONE,
+		Operation: apiv1.RuntimeOperation_RUNTIME_OPERATION_NONE,
 		Name:      req.GetName(),
 		ContextId: id,
 	}
 	f.sessions[id] = session
 	f.byRequest[key] = id
-	return &apiv1alpha1.CreateSessionResponse{Session: session}, nil
+	return &apiv1.CreateSessionResponse{Session: session}, nil
 }
 
 // ownedSession mirrors the controller's owner-scoped lookup: the creator, or
 // a share holder, sees the session; anyone else gets NotFound. The caller
 // holds f.mu.
-func (f *fakeKagent) ownedSession(ctx context.Context, id string) (*apiv1alpha1.Session, error) {
+func (f *fakeKagent) ownedSession(ctx context.Context, id string) (*apiv1.Session, error) {
 	session, ok := f.sessions[id]
 	if !ok || !f.reaches(ctx, session) {
 		return nil, status.Error(codes.NotFound, "Session not found")
@@ -604,7 +663,7 @@ func (f *fakeKagent) ownedSession(ctx context.Context, id string) (*apiv1alpha1.
 	return session, nil
 }
 
-func (f *fakeKagent) GetSession(ctx context.Context, req *apiv1alpha1.GetSessionRequest) (*apiv1alpha1.GetSessionResponse, error) {
+func (f *fakeKagent) GetSession(ctx context.Context, req *apiv1.GetSessionRequest) (*apiv1.GetSessionResponse, error) {
 	f.record(ctx, "GetSession")
 	if _, err := creator(ctx); err != nil {
 		return nil, err
@@ -616,29 +675,13 @@ func (f *fakeKagent) GetSession(ctx context.Context, req *apiv1alpha1.GetSession
 		return nil, err
 	}
 	// A CREATING session converges on the next look.
-	if session.GetState() == apiv1alpha1.RuntimeState_RUNTIME_STATE_CREATING {
-		session.State = apiv1alpha1.RuntimeState_RUNTIME_STATE_READY
+	if session.GetState() == apiv1.RuntimeState_RUNTIME_STATE_CREATING {
+		session.State = apiv1.RuntimeState_RUNTIME_STATE_READY
 	}
-	return &apiv1alpha1.GetSessionResponse{Session: session}, nil
+	return &apiv1.GetSessionResponse{Session: session}, nil
 }
 
-func (f *fakeKagent) ResumeSession(ctx context.Context, req *apiv1alpha1.ResumeSessionRequest) (*apiv1alpha1.ResumeSessionResponse, error) {
-	f.record(ctx, "ResumeSession")
-	if _, err := creator(ctx); err != nil {
-		return nil, err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	session, err := f.ownedSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	f.resumed = append(f.resumed, session.GetId())
-	session.State = apiv1alpha1.RuntimeState_RUNTIME_STATE_READY
-	return &apiv1alpha1.ResumeSessionResponse{Session: session}, nil
-}
-
-func (f *fakeKagent) DeleteSession(ctx context.Context, req *apiv1alpha1.DeleteSessionRequest) (*apiv1alpha1.DeleteSessionResponse, error) {
+func (f *fakeKagent) DeleteSession(ctx context.Context, req *apiv1.DeleteSessionRequest) (*apiv1.DeleteSessionResponse, error) {
 	f.record(ctx, "DeleteSession")
 	if _, err := creator(ctx); err != nil {
 		return nil, err
@@ -651,12 +694,12 @@ func (f *fakeKagent) DeleteSession(ctx context.Context, req *apiv1alpha1.DeleteS
 	}
 	f.deleted = append(f.deleted, req.GetSessionId())
 	delete(f.sessions, req.GetSessionId())
-	return &apiv1alpha1.DeleteSessionResponse{Session: session}, nil
+	return &apiv1.DeleteSessionResponse{Session: session}, nil
 }
 
 // CreateSessionShare mirrors the controller's owner-scoped insert: only the
 // session's creator may share it, and anyone else gets NotFound.
-func (f *fakeKagent) CreateSessionShare(ctx context.Context, req *apiv1alpha1.CreateSessionShareRequest) (*apiv1alpha1.CreateSessionShareResponse, error) {
+func (f *fakeKagent) CreateSessionShare(ctx context.Context, req *apiv1.CreateSessionShareRequest) (*apiv1.CreateSessionShareResponse, error) {
 	f.record(ctx, "CreateSessionShare")
 	who, err := creator(ctx)
 	if err != nil {
@@ -676,14 +719,14 @@ func (f *fakeKagent) CreateSessionShare(ctx context.Context, req *apiv1alpha1.Cr
 	f.tokens["token-"+id] = session.GetId()
 	f.sharedAs = append(f.sharedAs, req.GetPermission())
 	f.sharedTTL = append(f.sharedTTL, req.GetTtl())
-	share := &apiv1alpha1.SessionShare{Id: id, SessionId: session.GetId(), Permission: req.GetPermission()}
+	share := &apiv1.SessionShare{Id: id, SessionId: session.GetId(), Permission: req.GetPermission()}
 	if req.GetTtl() != nil {
 		share.ExpiresAt = timestamppb.New(time.Now().Add(req.GetTtl().AsDuration()))
 	}
-	return &apiv1alpha1.CreateSessionShareResponse{Share: share, Token: "token-" + id}, nil
+	return &apiv1.CreateSessionShareResponse{Share: share, Token: "token-" + id}, nil
 }
 
-func (f *fakeKagent) RevokeSessionShare(ctx context.Context, req *apiv1alpha1.RevokeSessionShareRequest) (*apiv1alpha1.RevokeSessionShareResponse, error) {
+func (f *fakeKagent) RevokeSessionShare(ctx context.Context, req *apiv1.RevokeSessionShareRequest) (*apiv1.RevokeSessionShareResponse, error) {
 	f.record(ctx, "RevokeSessionShare")
 	if _, err := creator(ctx); err != nil {
 		return nil, err
@@ -696,13 +739,13 @@ func (f *fakeKagent) RevokeSessionShare(ctx context.Context, req *apiv1alpha1.Re
 	delete(f.tokens, "token-"+req.GetShareId())
 	delete(f.shares, req.GetShareId())
 	f.revoked = append(f.revoked, req.GetShareId())
-	return &apiv1alpha1.RevokeSessionShareResponse{}, nil
+	return &apiv1.RevokeSessionShareResponse{}, nil
 }
 
 // agent builds an Agent the way the controller serves it: the whole CR as a
 // StructuredObject. It references the AgentTemplate template and the Harness
 // harness by name, and reports the Ready condition given.
-func agent(t *testing.T, name string, annotations map[string]any, template, harness string, conditions []any) *apiv1alpha1.Agent {
+func agent(t *testing.T, name string, annotations map[string]any, template, harness string, conditions []any) *apiv1.Agent {
 	t.Helper()
 	metadata := map[string]any{"name": name, "namespace": "kagent"}
 	if annotations != nil {
@@ -720,17 +763,17 @@ func agent(t *testing.T, name string, annotations map[string]any, template, harn
 	}
 	value, err := structpb.NewStruct(resource)
 	require.NoError(t, err)
-	return &apiv1alpha1.Agent{
-		Ref:      &apiv1alpha1.ResourceReference{Namespace: "kagent", Name: name},
-		Resource: &apiv1alpha1.StructuredObject{ApiVersion: "api.kagent.dev/v1alpha3", Kind: "Agent", Value: value},
+	return &apiv1.Agent{
+		Ref:      &apiv1.ResourceReference{Namespace: "kagent", Name: name},
+		Resource: &apiv1.StructuredObject{ApiVersion: "api.kagent.dev/v1alpha3", Kind: "Agent", Value: value},
 	}
 }
 
 // inNamespace moves an Agent or AgentTemplate the helpers above build into
 // namespace, in its ref and in its metadata.
 func inNamespace[T interface {
-	GetRef() *apiv1alpha1.ResourceReference
-	GetResource() *apiv1alpha1.StructuredObject
+	GetRef() *apiv1.ResourceReference
+	GetResource() *apiv1.StructuredObject
 }](obj T, namespace string) T {
 	obj.GetRef().Namespace = namespace
 	obj.GetResource().GetValue().GetFields()["metadata"].GetStructValue().GetFields()["namespace"] = structpb.NewStringValue(namespace)
@@ -739,7 +782,7 @@ func inNamespace[T interface {
 
 // withLatestSuccessfulRevision records the revision the controller keeps
 // starting Sessions on while a newer one prepares.
-func withLatestSuccessfulRevision(a *apiv1alpha1.Agent, revision string) *apiv1alpha1.Agent {
+func withLatestSuccessfulRevision(a *apiv1.Agent, revision string) *apiv1.Agent {
 	a.GetResource().GetValue().GetFields()["status"].GetStructValue().GetFields()["latestSuccessfulRevision"] = structpb.NewStringValue(revision)
 	return a
 }
@@ -756,7 +799,7 @@ func readyCondition(ready bool, reason, message string) []any {
 
 // template builds an AgentTemplate the way the controller serves it: the
 // whole CR as a StructuredObject plus the denormalised fields.
-func template(t *testing.T, name string, annotations map[string]any, modelConfig string) *apiv1alpha1.AgentTemplate {
+func template(t *testing.T, name string, annotations map[string]any, modelConfig string) *apiv1.AgentTemplate {
 	t.Helper()
 	metadata := map[string]any{"name": name, "namespace": "kagent"}
 	if annotations != nil {
@@ -771,13 +814,13 @@ func template(t *testing.T, name string, annotations map[string]any, modelConfig
 	}
 	value, err := structpb.NewStruct(resource)
 	require.NoError(t, err)
-	var modelRef *apiv1alpha1.ResourceReference
+	var modelRef *apiv1.ResourceReference
 	if modelConfig != "" {
-		modelRef = &apiv1alpha1.ResourceReference{Namespace: "kagent", Name: modelConfig}
+		modelRef = &apiv1.ResourceReference{Namespace: "kagent", Name: modelConfig}
 	}
-	return &apiv1alpha1.AgentTemplate{
-		Ref:            &apiv1alpha1.ResourceReference{Namespace: "kagent", Name: name},
-		Resource:       &apiv1alpha1.StructuredObject{ApiVersion: "api.kagent.dev/v1alpha3", Kind: "AgentTemplate", Value: value},
+	return &apiv1.AgentTemplate{
+		Ref:            &apiv1.ResourceReference{Namespace: "kagent", Name: name},
+		Resource:       &apiv1.StructuredObject{ApiVersion: "api.kagent.dev/v1alpha3", Kind: "AgentTemplate", Value: value},
 		ModelConfigRef: modelRef,
 		Description:    "Investigates " + name,
 	}

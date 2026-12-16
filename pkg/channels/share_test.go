@@ -309,29 +309,40 @@ func TestFacade_ClosedThreadRevokesItsShare(t *testing.T) {
 }
 
 // A collaborator without the creator's token or a share cannot see the
-// session, so the binding stays unverified: the controller is not asked, and
-// the initiator's binding stays.
-func TestFacade_ReconcileBindingWithoutShareOrOwnerTokenIsUnverified(t *testing.T) {
+// session: their turn is refused before it is sent, nothing asks the
+// controller whether the Session is gone, and the initiator's binding stays.
+func TestFacade_GoneSessionWithoutShareOrOwnerTokenIsUnverified(t *testing.T) {
 	agent := newFakeAgent(completedTurn()...)
 	f, routes := newSharingFacade(t, agent)
 	runTurn(t, f, initiatorMsg("open"))
 	bound := threadRow(t, routes).AgentInstanceID
+	agent.knowsSessions = true
+	agent.mu.Lock()
+	delete(agent.sessions, bound)
+	agent.mu.Unlock()
+	gotIns := agent.gotIns
 
-	require.Equal(t, channels.BindingUnverified, f.ReconcileBinding(t.Context(), collaboratorMsg("join", "")))
-	require.Zero(t, agent.gotIns, "the controller is not asked")
+	_, err := f.SendCompletion(t.Context(), collaboratorMsg("join", ""))
+	require.ErrorIs(t, err, channels.ErrShareUnavailable)
+	require.Equal(t, gotIns, agent.gotIns, "the controller is not asked")
 	require.Equal(t, bound, threadRow(t, routes).AgentInstanceID, "the binding stays")
 }
 
-// With the thread's share, the collaborator's reconcile reads the session
-// through it.
-func TestFacade_ReconcileBindingThroughTheStoredShare(t *testing.T) {
+// With the thread's share, the collaborator's turn reads the session through
+// it, and finds it there.
+func TestFacade_GoneSessionCheckThroughTheStoredShare(t *testing.T) {
 	agent := newFakeAgent(completedTurn()...)
-	f, _ := newSharingFacade(t, agent)
+	f, routes := newSharingFacade(t, agent)
 	runTurn(t, f, initiatorMsg("open"))
 	runTurn(t, f, collaboratorMsg("join", ownerJWT))
+	bound := threadRow(t, routes).AgentInstanceID
+	agent.streamErr = a2apkg.ErrTaskNotFound
+	gotIns := agent.gotIns
 
-	require.Equal(t, channels.BindingConfirmed, f.ReconcileBinding(t.Context(), collaboratorMsg("again", "")))
-	require.Equal(t, 1, agent.gotIns)
+	_, err := f.SendCompletion(t.Context(), collaboratorMsg("again", ""))
+	require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
+	require.Equal(t, gotIns+1, agent.gotIns)
+	require.Equal(t, bound, threadRow(t, routes).AgentInstanceID)
 }
 
 // A reset from a collaborator without the creator's token or a share is
@@ -550,8 +561,6 @@ func TestFacade_ExpiredShareLeavesTheBindingAlone(t *testing.T) {
 		bound := threadRow(t, routes).AgentInstanceID
 
 		time.Sleep(2 * time.Hour)
-		require.Equal(t, channels.BindingUnverified, f.ReconcileBinding(t.Context(), collaboratorMsg("back", "")))
-		require.Zero(t, agent.gotIns)
 
 		reset, err := f.ResetSession(t.Context(), collaboratorMsg("reset", ""))
 		require.ErrorIs(t, err, channels.ErrShareUnavailable)

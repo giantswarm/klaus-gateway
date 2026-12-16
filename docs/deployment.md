@@ -43,7 +43,7 @@ a2a:
 The gateway speaks to the controller only as the person behind the turn (their Dex id_token),
 so the route's JWT policy validates one issuer and no ServiceAccount token is presented to it.
 The route must carry native gRPC over HTTP/2, match the `lf.a2a.v1.A2AService` and the
-`kagent.api.v1alpha1` `AgentService`, `AgentTemplateService`, `SessionService` and
+`kagent.api.v1` `AgentService`, `AgentTemplateService`, `SessionService` and
 `ModelService`, and preserve the `authorization` and `x-share-token` metadata. An A2A call
 names the Agent as its tenant and the Session as the message's context id; there is no
 routing header. Thread bindings live in the routing store, so a

@@ -9,6 +9,34 @@ that adds notes heads them `## Next — <title>`; the change that prepares a rel
 renames each `Next` to that version, and `make check-upgrade-notes` refuses a
 stable release tag while a `Next` section with content is left.
 
+## Next — kagent 2.0 (`kagent.api.v1`) (breaking)
+
+The gateway now calls kagent 2.0's `kagent.api.v1` services, generated from
+giantswarm/kagent-upstream at the commit `Makefile.custom.mk` pins, in place of
+`kagent.api.v1alpha1`. It works only against a kagent 2.0 controller: a 1.x controller answers
+every roster and Session call as unimplemented. It ships with agent-platform 2.0; an
+installation on agent-platform 4.x stays on the previous gateway line.
+
+- The route in front of the controller must match `kagent.api.v1.SessionService`,
+  `kagent.api.v1.AgentService`, `kagent.api.v1.AgentTemplateService` and
+  `kagent.api.v1.ModelService` beside `lf.a2a.v1.A2AService` (agent-platform 2.0's controller
+  route does), and still preserve the `authorization` and `x-share-token` metadata. It does not
+  need `HarnessService`: the gateway has not called `ListHarnesses` since 4.6.2, whatever the
+  4.2.0 note below says.
+- A crashed Session is recovered by the controller on the next send only with kagent's
+  `config.sessions.automaticRecovery` on (agent-platform 2.0 turns it on). Without it the
+  Session reads `FAILED` and the thread's turns fail until the person resets the conversation.
+  The gateway no longer resumes Sessions: an idle Session stays `READY` and the next send
+  resumes its runtime.
+- A reply into a thread whose Session the controller no longer has gets the starting-fresh
+  notice and runs on a fresh Session in the same turn, as before, but the check now runs only
+  when the controller refuses the send with `TaskNotFound`, not as a `GetSession` before every
+  reply. The routing store needs no migration.
+- Token counts (`usage`, the turn record's `input_tokens`, `output_tokens` and `total_tokens`) come from kagent's usage extension
+  (`https://kagent.dev/extensions/usage/v1`), which every runtime writes, claude and codex
+  included. Output tokens now include reasoning tokens, so dashboards on the turn's output
+  tokens may read higher for reasoning models.
+
 ## 4.24.0 - gateway replicas spread across nodes
 
 The chart now sets `topologySpreadConstraints` on the gateway pods: one constraint on

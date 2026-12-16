@@ -2,6 +2,7 @@ package a2a_test
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net"
 	"slices"
@@ -18,7 +19,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 	"github.com/giantswarm/klaus-gateway/pkg/workspaces"
 )
 
@@ -34,18 +35,18 @@ const (
 func readyFake(t *testing.T) *fakeKagent {
 	t.Helper()
 	f := newFakeKagent()
-	f.agents = []*apiv1alpha1.Agent{
+	f.agents = []*apiv1.Agent{
 		agent(t, "sre-agent", map[string]any{
 			pkga2a.DisplayNameAnnotation: "SRE Agent",
 			pkga2a.IconURLAnnotation:     "https://icons.example/sre.png",
 		}, "sre-template", "kagent", readyCondition(true, "Ready", "")),
 	}
-	f.templates = []*apiv1alpha1.AgentTemplate{template(t, "sre-template", nil, "default-model-config")}
-	f.sessions[sessionID] = &apiv1alpha1.Session{
+	f.templates = []*apiv1.AgentTemplate{template(t, "sre-template", nil, "default-model-config")}
+	f.sessions[sessionID] = &apiv1.Session{
 		Id: sessionID, Creator: "Bearer " + userToken, ContextId: sessionID,
-		Agent:     &apiv1alpha1.ResourceReference{Namespace: "kagent", Name: "sre-agent"},
-		State:     apiv1alpha1.RuntimeState_RUNTIME_STATE_READY,
-		Operation: apiv1alpha1.RuntimeOperation_RUNTIME_OPERATION_NONE,
+		Agent:     &apiv1.AgentProvenance{Ref: &apiv1.ResourceReference{Namespace: "kagent", Name: "sre-agent"}},
+		State:     apiv1.RuntimeState_RUNTIME_STATE_READY,
+		Operation: apiv1.RuntimeOperation_RUNTIME_OPERATION_NONE,
 	}
 	return f
 }
@@ -146,10 +147,10 @@ func TestClient_Stream_TenantIsTheContextsAgent(t *testing.T) {
 	require.Len(t, f.tenants, 2, "a call without a tenant does not reach the controller")
 
 	// A session of another Agent is not reachable under this tenant.
-	f.sessions["other"] = &apiv1alpha1.Session{
+	f.sessions["other"] = &apiv1.Session{
 		Id: "other", Creator: "Bearer " + userToken, ContextId: "other",
-		Agent: &apiv1alpha1.ResourceReference{Namespace: "kagent", Name: "other-agent"},
-		State: apiv1alpha1.RuntimeState_RUNTIME_STATE_READY,
+		Agent: &apiv1.AgentProvenance{Ref: &apiv1.ResourceReference{Namespace: "kagent", Name: "other-agent"}},
+		State: apiv1.RuntimeState_RUNTIME_STATE_READY,
 	}
 	for _, err := range client.Stream(asUser(t.Context(), userToken), "other", a2apkg.NewMessage(a2apkg.MessageRoleUser)) {
 		require.ErrorIs(t, err, a2apkg.ErrUnauthorized)
@@ -178,34 +179,34 @@ func TestClient_Stream_OneActiveTaskRefusalIsErrSessionBusy(t *testing.T) {
 		got = err
 	}
 	require.ErrorIs(t, got, pkga2a.ErrSessionBusy)
-	require.Empty(t, f.resumed, "a busy session is not a suspended one")
+	require.Equal(t, 1, f.callCount("SendStreamingMessage"), "a busy session's refusal is not sent again")
 }
 
-// A SUSPENDED session accepts no task. The controller's refusal is answered
-// by resuming the session, once, and sending the message again.
-func TestClient_Stream_ResumesASuspendedSession(t *testing.T) {
+// Busy is the controller's ErrorInfo reason KAGENT_TURN_ACTIVE, not its text:
+// any other unsupported-operation refusal, whatever it says, is the caller's,
+// and is not sent again.
+func TestClient_Stream_OnlyTheTurnActiveReasonIsBusy(t *testing.T) {
 	f := readyFake(t)
-	f.sessions[sessionID].State = apiv1alpha1.RuntimeState_RUNTIME_STATE_SUSPENDED
-	f.events = []a2apkg.Event{&a2apkg.Task{ID: "task-1", ContextID: sessionID, Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted}}}
+	f.refuse = unsupportedOperation("session already has an active task: resource conflict")
 	client := f.serve(t, pkga2a.Config{})
 
-	var events []a2apkg.Event
-	for ev, err := range client.Stream(asUser(t.Context(), userToken), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("hi"))) {
-		require.NoError(t, err)
-		events = append(events, ev)
-	}
-	require.Len(t, events, 1)
-	require.Equal(t, []string{sessionID}, f.resumed)
-	require.Equal(t, 2, f.callCount("SendStreamingMessage"), "the send goes again once the session is READY")
-
-	// A refusal for any other reason is the caller's.
-	f.sessions[sessionID].State = apiv1alpha1.RuntimeState_RUNTIME_STATE_FAILED
 	var got error
 	for _, err := range client.Stream(asUser(t.Context(), userToken), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser)) {
 		got = err
 	}
 	require.ErrorIs(t, got, a2apkg.ErrUnsupportedOperation)
-	require.Len(t, f.resumed, 1, "a FAILED session is not resumed")
+	require.NotErrorIs(t, got, pkga2a.ErrSessionBusy)
+
+	f.refuse = nil
+	f.sessions[sessionID].State = apiv1.RuntimeState_RUNTIME_STATE_FAILED
+	got = nil
+	for _, err := range client.Stream(asUser(t.Context(), userToken), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser)) {
+		got = err
+	}
+	require.ErrorIs(t, got, a2apkg.ErrUnsupportedOperation)
+	require.NotErrorIs(t, got, pkga2a.ErrSessionBusy)
+	require.Equal(t, 2, f.callCount("SendStreamingMessage"), "each refusal is the send's only attempt")
+	require.Zero(t, f.callCount("GetSession"), "a refused send asks nothing more of the controller")
 }
 
 // streamErr runs one turn and returns the events before the error, and the
@@ -432,13 +433,13 @@ func TestClient_GetTask_OverTheMessageSizeIsErrTaskTooLarge(t *testing.T) {
 // Agent's own namespace; one of another namespace is none.
 func TestClient_ListAgents_DefaultWorkspace(t *testing.T) {
 	f := newFakeKagent()
-	f.agents = []*apiv1alpha1.Agent{
+	f.agents = []*apiv1.Agent{
 		agent(t, "sre-agent", map[string]any{pkga2a.DefaultWorkspaceAnnotation: "kagent/platform"}, "sre-template", "kagent", readyCondition(true, "Ready", "")),
 		agent(t, "elsewhere", map[string]any{pkga2a.DefaultWorkspaceAnnotation: "org-acme/platform"}, "sre-template", "kagent", readyCondition(true, "Ready", "")),
 		agent(t, "malformed", map[string]any{pkga2a.DefaultWorkspaceAnnotation: "platform"}, "sre-template", "kagent", readyCondition(true, "Ready", "")),
 		agent(t, "plain", nil, "sre-template", "kagent", readyCondition(true, "Ready", "")),
 	}
-	f.templates = []*apiv1alpha1.AgentTemplate{template(t, "sre-template", nil, "default-model-config")}
+	f.templates = []*apiv1.AgentTemplate{template(t, "sre-template", nil, "default-model-config")}
 	client := f.serve(t, pkga2a.Config{})
 
 	agents, err := client.ListAgents(asUser(t.Context(), userToken))
@@ -450,9 +451,31 @@ func TestClient_ListAgents_DefaultWorkspace(t *testing.T) {
 	require.Equal(t, map[string]string{"sre-agent": "platform", "elsewhere": "", "malformed": "", "plain": ""}, defaults)
 }
 
+// The controller pages its Agent and AgentTemplate listings; the roster holds
+// every page, and an Agent whose template is on a later page still takes the
+// template's description.
+func TestClient_ListAgents_ReadsEveryPage(t *testing.T) {
+	f := newFakeKagent()
+	f.pageLimit = 2
+	for i := range 5 {
+		f.agents = append(f.agents, agent(t, fmt.Sprintf("agent-%d", i), nil, "template-4", "kagent", readyCondition(true, "Ready", "")))
+		f.templates = append(f.templates, template(t, fmt.Sprintf("template-%d", i), nil, "default-model-config"))
+	}
+	client := f.serve(t, pkga2a.Config{})
+
+	agents, err := client.ListAgents(asUser(t.Context(), userToken))
+	require.NoError(t, err)
+	require.Len(t, agents, 5)
+	for _, a := range agents {
+		require.Equal(t, "Investigates template-4", a.Description, a.Name)
+	}
+	require.Equal(t, 3, f.callCount("ListAgents"))
+	require.Equal(t, 3, f.callCount("ListAgentTemplates"))
+}
+
 func TestClient_ListAgents_ReadinessAndAnnotations(t *testing.T) {
 	f := newFakeKagent()
-	f.agents = []*apiv1alpha1.Agent{
+	f.agents = []*apiv1.Agent{
 		agent(t, "sre-agent", map[string]any{pkga2a.DisplayNameAnnotation: "SRE Agent", pkga2a.IconURLAnnotation: "https://icons.example/sre.png"},
 			"sre-template", "kagent", readyCondition(true, "Ready", "")),
 		agent(t, "compiling", nil, "sre-template", "kagent", readyCondition(false, "Preparing", "golden snapshot not taken yet")),
@@ -461,7 +484,7 @@ func TestClient_ListAgents_ReadinessAndAnnotations(t *testing.T) {
 		withLatestSuccessfulRevision(agent(t, "updating", nil, "sre-template", "kagent",
 			readyCondition(false, "ActorTemplatePending", "waiting for the ActorTemplate golden snapshot")), "updating-rev-1"),
 	}
-	f.templates = []*apiv1alpha1.AgentTemplate{
+	f.templates = []*apiv1.AgentTemplate{
 		template(t, "sre-template", nil, "default-model-config"),
 		template(t, "branded", map[string]any{pkga2a.DisplayNameAnnotation: "Branded", pkga2a.IconURLAnnotation: "https://icons.example/branded.png"}, "other-model-config"),
 	}
@@ -531,7 +554,7 @@ func TestClient_ListAgents_InlineTemplate(t *testing.T) {
 	spec := inline.GetResource().GetValue().GetFields()["spec"].GetStructValue()
 	delete(spec.GetFields(), "templateRef")
 	spec.GetFields()["template"] = structValue(t, map[string]any{"description": "Embedded", "modelConfig": map[string]any{"name": "embedded-model"}})
-	f.agents = []*apiv1alpha1.Agent{inline}
+	f.agents = []*apiv1.Agent{inline}
 	client := f.serve(t, pkga2a.Config{})
 
 	agents, err := client.ListAgents(asUser(t.Context(), userToken))
@@ -547,12 +570,12 @@ func TestClient_ListAgents_InlineTemplate(t *testing.T) {
 func tenantsFake(t *testing.T) *fakeKagent {
 	t.Helper()
 	f := newFakeKagent()
-	f.agents = []*apiv1alpha1.Agent{
+	f.agents = []*apiv1.Agent{
 		agent(t, "sre-agent", nil, "sre-template", "kagent", readyCondition(true, "Ready", "")),
 		inNamespace(agent(t, "billing", map[string]any{pkga2a.DisplayNameAnnotation: "Billing"}, "acme-template", "kagent", readyCondition(true, "Ready", "")), "org-acme"),
 		inNamespace(agent(t, "billing", nil, "beta-template", "kagent", readyCondition(true, "Ready", "")), "org-beta"),
 	}
-	f.templates = []*apiv1alpha1.AgentTemplate{
+	f.templates = []*apiv1.AgentTemplate{
 		template(t, "sre-template", nil, "default-model-config"),
 		inNamespace(template(t, "acme-template", nil, "acme-model"), "org-acme"),
 		inNamespace(template(t, "beta-template", nil, "beta-model"), "org-beta"),
@@ -672,7 +695,7 @@ var knownOrganizations = organizationNames{
 func organizationsFake(t *testing.T) *fakeKagent {
 	t.Helper()
 	f := newFakeKagent()
-	f.agents = []*apiv1alpha1.Agent{
+	f.agents = []*apiv1.Agent{
 		inNamespace(agent(t, "billing", nil, "acme-template", "kagent", readyCondition(true, "Ready", "")), "org-acme"),
 		inNamespace(agent(t, "ledger", nil, "payments-template", "kagent", readyCondition(true, "Ready", "")), "agents-payments-x7k2p"),
 		inNamespace(agent(t, "ledger", nil, "payments-template", "kagent", readyCondition(true, "Ready", "")), "agents-payments-b3c4d"),
@@ -872,7 +895,7 @@ func TestClient_StartSession_ThroughAgentManagerIdempotentPerRequestID(t *testin
 
 func TestClient_StartSession_WaitsForReady(t *testing.T) {
 	f := readyFake(t)
-	f.createState = apiv1alpha1.RuntimeState_RUNTIME_STATE_CREATING
+	f.createState = apiv1.RuntimeState_RUNTIME_STATE_CREATING
 	client := f.serve(t, pkga2a.Config{})
 
 	session, err := client.StartSession(asUser(t.Context(), userToken), "sre-agent", "req-1", "", workspaces.Grant{})
@@ -1026,7 +1049,7 @@ func TestClient_GetSessionBeingDeletedIsNotFound(t *testing.T) {
 	client := f.serve(t, pkga2a.Config{})
 	ctx := asUser(t.Context(), userToken)
 	f.mu.Lock()
-	f.sessions[sessionID].State = apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETING
+	f.sessions[sessionID].State = apiv1.RuntimeState_RUNTIME_STATE_DELETING
 	f.mu.Unlock()
 
 	_, err := client.GetSession(ctx, sessionID)
@@ -1044,7 +1067,7 @@ func TestClient_CreateAndRevokeShare(t *testing.T) {
 	require.NotEmpty(t, share.Token)
 	require.Nil(t, f.sharedTTL[0], "no ttl asks for a share that never expires")
 	require.True(t, share.ExpiresAt.IsZero())
-	require.Equal(t, []apiv1alpha1.SessionSharePermission{apiv1alpha1.SessionSharePermission_SESSION_SHARE_PERMISSION_READ_WRITE}, f.sharedAs,
+	require.Equal(t, []apiv1.SessionSharePermission{apiv1.SessionSharePermission_SESSION_SHARE_PERMISSION_READ_WRITE}, f.sharedAs,
 		"a collaborator sends and cancels turns, which a read-only share refuses")
 	require.Equal(t, []string{"Bearer " + userToken}, f.lastMD("CreateSessionShare").Get("authorization"))
 
@@ -1256,12 +1279,12 @@ func TestClientStreamPassesRequestMetadataAndRequestedExtensions(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, values, fake.requestMetadata)
-	require.Equal(t, []string{pkga2a.HITLExtensionURI, requested}, fake.requestExtensions, "the caller's extensions are requested next to HITL")
+	require.Equal(t, []string{pkga2a.HITLExtensionURI, pkga2a.UsageExtensionURI, requested}, fake.requestExtensions, "the caller's extensions are requested next to the gateway's")
 	for _, err := range client.StreamWithConfig(asUser(t.Context(), userToken), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
 		require.NoError(t, err)
 	}
 	require.Empty(t, fake.requestMetadata)
-	require.Equal(t, []string{pkga2a.HITLExtensionURI}, fake.requestExtensions, "a call without a caller requests HITL alone")
+	require.Equal(t, []string{pkga2a.HITLExtensionURI, pkga2a.UsageExtensionURI}, fake.requestExtensions, "a call without a caller requests the gateway's extensions alone")
 	for _, err := range client.StreamWithConfig(pkga2a.WithClientExtensions(ctx), sessionID, a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("ping")), nil) {
 		require.NoError(t, err)
 	}

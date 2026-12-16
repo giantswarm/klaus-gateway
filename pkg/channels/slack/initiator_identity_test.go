@@ -320,9 +320,8 @@ func (k *ownedKagent) CreateShare(context.Context, string, time.Duration) (pkga2
 func (k *ownedKagent) RevokeShare(context.Context, string) error { return nil }
 
 // A collaborator's reply, with the initiator signed out and no share stored
-// yet, is refused with the note. The binding reconcile does not read the
-// collaborator's NotFound as a lost conversation: no "starting fresh", and the
-// initiator's binding stays.
+// yet, is refused with the note before it is sent: no "starting fresh", and
+// the initiator's binding stays.
 func TestInitiator_CollaboratorWithoutShareKeepsTheBinding(t *testing.T) {
 	fake := newFakeSlackAPI()
 	fakeURL := fake.server(t).URL
@@ -354,7 +353,7 @@ func TestInitiator_CollaboratorWithoutShareKeepsTheBinding(t *testing.T) {
 	require.Equal(t, "inst-1", row.AgentInstanceID, "the initiator's binding stays")
 	kagent.mu.Lock()
 	defer kagent.mu.Unlock()
-	require.Empty(t, kagent.gotAs, "the binding reconcile does not ask as the collaborator")
+	require.Empty(t, kagent.gotAs, "nothing asks the controller as the collaborator")
 	require.Zero(t, kagent.created, "no session is created under the collaborator's token")
 	require.Zero(t, kagent.streamed)
 }

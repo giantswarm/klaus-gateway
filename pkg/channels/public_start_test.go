@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 	"sync"
@@ -55,6 +56,16 @@ func (a managedAgent) StartSession(ctx context.Context, agentRef, requestID, nam
 		return pkga2a.Session{}, err
 	}
 	return a.starter.StartSession(ctx, bearer, target, requestID, name, grant)
+}
+
+// Stream answers a new task's send into a Session agent-manager's controller
+// no longer has as kagent does, with TaskNotFound; any other send plays the
+// fake's turn.
+func (a managedAgent) Stream(ctx context.Context, sessionID string, msg *a2apkg.Message) iter.Seq2[a2apkg.Event, error] {
+	if msg.TaskID == "" && !a.manager.live(sessionID) {
+		return func(yield func(a2apkg.Event, error) bool) { yield(nil, a2apkg.ErrTaskNotFound) }
+	}
+	return a.fakeAgent.Stream(ctx, sessionID, msg)
 }
 
 func (a managedAgent) GetSession(_ context.Context, id string) (pkga2a.Session, error) {
@@ -290,9 +301,8 @@ func TestSessionFor_AThreadStartsAFreshSessionAfterItsSessionWasDeleted(t *testi
 			require.NoError(t, err)
 			require.True(t, reset)
 		},
-		"deleted elsewhere": func(t *testing.T, gateway *channels.Facade, manager *upgradingManager, session string) {
+		"deleted elsewhere": func(_ *testing.T, _ *channels.Facade, manager *upgradingManager, session string) {
 			manager.deleteSession(session)
-			require.Equal(t, channels.BindingCleared, gateway.ReconcileBinding(t.Context(), slackMsg("still there?")))
 		},
 	}
 	for deletion, deleteSession := range deletions {

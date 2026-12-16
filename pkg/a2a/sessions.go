@@ -1,6 +1,7 @@
 package a2a
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,7 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 	"github.com/giantswarm/klaus-gateway/pkg/workspaces"
 )
 
@@ -19,21 +20,19 @@ type Session struct {
 	// ID is the controller-assigned UUID. It is also the A2A context id every
 	// message of the conversation carries.
 	ID string
-	// State is the controller's runtime state (READY, SUSPENDED, ...).
+	// State is the controller's runtime state (READY, FAILED, ...). An idle
+	// session stays READY: its runtime suspends and resumes underneath it.
 	State string
 	// Failure explains a FAILED session.
 	Failure string
 }
 
-// Ready reports whether the session can take a turn. A SUSPENDED session is
-// as good as READY: Stream resumes it before the send.
+// Ready reports whether the session can take a turn.
 func (s Session) Ready() bool {
-	return s.State == apiv1alpha1.RuntimeState_RUNTIME_STATE_READY.String() ||
-		s.State == apiv1alpha1.RuntimeState_RUNTIME_STATE_SUSPENDED.String()
+	return s.State == apiv1.RuntimeState_RUNTIME_STATE_READY.String()
 }
 
-// sessionReadyTimeout bounds the wait for a freshly created or resumed
-// session to reach READY: the controller converges it synchronously, so the
+// sessionReadyTimeout bounds the wait for a freshly created session to reach READY: the controller converges it synchronously, so the
 // poll only covers a create that was interrupted and retried.
 const sessionReadyTimeout = 90 * time.Second
 
@@ -119,11 +118,11 @@ func (c *Client) awaitReady(ctx context.Context, session Session) (Session, erro
 	deadline := time.Now().Add(sessionReadyTimeout)
 	for {
 		switch session.State {
-		case apiv1alpha1.RuntimeState_RUNTIME_STATE_READY.String(), apiv1alpha1.RuntimeState_RUNTIME_STATE_SUSPENDED.String():
+		case apiv1.RuntimeState_RUNTIME_STATE_READY.String():
 			return session, nil
-		case apiv1alpha1.RuntimeState_RUNTIME_STATE_FAILED.String():
+		case apiv1.RuntimeState_RUNTIME_STATE_FAILED.String():
 			return session, fmt.Errorf("a2a: Session %s failed: %s", session.ID, session.Failure)
-		case apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETING.String(), apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETED.String():
+		case apiv1.RuntimeState_RUNTIME_STATE_DELETING.String(), apiv1.RuntimeState_RUNTIME_STATE_DELETED.String():
 			return session, fmt.Errorf("%w: %s is %s", ErrSessionNotFound, session.ID, session.State)
 		}
 		if time.Now().After(deadline) {
@@ -151,7 +150,7 @@ func (c *Client) GetSession(ctx context.Context, id string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	resp, err := c.sessions.GetSession(callCtx, &apiv1alpha1.GetSessionRequest{SessionId: id})
+	resp, err := c.sessions.GetSession(callCtx, &apiv1.GetSessionRequest{SessionId: id})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return Session{}, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
@@ -160,44 +159,8 @@ func (c *Client) GetSession(ctx context.Context, id string) (Session, error) {
 	}
 	session := fromProtoSession(resp.GetSession())
 	switch session.State {
-	case apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETING.String(), apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETED.String():
+	case apiv1.RuntimeState_RUNTIME_STATE_DELETING.String(), apiv1.RuntimeState_RUNTIME_STATE_DELETED.String():
 		return Session{}, fmt.Errorf("%w: %s is %s", ErrSessionNotFound, id, session.State)
-	}
-	return session, nil
-}
-
-// ResumeSession resumes a SUSPENDED session and returns once it is READY. A
-// suspended session accepts no task until then.
-func (c *Client) ResumeSession(ctx context.Context, id string) (Session, error) {
-	callCtx, err := c.serviceCtx(ctx)
-	if err != nil {
-		return Session{}, err
-	}
-	resp, err := c.sessions.ResumeSession(callCtx, &apiv1alpha1.ResumeSessionRequest{SessionId: id})
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			return Session{}, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
-		}
-		return Session{}, fmt.Errorf("a2a: resume Session %s: %w", id, err)
-	}
-	session := fromProtoSession(resp.GetSession())
-	deadline := time.Now().Add(sessionReadyTimeout)
-	for session.State != apiv1alpha1.RuntimeState_RUNTIME_STATE_READY.String() {
-		if session.State == apiv1alpha1.RuntimeState_RUNTIME_STATE_FAILED.String() {
-			return session, fmt.Errorf("a2a: Session %s failed: %s", id, session.Failure)
-		}
-		if time.Now().After(deadline) {
-			return session, fmt.Errorf("a2a: Session %s is still %s after %s", id, session.State, sessionReadyTimeout)
-		}
-		select {
-		case <-ctx.Done():
-			return session, ctx.Err()
-		case <-time.After(sessionPollInterval):
-		}
-		session, err = c.GetSession(ctx, id)
-		if err != nil {
-			return session, err
-		}
 	}
 	return session, nil
 }
@@ -209,7 +172,7 @@ func (c *Client) DeleteSession(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.sessions.DeleteSession(callCtx, &apiv1alpha1.DeleteSessionRequest{SessionId: id})
+	_, err = c.sessions.DeleteSession(callCtx, &apiv1.DeleteSessionRequest{SessionId: id})
 	if err != nil && status.Code(err) != codes.NotFound {
 		return fmt.Errorf("a2a: delete Session %s: %w", id, err)
 	}
@@ -239,6 +202,10 @@ func (e *ShareRefusedError) Error() string {
 	return fmt.Sprintf("a2a: share Session %s refused: %s", e.SessionID, e.Reason)
 }
 
+// shareRefusedReason stands in for the controller's reason when its refusal
+// to share a Session carries none.
+const shareRefusedReason = "This Session cannot be shared: only the person who started it can send messages to its agent."
+
 // ShareRefusal returns the controller's reason when err is its refusal to
 // share a Session.
 func ShareRefusal(err error) (string, bool) {
@@ -260,9 +227,9 @@ func (c *Client) CreateShare(ctx context.Context, sessionID string, ttl time.Dur
 	if err != nil {
 		return Share{}, err
 	}
-	req := &apiv1alpha1.CreateSessionShareRequest{
+	req := &apiv1.CreateSessionShareRequest{
 		SessionId:  sessionID,
-		Permission: apiv1alpha1.SessionSharePermission_SESSION_SHARE_PERMISSION_READ_WRITE,
+		Permission: apiv1.SessionSharePermission_SESSION_SHARE_PERMISSION_READ_WRITE,
 	}
 	if ttl > 0 {
 		req.Ttl = durationpb.New(ttl)
@@ -273,7 +240,7 @@ func (c *Client) CreateShare(ctx context.Context, sessionID string, ttl time.Dur
 		case codes.NotFound:
 			return Share{}, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 		case codes.FailedPrecondition:
-			return Share{}, &ShareRefusedError{SessionID: sessionID, Reason: status.Convert(err).Message()}
+			return Share{}, &ShareRefusedError{SessionID: sessionID, Reason: cmp.Or(status.Convert(err).Message(), shareRefusedReason)}
 		}
 		return Share{}, fmt.Errorf("a2a: share Session %s: %w", sessionID, err)
 	}
@@ -294,7 +261,7 @@ func (c *Client) RevokeShare(ctx context.Context, shareID string) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.sessions.RevokeSessionShare(callCtx, &apiv1alpha1.RevokeSessionShareRequest{ShareId: shareID})
+	_, err = c.sessions.RevokeSessionShare(callCtx, &apiv1.RevokeSessionShareRequest{ShareId: shareID})
 	if err != nil && status.Code(err) != codes.NotFound {
 		return fmt.Errorf("a2a: revoke Session share %s: %w", shareID, err)
 	}
@@ -306,7 +273,7 @@ func IsNotFound(err error) bool {
 	return errors.Is(err, ErrSessionNotFound)
 }
 
-func fromProtoSession(pb *apiv1alpha1.Session) Session {
+func fromProtoSession(pb *apiv1.Session) Session {
 	session := Session{ID: pb.GetId(), State: pb.GetState().String()}
 	if f := pb.GetFailure(); f != nil {
 		session.Failure = f.GetMessage()
