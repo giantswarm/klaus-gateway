@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 )
 
 // Annotations the Generic agent chart writes on an Agent, or on the
@@ -144,8 +144,8 @@ func (c *Client) AgentModel(ctx context.Context, agentRef string) (model, provid
 	if err != nil {
 		return "", "", err
 	}
-	resp, err := c.models.GetModelConfig(callCtx, &apiv1alpha1.GetModelConfigRequest{
-		Ref: &apiv1alpha1.ResourceReference{Namespace: info.Namespace, Name: info.ModelConfig},
+	resp, err := c.models.GetModelConfig(callCtx, &apiv1.GetModelConfigRequest{
+		Ref: &apiv1.ResourceReference{Namespace: info.Namespace, Name: info.ModelConfig},
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("a2a: get ModelConfig %s/%s: %w", info.Namespace, info.ModelConfig, err)
@@ -228,25 +228,59 @@ func (c *Client) fetchRoster(ctx context.Context) ([]AgentInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	listed, err := c.agents.ListAgents(callCtx, &apiv1alpha1.ListAgentsRequest{})
+	listed, err := listPages(func(page *apiv1.PageRequest) ([]*apiv1.Agent, *apiv1.PageResponse, error) {
+		resp, err := c.agents.ListAgents(callCtx, &apiv1.ListAgentsRequest{Page: page})
+		return resp.GetAgents(), resp.GetPage(), err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("a2a: list Agents: %w", err)
 	}
-	templates, err := c.templates.ListAgentTemplates(callCtx, &apiv1alpha1.ListAgentTemplatesRequest{})
+	templates, err := listPages(func(page *apiv1.PageRequest) ([]*apiv1.AgentTemplate, *apiv1.PageResponse, error) {
+		resp, err := c.templates.ListAgentTemplates(callCtx, &apiv1.ListAgentTemplatesRequest{Page: page})
+		return resp.GetAgentTemplates(), resp.GetPage(), err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("a2a: list AgentTemplates: %w", err)
 	}
-	byRef := make(map[string]*apiv1alpha1.AgentTemplate, len(templates.GetAgentTemplates()))
-	for _, t := range templates.GetAgentTemplates() {
+	byRef := make(map[string]*apiv1.AgentTemplate, len(templates))
+	for _, t := range templates {
 		byRef[t.GetRef().GetNamespace()+"/"+t.GetRef().GetName()] = t
 	}
-	agents := make([]AgentInfo, 0, len(listed.GetAgents()))
-	for _, a := range listed.GetAgents() {
+	agents := make([]AgentInfo, 0, len(listed))
+	for _, a := range listed {
 		info := c.agentInfo(a, byRef)
 		c.looks.put(info)
 		agents = append(agents, info)
 	}
 	return agents, nil
+}
+
+// listPageSize is the page size the roster asks for: the controller's maximum.
+const listPageSize = 100
+
+// listPages calls list for every page of a paged kagent listing and returns
+// the items of all of them. A page token the controller hands back twice ends
+// the listing with an error instead of looping.
+func listPages[T any](list func(page *apiv1.PageRequest) ([]T, *apiv1.PageResponse, error)) ([]T, error) {
+	var all []T
+	seen := map[string]bool{}
+	page := &apiv1.PageRequest{Limit: listPageSize}
+	for {
+		items, next, err := list(page)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, items...)
+		token := next.GetNextPageToken()
+		if token == "" {
+			return all, nil
+		}
+		if seen[token] {
+			return nil, fmt.Errorf("the controller repeated page token %q", token)
+		}
+		seen[token] = true
+		page = &apiv1.PageRequest{Limit: listPageSize, PageToken: token}
+	}
 }
 
 // agentInfo derives the roster entry from an Agent: the annotations from its
@@ -256,7 +290,7 @@ func (c *Client) fetchRoster(ctx context.Context) ([]AgentInfo, error) {
 // status. An Agent is selectable once it has a latestSuccessfulRevision: kagent
 // starts new Sessions on that revision while a newer one prepares (Ready=False,
 // ActorTemplatePending), as the kagent UI does; one without needs Ready=True.
-func (c *Client) agentInfo(a *apiv1alpha1.Agent, templates map[string]*apiv1alpha1.AgentTemplate) AgentInfo {
+func (c *Client) agentInfo(a *apiv1.Agent, templates map[string]*apiv1.AgentTemplate) AgentInfo {
 	resource := a.GetResource().GetValue().AsMap()
 	spec := nested(resource, "spec")
 	annotations := nested(nested(resource, "metadata"), "annotations")

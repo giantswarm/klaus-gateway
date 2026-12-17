@@ -47,12 +47,13 @@ or `helm/`. Add a line when a review finds a new one.
   or share revoke under a collaborator's token without a share gets NotFound for a session
   that exists. Never read that as "gone": do not clear the binding, report a reset or log a
   revoke on it. Only the creator's token, or a share, makes the answer mean something (#356).
-- **kagent 1.2.2 and later report token usage only on the artifact.** `kagent.dev/a2a/usage`
-  rides on an artifact update's artifact metadata, once per LLM call; status updates and the
-  task's own metadata do not carry it. Read it there, or every turn counts 0 tokens and `usage`
-  has nothing to show (#397). The artifacts of a whole Task carry it too (a2a-go keeps artifact
-  metadata): from a whole Task count only the artifacts whose usage the stream did not deliver,
-  by artifact ID (#401).
+- **kagent 2.0 reports a task's token usage as a lifetime total.** The kagent, claude and
+  codex runtimes write `https://kagent.dev/extensions/usage/v1` on the status update that ends
+  an execution and on the stored task's metadata, covering the whole task: a later value
+  replaces an earlier one, never adds to it. A turn counts what a total adds to the last one it
+  saw, from the stored task's total when its stream continues a task. The per-call
+  `kagent.dev/a2a/usage` the Go ADK still writes on artifacts is not read: only the kagent
+  runtime writes it, and beside the total it would count a call twice (giantswarm#39525).
 - **A turn that an approval resumes streams the approved call's result, not the call.** The
   call arrived in the turn that asked for approval. The writer of the resumed turn takes it
   from the pending task (`approvedCalls`, replayed at the start of `run()`), and that replay
@@ -276,11 +277,11 @@ or `helm/`. Add a line when a review finds a new one.
   live (a GET and a compare-and-set on Valkey), bounded by the dedup store timeout. When the
   store fails, the pod marks the notice in its own memory with a warning, so a person may hear
   it once per pod, and a store failure never suppresses it (#690).
-- **The starting-fresh notice follows the binding's clear.** Every reply that continues a
-  conversation reconciles the thread's binding with the controller before its turn. The reply
-  whose compare-and-set clears the binding of a Session the controller no longer has posts the
-  notice; a reply that finds no binding, or one bound to another Session since its read, posts
-  none. So one reply per lost Session posts it across the pods sharing the store and across
+- **The starting-fresh notice follows the binding's clear.** A reply that continues a
+  conversation and is refused with `TaskNotFound` asks the controller for the Session it sent
+  to. The reply whose compare-and-set clears the binding of a Session the controller no longer
+  has posts the notice; a reply that finds no binding, or one bound to another Session since its
+  send, posts none. So one reply per lost Session posts it across the pods sharing the store and across
   restarts, with no mark kept anywhere. A crash between the clear and the post loses the
   notice: Slack's `chat.postMessage` takes no idempotency key, so the notice is at most once
   rather than at least once (#695).

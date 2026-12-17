@@ -2,9 +2,9 @@
 // versions:
 // 	protoc-gen-go v1.36.12
 // 	protoc        (unknown)
-// source: kagent/api/v1alpha1/models.proto
+// source: kagent/api/v1/models.proto
 
-package apiv1alpha1
+package apiv1
 
 import (
 	reflect "reflect"
@@ -33,7 +33,7 @@ type SecretMaterial struct {
 
 func (x *SecretMaterial) Reset() {
 	*x = SecretMaterial{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[0]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45,7 +45,7 @@ func (x *SecretMaterial) String() string {
 func (*SecretMaterial) ProtoMessage() {}
 
 func (x *SecretMaterial) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[0]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58,7 +58,7 @@ func (x *SecretMaterial) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SecretMaterial.ProtoReflect.Descriptor instead.
 func (*SecretMaterial) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{0}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *SecretMaterial) GetName() string {
@@ -90,7 +90,7 @@ type ListModelConfigsRequest struct {
 
 func (x *ListModelConfigsRequest) Reset() {
 	*x = ListModelConfigsRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[1]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -102,7 +102,7 @@ func (x *ListModelConfigsRequest) String() string {
 func (*ListModelConfigsRequest) ProtoMessage() {}
 
 func (x *ListModelConfigsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[1]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -115,7 +115,7 @@ func (x *ListModelConfigsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListModelConfigsRequest.ProtoReflect.Descriptor instead.
 func (*ListModelConfigsRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{1}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{1}
 }
 
 type ModelConfig struct {
@@ -128,7 +128,7 @@ type ModelConfig struct {
 
 func (x *ModelConfig) Reset() {
 	*x = ModelConfig{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[2]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -140,7 +140,7 @@ func (x *ModelConfig) String() string {
 func (*ModelConfig) ProtoMessage() {}
 
 func (x *ModelConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[2]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -153,7 +153,7 @@ func (x *ModelConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelConfig.ProtoReflect.Descriptor instead.
 func (*ModelConfig) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{2}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *ModelConfig) GetRef() *ResourceReference {
@@ -179,7 +179,7 @@ type ListModelConfigsResponse struct {
 
 func (x *ListModelConfigsResponse) Reset() {
 	*x = ListModelConfigsResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[3]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -191,7 +191,7 @@ func (x *ListModelConfigsResponse) String() string {
 func (*ListModelConfigsResponse) ProtoMessage() {}
 
 func (x *ListModelConfigsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[3]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -204,7 +204,7 @@ func (x *ListModelConfigsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListModelConfigsResponse.ProtoReflect.Descriptor instead.
 func (*ListModelConfigsResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{3}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ListModelConfigsResponse) GetModelConfigs() []*ModelConfig {
@@ -223,7 +223,7 @@ type GetModelConfigRequest struct {
 
 func (x *GetModelConfigRequest) Reset() {
 	*x = GetModelConfigRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[4]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -235,7 +235,7 @@ func (x *GetModelConfigRequest) String() string {
 func (*GetModelConfigRequest) ProtoMessage() {}
 
 func (x *GetModelConfigRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[4]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -248,7 +248,7 @@ func (x *GetModelConfigRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetModelConfigRequest.ProtoReflect.Descriptor instead.
 func (*GetModelConfigRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{4}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *GetModelConfigRequest) GetRef() *ResourceReference {
@@ -267,7 +267,7 @@ type GetModelConfigResponse struct {
 
 func (x *GetModelConfigResponse) Reset() {
 	*x = GetModelConfigResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[5]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -279,7 +279,7 @@ func (x *GetModelConfigResponse) String() string {
 func (*GetModelConfigResponse) ProtoMessage() {}
 
 func (x *GetModelConfigResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[5]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -292,7 +292,7 @@ func (x *GetModelConfigResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetModelConfigResponse.ProtoReflect.Descriptor instead.
 func (*GetModelConfigResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{5}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *GetModelConfigResponse) GetModelConfig() *ModelConfig {
@@ -314,7 +314,7 @@ type CreateModelConfigRequest struct {
 
 func (x *CreateModelConfigRequest) Reset() {
 	*x = CreateModelConfigRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[6]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -326,7 +326,7 @@ func (x *CreateModelConfigRequest) String() string {
 func (*CreateModelConfigRequest) ProtoMessage() {}
 
 func (x *CreateModelConfigRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[6]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -339,7 +339,7 @@ func (x *CreateModelConfigRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateModelConfigRequest.ProtoReflect.Descriptor instead.
 func (*CreateModelConfigRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{6}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *CreateModelConfigRequest) GetRef() *ResourceReference {
@@ -379,7 +379,7 @@ type CreateModelConfigResponse struct {
 
 func (x *CreateModelConfigResponse) Reset() {
 	*x = CreateModelConfigResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[7]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -391,7 +391,7 @@ func (x *CreateModelConfigResponse) String() string {
 func (*CreateModelConfigResponse) ProtoMessage() {}
 
 func (x *CreateModelConfigResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[7]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -404,7 +404,7 @@ func (x *CreateModelConfigResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateModelConfigResponse.ProtoReflect.Descriptor instead.
 func (*CreateModelConfigResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{7}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CreateModelConfigResponse) GetModelConfig() *ModelConfig {
@@ -426,7 +426,7 @@ type UpdateModelConfigRequest struct {
 
 func (x *UpdateModelConfigRequest) Reset() {
 	*x = UpdateModelConfigRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[8]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -438,7 +438,7 @@ func (x *UpdateModelConfigRequest) String() string {
 func (*UpdateModelConfigRequest) ProtoMessage() {}
 
 func (x *UpdateModelConfigRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[8]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -451,7 +451,7 @@ func (x *UpdateModelConfigRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateModelConfigRequest.ProtoReflect.Descriptor instead.
 func (*UpdateModelConfigRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{8}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *UpdateModelConfigRequest) GetRef() *ResourceReference {
@@ -491,7 +491,7 @@ type UpdateModelConfigResponse struct {
 
 func (x *UpdateModelConfigResponse) Reset() {
 	*x = UpdateModelConfigResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[9]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -503,7 +503,7 @@ func (x *UpdateModelConfigResponse) String() string {
 func (*UpdateModelConfigResponse) ProtoMessage() {}
 
 func (x *UpdateModelConfigResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[9]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -516,7 +516,7 @@ func (x *UpdateModelConfigResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateModelConfigResponse.ProtoReflect.Descriptor instead.
 func (*UpdateModelConfigResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{9}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *UpdateModelConfigResponse) GetModelConfig() *ModelConfig {
@@ -535,7 +535,7 @@ type DeleteModelConfigRequest struct {
 
 func (x *DeleteModelConfigRequest) Reset() {
 	*x = DeleteModelConfigRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[10]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -547,7 +547,7 @@ func (x *DeleteModelConfigRequest) String() string {
 func (*DeleteModelConfigRequest) ProtoMessage() {}
 
 func (x *DeleteModelConfigRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[10]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -560,7 +560,7 @@ func (x *DeleteModelConfigRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteModelConfigRequest.ProtoReflect.Descriptor instead.
 func (*DeleteModelConfigRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{10}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *DeleteModelConfigRequest) GetRef() *ResourceReference {
@@ -578,7 +578,7 @@ type DeleteModelConfigResponse struct {
 
 func (x *DeleteModelConfigResponse) Reset() {
 	*x = DeleteModelConfigResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[11]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -590,7 +590,7 @@ func (x *DeleteModelConfigResponse) String() string {
 func (*DeleteModelConfigResponse) ProtoMessage() {}
 
 func (x *DeleteModelConfigResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[11]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -603,7 +603,7 @@ func (x *DeleteModelConfigResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteModelConfigResponse.ProtoReflect.Descriptor instead.
 func (*DeleteModelConfigResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{11}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{11}
 }
 
 type ProviderDefinition struct {
@@ -618,7 +618,7 @@ type ProviderDefinition struct {
 
 func (x *ProviderDefinition) Reset() {
 	*x = ProviderDefinition{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[12]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -630,7 +630,7 @@ func (x *ProviderDefinition) String() string {
 func (*ProviderDefinition) ProtoMessage() {}
 
 func (x *ProviderDefinition) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[12]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -643,7 +643,7 @@ func (x *ProviderDefinition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProviderDefinition.ProtoReflect.Descriptor instead.
 func (*ProviderDefinition) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{12}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ProviderDefinition) GetName() string {
@@ -682,7 +682,7 @@ type ListSupportedModelProvidersRequest struct {
 
 func (x *ListSupportedModelProvidersRequest) Reset() {
 	*x = ListSupportedModelProvidersRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[13]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -694,7 +694,7 @@ func (x *ListSupportedModelProvidersRequest) String() string {
 func (*ListSupportedModelProvidersRequest) ProtoMessage() {}
 
 func (x *ListSupportedModelProvidersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[13]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -707,7 +707,7 @@ func (x *ListSupportedModelProvidersRequest) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use ListSupportedModelProvidersRequest.ProtoReflect.Descriptor instead.
 func (*ListSupportedModelProvidersRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{13}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{13}
 }
 
 type ListSupportedModelProvidersResponse struct {
@@ -719,7 +719,7 @@ type ListSupportedModelProvidersResponse struct {
 
 func (x *ListSupportedModelProvidersResponse) Reset() {
 	*x = ListSupportedModelProvidersResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[14]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -731,7 +731,7 @@ func (x *ListSupportedModelProvidersResponse) String() string {
 func (*ListSupportedModelProvidersResponse) ProtoMessage() {}
 
 func (x *ListSupportedModelProvidersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[14]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -744,7 +744,7 @@ func (x *ListSupportedModelProvidersResponse) ProtoReflect() protoreflect.Messag
 
 // Deprecated: Use ListSupportedModelProvidersResponse.ProtoReflect.Descriptor instead.
 func (*ListSupportedModelProvidersResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{14}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ListSupportedModelProvidersResponse) GetProviders() []*ProviderDefinition {
@@ -765,7 +765,7 @@ type ConfiguredProvider struct {
 
 func (x *ConfiguredProvider) Reset() {
 	*x = ConfiguredProvider{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[15]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -777,7 +777,7 @@ func (x *ConfiguredProvider) String() string {
 func (*ConfiguredProvider) ProtoMessage() {}
 
 func (x *ConfiguredProvider) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[15]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -790,7 +790,7 @@ func (x *ConfiguredProvider) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfiguredProvider.ProtoReflect.Descriptor instead.
 func (*ConfiguredProvider) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{15}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ConfiguredProvider) GetName() string {
@@ -822,7 +822,7 @@ type ListConfiguredProvidersRequest struct {
 
 func (x *ListConfiguredProvidersRequest) Reset() {
 	*x = ListConfiguredProvidersRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[16]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -834,7 +834,7 @@ func (x *ListConfiguredProvidersRequest) String() string {
 func (*ListConfiguredProvidersRequest) ProtoMessage() {}
 
 func (x *ListConfiguredProvidersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[16]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -847,7 +847,7 @@ func (x *ListConfiguredProvidersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListConfiguredProvidersRequest.ProtoReflect.Descriptor instead.
 func (*ListConfiguredProvidersRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{16}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{16}
 }
 
 type ListConfiguredProvidersResponse struct {
@@ -859,7 +859,7 @@ type ListConfiguredProvidersResponse struct {
 
 func (x *ListConfiguredProvidersResponse) Reset() {
 	*x = ListConfiguredProvidersResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[17]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -871,7 +871,7 @@ func (x *ListConfiguredProvidersResponse) String() string {
 func (*ListConfiguredProvidersResponse) ProtoMessage() {}
 
 func (x *ListConfiguredProvidersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[17]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -884,7 +884,7 @@ func (x *ListConfiguredProvidersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListConfiguredProvidersResponse.ProtoReflect.Descriptor instead.
 func (*ListConfiguredProvidersResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{17}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ListConfiguredProvidersResponse) GetProviders() []*ConfiguredProvider {
@@ -904,7 +904,7 @@ type ListProviderModelsRequest struct {
 
 func (x *ListProviderModelsRequest) Reset() {
 	*x = ListProviderModelsRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[18]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -916,7 +916,7 @@ func (x *ListProviderModelsRequest) String() string {
 func (*ListProviderModelsRequest) ProtoMessage() {}
 
 func (x *ListProviderModelsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[18]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -929,7 +929,7 @@ func (x *ListProviderModelsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListProviderModelsRequest.ProtoReflect.Descriptor instead.
 func (*ListProviderModelsRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{18}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ListProviderModelsRequest) GetProviderName() string {
@@ -956,7 +956,7 @@ type ListProviderModelsResponse struct {
 
 func (x *ListProviderModelsResponse) Reset() {
 	*x = ListProviderModelsResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[19]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -968,7 +968,7 @@ func (x *ListProviderModelsResponse) String() string {
 func (*ListProviderModelsResponse) ProtoMessage() {}
 
 func (x *ListProviderModelsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[19]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -981,7 +981,7 @@ func (x *ListProviderModelsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListProviderModelsResponse.ProtoReflect.Descriptor instead.
 func (*ListProviderModelsResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{19}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ListProviderModelsResponse) GetProvider() string {
@@ -1008,7 +1008,7 @@ type ModelInfo struct {
 
 func (x *ModelInfo) Reset() {
 	*x = ModelInfo{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[20]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1020,7 +1020,7 @@ func (x *ModelInfo) String() string {
 func (*ModelInfo) ProtoMessage() {}
 
 func (x *ModelInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[20]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1033,7 +1033,7 @@ func (x *ModelInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelInfo.ProtoReflect.Descriptor instead.
 func (*ModelInfo) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{20}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ModelInfo) GetName() string {
@@ -1060,7 +1060,7 @@ type ProviderModels struct {
 
 func (x *ProviderModels) Reset() {
 	*x = ProviderModels{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[21]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1072,7 +1072,7 @@ func (x *ProviderModels) String() string {
 func (*ProviderModels) ProtoMessage() {}
 
 func (x *ProviderModels) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[21]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1085,7 +1085,7 @@ func (x *ProviderModels) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProviderModels.ProtoReflect.Descriptor instead.
 func (*ProviderModels) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{21}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ProviderModels) GetProvider() string {
@@ -1110,7 +1110,7 @@ type ListSupportedModelsRequest struct {
 
 func (x *ListSupportedModelsRequest) Reset() {
 	*x = ListSupportedModelsRequest{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[22]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1122,7 +1122,7 @@ func (x *ListSupportedModelsRequest) String() string {
 func (*ListSupportedModelsRequest) ProtoMessage() {}
 
 func (x *ListSupportedModelsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[22]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1135,7 +1135,7 @@ func (x *ListSupportedModelsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSupportedModelsRequest.ProtoReflect.Descriptor instead.
 func (*ListSupportedModelsRequest) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{22}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{22}
 }
 
 type ListSupportedModelsResponse struct {
@@ -1147,7 +1147,7 @@ type ListSupportedModelsResponse struct {
 
 func (x *ListSupportedModelsResponse) Reset() {
 	*x = ListSupportedModelsResponse{}
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[23]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1159,7 +1159,7 @@ func (x *ListSupportedModelsResponse) String() string {
 func (*ListSupportedModelsResponse) ProtoMessage() {}
 
 func (x *ListSupportedModelsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kagent_api_v1alpha1_models_proto_msgTypes[23]
+	mi := &file_kagent_api_v1_models_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1172,7 +1172,7 @@ func (x *ListSupportedModelsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSupportedModelsResponse.ProtoReflect.Descriptor instead.
 func (*ListSupportedModelsResponse) Descriptor() ([]byte, []int) {
-	return file_kagent_api_v1alpha1_models_proto_rawDescGZIP(), []int{23}
+	return file_kagent_api_v1_models_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ListSupportedModelsResponse) GetProviders() []*ProviderModels {
@@ -1182,59 +1182,59 @@ func (x *ListSupportedModelsResponse) GetProviders() []*ProviderModels {
 	return nil
 }
 
-var File_kagent_api_v1alpha1_models_proto protoreflect.FileDescriptor
+var File_kagent_api_v1_models_proto protoreflect.FileDescriptor
 
-const file_kagent_api_v1alpha1_models_proto_rawDesc = "" +
+const file_kagent_api_v1_models_proto_rawDesc = "" +
 	"\n" +
-	" kagent/api/v1alpha1/models.proto\x12\x13kagent.api.v1alpha1\x1a kagent/api/v1alpha1/common.proto\"L\n" +
+	"\x1akagent/api/v1/models.proto\x12\rkagent.api.v1\x1a\x1akagent/api/v1/common.proto\"L\n" +
 	"\x0eSecretMaterial\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\tR\x05value\"\x19\n" +
-	"\x17ListModelConfigsRequest\"\x8a\x01\n" +
-	"\vModelConfig\x128\n" +
-	"\x03ref\x18\x01 \x01(\v2&.kagent.api.v1alpha1.ResourceReferenceR\x03ref\x12A\n" +
-	"\bresource\x18\x02 \x01(\v2%.kagent.api.v1alpha1.StructuredObjectR\bresource\"a\n" +
-	"\x18ListModelConfigsResponse\x12E\n" +
-	"\rmodel_configs\x18\x01 \x03(\v2 .kagent.api.v1alpha1.ModelConfigR\fmodelConfigs\"Q\n" +
-	"\x15GetModelConfigRequest\x128\n" +
-	"\x03ref\x18\x01 \x01(\v2&.kagent.api.v1alpha1.ResourceReferenceR\x03ref\"]\n" +
-	"\x16GetModelConfigResponse\x12C\n" +
-	"\fmodel_config\x18\x01 \x01(\v2 .kagent.api.v1alpha1.ModelConfigR\vmodelConfig\"\xef\x01\n" +
-	"\x18CreateModelConfigRequest\x128\n" +
-	"\x03ref\x18\x01 \x01(\v2&.kagent.api.v1alpha1.ResourceReferenceR\x03ref\x12A\n" +
-	"\bresource\x18\x02 \x01(\v2%.kagent.api.v1alpha1.StructuredObjectR\bresource\x12\x17\n" +
-	"\aapi_key\x18\x03 \x01(\tR\x06apiKey\x12=\n" +
-	"\asecrets\x18\x04 \x03(\v2#.kagent.api.v1alpha1.SecretMaterialR\asecrets\"`\n" +
-	"\x19CreateModelConfigResponse\x12C\n" +
-	"\fmodel_config\x18\x01 \x01(\v2 .kagent.api.v1alpha1.ModelConfigR\vmodelConfig\"\x80\x02\n" +
-	"\x18UpdateModelConfigRequest\x128\n" +
-	"\x03ref\x18\x01 \x01(\v2&.kagent.api.v1alpha1.ResourceReferenceR\x03ref\x12A\n" +
-	"\bresource\x18\x02 \x01(\v2%.kagent.api.v1alpha1.StructuredObjectR\bresource\x12\x1c\n" +
-	"\aapi_key\x18\x03 \x01(\tH\x00R\x06apiKey\x88\x01\x01\x12=\n" +
-	"\asecrets\x18\x04 \x03(\v2#.kagent.api.v1alpha1.SecretMaterialR\asecretsB\n" +
+	"\x17ListModelConfigsRequest\"~\n" +
+	"\vModelConfig\x122\n" +
+	"\x03ref\x18\x01 \x01(\v2 .kagent.api.v1.ResourceReferenceR\x03ref\x12;\n" +
+	"\bresource\x18\x02 \x01(\v2\x1f.kagent.api.v1.StructuredObjectR\bresource\"[\n" +
+	"\x18ListModelConfigsResponse\x12?\n" +
+	"\rmodel_configs\x18\x01 \x03(\v2\x1a.kagent.api.v1.ModelConfigR\fmodelConfigs\"K\n" +
+	"\x15GetModelConfigRequest\x122\n" +
+	"\x03ref\x18\x01 \x01(\v2 .kagent.api.v1.ResourceReferenceR\x03ref\"W\n" +
+	"\x16GetModelConfigResponse\x12=\n" +
+	"\fmodel_config\x18\x01 \x01(\v2\x1a.kagent.api.v1.ModelConfigR\vmodelConfig\"\xdd\x01\n" +
+	"\x18CreateModelConfigRequest\x122\n" +
+	"\x03ref\x18\x01 \x01(\v2 .kagent.api.v1.ResourceReferenceR\x03ref\x12;\n" +
+	"\bresource\x18\x02 \x01(\v2\x1f.kagent.api.v1.StructuredObjectR\bresource\x12\x17\n" +
+	"\aapi_key\x18\x03 \x01(\tR\x06apiKey\x127\n" +
+	"\asecrets\x18\x04 \x03(\v2\x1d.kagent.api.v1.SecretMaterialR\asecrets\"Z\n" +
+	"\x19CreateModelConfigResponse\x12=\n" +
+	"\fmodel_config\x18\x01 \x01(\v2\x1a.kagent.api.v1.ModelConfigR\vmodelConfig\"\xee\x01\n" +
+	"\x18UpdateModelConfigRequest\x122\n" +
+	"\x03ref\x18\x01 \x01(\v2 .kagent.api.v1.ResourceReferenceR\x03ref\x12;\n" +
+	"\bresource\x18\x02 \x01(\v2\x1f.kagent.api.v1.StructuredObjectR\bresource\x12\x1c\n" +
+	"\aapi_key\x18\x03 \x01(\tH\x00R\x06apiKey\x88\x01\x01\x127\n" +
+	"\asecrets\x18\x04 \x03(\v2\x1d.kagent.api.v1.SecretMaterialR\asecretsB\n" +
 	"\n" +
-	"\b_api_key\"`\n" +
-	"\x19UpdateModelConfigResponse\x12C\n" +
-	"\fmodel_config\x18\x01 \x01(\v2 .kagent.api.v1alpha1.ModelConfigR\vmodelConfig\"T\n" +
-	"\x18DeleteModelConfigRequest\x128\n" +
-	"\x03ref\x18\x01 \x01(\v2&.kagent.api.v1alpha1.ResourceReferenceR\x03ref\"\x1b\n" +
+	"\b_api_key\"Z\n" +
+	"\x19UpdateModelConfigResponse\x12=\n" +
+	"\fmodel_config\x18\x01 \x01(\v2\x1a.kagent.api.v1.ModelConfigR\vmodelConfig\"N\n" +
+	"\x18DeleteModelConfigRequest\x122\n" +
+	"\x03ref\x18\x01 \x01(\v2 .kagent.api.v1.ResourceReferenceR\x03ref\"\x1b\n" +
 	"\x19DeleteModelConfigResponse\"\x8e\x01\n" +
 	"\x12ProviderDefinition\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12'\n" +
 	"\x0frequired_params\x18\x03 \x03(\tR\x0erequiredParams\x12'\n" +
 	"\x0foptional_params\x18\x04 \x03(\tR\x0eoptionalParams\"$\n" +
-	"\"ListSupportedModelProvidersRequest\"l\n" +
-	"#ListSupportedModelProvidersResponse\x12E\n" +
-	"\tproviders\x18\x01 \x03(\v2'.kagent.api.v1alpha1.ProviderDefinitionR\tproviders\"X\n" +
+	"\"ListSupportedModelProvidersRequest\"f\n" +
+	"#ListSupportedModelProvidersResponse\x12?\n" +
+	"\tproviders\x18\x01 \x03(\v2!.kagent.api.v1.ProviderDefinitionR\tproviders\"X\n" +
 	"\x12ConfiguredProvider\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x1a\n" +
 	"\bendpoint\x18\x03 \x01(\tR\bendpoint\" \n" +
-	"\x1eListConfiguredProvidersRequest\"h\n" +
-	"\x1fListConfiguredProvidersResponse\x12E\n" +
-	"\tproviders\x18\x01 \x03(\v2'.kagent.api.v1alpha1.ConfiguredProviderR\tproviders\"Z\n" +
+	"\x1eListConfiguredProvidersRequest\"b\n" +
+	"\x1fListConfiguredProvidersResponse\x12?\n" +
+	"\tproviders\x18\x01 \x03(\v2!.kagent.api.v1.ConfiguredProviderR\tproviders\"Z\n" +
 	"\x19ListProviderModelsRequest\x12#\n" +
 	"\rprovider_name\x18\x01 \x01(\tR\fproviderName\x12\x18\n" +
 	"\arefresh\x18\x02 \x01(\bR\arefresh\"P\n" +
@@ -1243,103 +1243,103 @@ const file_kagent_api_v1alpha1_models_proto_rawDesc = "" +
 	"\x06models\x18\x02 \x03(\tR\x06models\"J\n" +
 	"\tModelInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12)\n" +
-	"\x10function_calling\x18\x02 \x01(\bR\x0ffunctionCalling\"d\n" +
+	"\x10function_calling\x18\x02 \x01(\bR\x0ffunctionCalling\"^\n" +
 	"\x0eProviderModels\x12\x1a\n" +
-	"\bprovider\x18\x01 \x01(\tR\bprovider\x126\n" +
-	"\x06models\x18\x02 \x03(\v2\x1e.kagent.api.v1alpha1.ModelInfoR\x06models\"\x1c\n" +
-	"\x1aListSupportedModelsRequest\"`\n" +
-	"\x1bListSupportedModelsResponse\x12A\n" +
-	"\tproviders\x18\x01 \x03(\v2#.kagent.api.v1alpha1.ProviderModelsR\tproviders2\xd1\b\n" +
-	"\fModelService\x12o\n" +
-	"\x10ListModelConfigs\x12,.kagent.api.v1alpha1.ListModelConfigsRequest\x1a-.kagent.api.v1alpha1.ListModelConfigsResponse\x12i\n" +
-	"\x0eGetModelConfig\x12*.kagent.api.v1alpha1.GetModelConfigRequest\x1a+.kagent.api.v1alpha1.GetModelConfigResponse\x12r\n" +
-	"\x11CreateModelConfig\x12-.kagent.api.v1alpha1.CreateModelConfigRequest\x1a..kagent.api.v1alpha1.CreateModelConfigResponse\x12r\n" +
-	"\x11UpdateModelConfig\x12-.kagent.api.v1alpha1.UpdateModelConfigRequest\x1a..kagent.api.v1alpha1.UpdateModelConfigResponse\x12r\n" +
-	"\x11DeleteModelConfig\x12-.kagent.api.v1alpha1.DeleteModelConfigRequest\x1a..kagent.api.v1alpha1.DeleteModelConfigResponse\x12\x90\x01\n" +
-	"\x1bListSupportedModelProviders\x127.kagent.api.v1alpha1.ListSupportedModelProvidersRequest\x1a8.kagent.api.v1alpha1.ListSupportedModelProvidersResponse\x12\x84\x01\n" +
-	"\x17ListConfiguredProviders\x123.kagent.api.v1alpha1.ListConfiguredProvidersRequest\x1a4.kagent.api.v1alpha1.ListConfiguredProvidersResponse\x12u\n" +
-	"\x12ListProviderModels\x12..kagent.api.v1alpha1.ListProviderModelsRequest\x1a/.kagent.api.v1alpha1.ListProviderModelsResponse\x12x\n" +
-	"\x13ListSupportedModels\x12/.kagent.api.v1alpha1.ListSupportedModelsRequest\x1a0.kagent.api.v1alpha1.ListSupportedModelsResponseB\xe8\x01\n" +
-	"\x17com.kagent.api.v1alpha1B\vModelsProtoP\x01ZRgithub.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1;apiv1alpha1\xa2\x02\x03KAX\xaa\x02\x13Kagent.Api.V1alpha1\xca\x02\x13Kagent\\Api\\V1alpha1\xe2\x02\x1fKagent\\Api\\V1alpha1\\GPBMetadata\xea\x02\x15Kagent::Api::V1alpha1b\x06proto3"
+	"\bprovider\x18\x01 \x01(\tR\bprovider\x120\n" +
+	"\x06models\x18\x02 \x03(\v2\x18.kagent.api.v1.ModelInfoR\x06models\"\x1c\n" +
+	"\x1aListSupportedModelsRequest\"Z\n" +
+	"\x1bListSupportedModelsResponse\x12;\n" +
+	"\tproviders\x18\x01 \x03(\v2\x1d.kagent.api.v1.ProviderModelsR\tproviders2\xe4\a\n" +
+	"\fModelService\x12c\n" +
+	"\x10ListModelConfigs\x12&.kagent.api.v1.ListModelConfigsRequest\x1a'.kagent.api.v1.ListModelConfigsResponse\x12]\n" +
+	"\x0eGetModelConfig\x12$.kagent.api.v1.GetModelConfigRequest\x1a%.kagent.api.v1.GetModelConfigResponse\x12f\n" +
+	"\x11CreateModelConfig\x12'.kagent.api.v1.CreateModelConfigRequest\x1a(.kagent.api.v1.CreateModelConfigResponse\x12f\n" +
+	"\x11UpdateModelConfig\x12'.kagent.api.v1.UpdateModelConfigRequest\x1a(.kagent.api.v1.UpdateModelConfigResponse\x12f\n" +
+	"\x11DeleteModelConfig\x12'.kagent.api.v1.DeleteModelConfigRequest\x1a(.kagent.api.v1.DeleteModelConfigResponse\x12\x84\x01\n" +
+	"\x1bListSupportedModelProviders\x121.kagent.api.v1.ListSupportedModelProvidersRequest\x1a2.kagent.api.v1.ListSupportedModelProvidersResponse\x12x\n" +
+	"\x17ListConfiguredProviders\x12-.kagent.api.v1.ListConfiguredProvidersRequest\x1a..kagent.api.v1.ListConfiguredProvidersResponse\x12i\n" +
+	"\x12ListProviderModels\x12(.kagent.api.v1.ListProviderModelsRequest\x1a).kagent.api.v1.ListProviderModelsResponse\x12l\n" +
+	"\x13ListSupportedModels\x12).kagent.api.v1.ListSupportedModelsRequest\x1a*.kagent.api.v1.ListSupportedModelsResponseB\xbe\x01\n" +
+	"\x11com.kagent.api.v1B\vModelsProtoP\x01ZFgithub.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1;apiv1\xa2\x02\x03KAX\xaa\x02\rKagent.Api.V1\xca\x02\rKagent\\Api\\V1\xe2\x02\x19Kagent\\Api\\V1\\GPBMetadata\xea\x02\x0fKagent::Api::V1b\x06proto3"
 
 var (
-	file_kagent_api_v1alpha1_models_proto_rawDescOnce sync.Once
-	file_kagent_api_v1alpha1_models_proto_rawDescData []byte
+	file_kagent_api_v1_models_proto_rawDescOnce sync.Once
+	file_kagent_api_v1_models_proto_rawDescData []byte
 )
 
-func file_kagent_api_v1alpha1_models_proto_rawDescGZIP() []byte {
-	file_kagent_api_v1alpha1_models_proto_rawDescOnce.Do(func() {
-		file_kagent_api_v1alpha1_models_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_kagent_api_v1alpha1_models_proto_rawDesc), len(file_kagent_api_v1alpha1_models_proto_rawDesc)))
+func file_kagent_api_v1_models_proto_rawDescGZIP() []byte {
+	file_kagent_api_v1_models_proto_rawDescOnce.Do(func() {
+		file_kagent_api_v1_models_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_kagent_api_v1_models_proto_rawDesc), len(file_kagent_api_v1_models_proto_rawDesc)))
 	})
-	return file_kagent_api_v1alpha1_models_proto_rawDescData
+	return file_kagent_api_v1_models_proto_rawDescData
 }
 
-var file_kagent_api_v1alpha1_models_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
-var file_kagent_api_v1alpha1_models_proto_goTypes = []any{
-	(*SecretMaterial)(nil),                      // 0: kagent.api.v1alpha1.SecretMaterial
-	(*ListModelConfigsRequest)(nil),             // 1: kagent.api.v1alpha1.ListModelConfigsRequest
-	(*ModelConfig)(nil),                         // 2: kagent.api.v1alpha1.ModelConfig
-	(*ListModelConfigsResponse)(nil),            // 3: kagent.api.v1alpha1.ListModelConfigsResponse
-	(*GetModelConfigRequest)(nil),               // 4: kagent.api.v1alpha1.GetModelConfigRequest
-	(*GetModelConfigResponse)(nil),              // 5: kagent.api.v1alpha1.GetModelConfigResponse
-	(*CreateModelConfigRequest)(nil),            // 6: kagent.api.v1alpha1.CreateModelConfigRequest
-	(*CreateModelConfigResponse)(nil),           // 7: kagent.api.v1alpha1.CreateModelConfigResponse
-	(*UpdateModelConfigRequest)(nil),            // 8: kagent.api.v1alpha1.UpdateModelConfigRequest
-	(*UpdateModelConfigResponse)(nil),           // 9: kagent.api.v1alpha1.UpdateModelConfigResponse
-	(*DeleteModelConfigRequest)(nil),            // 10: kagent.api.v1alpha1.DeleteModelConfigRequest
-	(*DeleteModelConfigResponse)(nil),           // 11: kagent.api.v1alpha1.DeleteModelConfigResponse
-	(*ProviderDefinition)(nil),                  // 12: kagent.api.v1alpha1.ProviderDefinition
-	(*ListSupportedModelProvidersRequest)(nil),  // 13: kagent.api.v1alpha1.ListSupportedModelProvidersRequest
-	(*ListSupportedModelProvidersResponse)(nil), // 14: kagent.api.v1alpha1.ListSupportedModelProvidersResponse
-	(*ConfiguredProvider)(nil),                  // 15: kagent.api.v1alpha1.ConfiguredProvider
-	(*ListConfiguredProvidersRequest)(nil),      // 16: kagent.api.v1alpha1.ListConfiguredProvidersRequest
-	(*ListConfiguredProvidersResponse)(nil),     // 17: kagent.api.v1alpha1.ListConfiguredProvidersResponse
-	(*ListProviderModelsRequest)(nil),           // 18: kagent.api.v1alpha1.ListProviderModelsRequest
-	(*ListProviderModelsResponse)(nil),          // 19: kagent.api.v1alpha1.ListProviderModelsResponse
-	(*ModelInfo)(nil),                           // 20: kagent.api.v1alpha1.ModelInfo
-	(*ProviderModels)(nil),                      // 21: kagent.api.v1alpha1.ProviderModels
-	(*ListSupportedModelsRequest)(nil),          // 22: kagent.api.v1alpha1.ListSupportedModelsRequest
-	(*ListSupportedModelsResponse)(nil),         // 23: kagent.api.v1alpha1.ListSupportedModelsResponse
-	(*ResourceReference)(nil),                   // 24: kagent.api.v1alpha1.ResourceReference
-	(*StructuredObject)(nil),                    // 25: kagent.api.v1alpha1.StructuredObject
+var file_kagent_api_v1_models_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_kagent_api_v1_models_proto_goTypes = []any{
+	(*SecretMaterial)(nil),                      // 0: kagent.api.v1.SecretMaterial
+	(*ListModelConfigsRequest)(nil),             // 1: kagent.api.v1.ListModelConfigsRequest
+	(*ModelConfig)(nil),                         // 2: kagent.api.v1.ModelConfig
+	(*ListModelConfigsResponse)(nil),            // 3: kagent.api.v1.ListModelConfigsResponse
+	(*GetModelConfigRequest)(nil),               // 4: kagent.api.v1.GetModelConfigRequest
+	(*GetModelConfigResponse)(nil),              // 5: kagent.api.v1.GetModelConfigResponse
+	(*CreateModelConfigRequest)(nil),            // 6: kagent.api.v1.CreateModelConfigRequest
+	(*CreateModelConfigResponse)(nil),           // 7: kagent.api.v1.CreateModelConfigResponse
+	(*UpdateModelConfigRequest)(nil),            // 8: kagent.api.v1.UpdateModelConfigRequest
+	(*UpdateModelConfigResponse)(nil),           // 9: kagent.api.v1.UpdateModelConfigResponse
+	(*DeleteModelConfigRequest)(nil),            // 10: kagent.api.v1.DeleteModelConfigRequest
+	(*DeleteModelConfigResponse)(nil),           // 11: kagent.api.v1.DeleteModelConfigResponse
+	(*ProviderDefinition)(nil),                  // 12: kagent.api.v1.ProviderDefinition
+	(*ListSupportedModelProvidersRequest)(nil),  // 13: kagent.api.v1.ListSupportedModelProvidersRequest
+	(*ListSupportedModelProvidersResponse)(nil), // 14: kagent.api.v1.ListSupportedModelProvidersResponse
+	(*ConfiguredProvider)(nil),                  // 15: kagent.api.v1.ConfiguredProvider
+	(*ListConfiguredProvidersRequest)(nil),      // 16: kagent.api.v1.ListConfiguredProvidersRequest
+	(*ListConfiguredProvidersResponse)(nil),     // 17: kagent.api.v1.ListConfiguredProvidersResponse
+	(*ListProviderModelsRequest)(nil),           // 18: kagent.api.v1.ListProviderModelsRequest
+	(*ListProviderModelsResponse)(nil),          // 19: kagent.api.v1.ListProviderModelsResponse
+	(*ModelInfo)(nil),                           // 20: kagent.api.v1.ModelInfo
+	(*ProviderModels)(nil),                      // 21: kagent.api.v1.ProviderModels
+	(*ListSupportedModelsRequest)(nil),          // 22: kagent.api.v1.ListSupportedModelsRequest
+	(*ListSupportedModelsResponse)(nil),         // 23: kagent.api.v1.ListSupportedModelsResponse
+	(*ResourceReference)(nil),                   // 24: kagent.api.v1.ResourceReference
+	(*StructuredObject)(nil),                    // 25: kagent.api.v1.StructuredObject
 }
-var file_kagent_api_v1alpha1_models_proto_depIdxs = []int32{
-	24, // 0: kagent.api.v1alpha1.ModelConfig.ref:type_name -> kagent.api.v1alpha1.ResourceReference
-	25, // 1: kagent.api.v1alpha1.ModelConfig.resource:type_name -> kagent.api.v1alpha1.StructuredObject
-	2,  // 2: kagent.api.v1alpha1.ListModelConfigsResponse.model_configs:type_name -> kagent.api.v1alpha1.ModelConfig
-	24, // 3: kagent.api.v1alpha1.GetModelConfigRequest.ref:type_name -> kagent.api.v1alpha1.ResourceReference
-	2,  // 4: kagent.api.v1alpha1.GetModelConfigResponse.model_config:type_name -> kagent.api.v1alpha1.ModelConfig
-	24, // 5: kagent.api.v1alpha1.CreateModelConfigRequest.ref:type_name -> kagent.api.v1alpha1.ResourceReference
-	25, // 6: kagent.api.v1alpha1.CreateModelConfigRequest.resource:type_name -> kagent.api.v1alpha1.StructuredObject
-	0,  // 7: kagent.api.v1alpha1.CreateModelConfigRequest.secrets:type_name -> kagent.api.v1alpha1.SecretMaterial
-	2,  // 8: kagent.api.v1alpha1.CreateModelConfigResponse.model_config:type_name -> kagent.api.v1alpha1.ModelConfig
-	24, // 9: kagent.api.v1alpha1.UpdateModelConfigRequest.ref:type_name -> kagent.api.v1alpha1.ResourceReference
-	25, // 10: kagent.api.v1alpha1.UpdateModelConfigRequest.resource:type_name -> kagent.api.v1alpha1.StructuredObject
-	0,  // 11: kagent.api.v1alpha1.UpdateModelConfigRequest.secrets:type_name -> kagent.api.v1alpha1.SecretMaterial
-	2,  // 12: kagent.api.v1alpha1.UpdateModelConfigResponse.model_config:type_name -> kagent.api.v1alpha1.ModelConfig
-	24, // 13: kagent.api.v1alpha1.DeleteModelConfigRequest.ref:type_name -> kagent.api.v1alpha1.ResourceReference
-	12, // 14: kagent.api.v1alpha1.ListSupportedModelProvidersResponse.providers:type_name -> kagent.api.v1alpha1.ProviderDefinition
-	15, // 15: kagent.api.v1alpha1.ListConfiguredProvidersResponse.providers:type_name -> kagent.api.v1alpha1.ConfiguredProvider
-	20, // 16: kagent.api.v1alpha1.ProviderModels.models:type_name -> kagent.api.v1alpha1.ModelInfo
-	21, // 17: kagent.api.v1alpha1.ListSupportedModelsResponse.providers:type_name -> kagent.api.v1alpha1.ProviderModels
-	1,  // 18: kagent.api.v1alpha1.ModelService.ListModelConfigs:input_type -> kagent.api.v1alpha1.ListModelConfigsRequest
-	4,  // 19: kagent.api.v1alpha1.ModelService.GetModelConfig:input_type -> kagent.api.v1alpha1.GetModelConfigRequest
-	6,  // 20: kagent.api.v1alpha1.ModelService.CreateModelConfig:input_type -> kagent.api.v1alpha1.CreateModelConfigRequest
-	8,  // 21: kagent.api.v1alpha1.ModelService.UpdateModelConfig:input_type -> kagent.api.v1alpha1.UpdateModelConfigRequest
-	10, // 22: kagent.api.v1alpha1.ModelService.DeleteModelConfig:input_type -> kagent.api.v1alpha1.DeleteModelConfigRequest
-	13, // 23: kagent.api.v1alpha1.ModelService.ListSupportedModelProviders:input_type -> kagent.api.v1alpha1.ListSupportedModelProvidersRequest
-	16, // 24: kagent.api.v1alpha1.ModelService.ListConfiguredProviders:input_type -> kagent.api.v1alpha1.ListConfiguredProvidersRequest
-	18, // 25: kagent.api.v1alpha1.ModelService.ListProviderModels:input_type -> kagent.api.v1alpha1.ListProviderModelsRequest
-	22, // 26: kagent.api.v1alpha1.ModelService.ListSupportedModels:input_type -> kagent.api.v1alpha1.ListSupportedModelsRequest
-	3,  // 27: kagent.api.v1alpha1.ModelService.ListModelConfigs:output_type -> kagent.api.v1alpha1.ListModelConfigsResponse
-	5,  // 28: kagent.api.v1alpha1.ModelService.GetModelConfig:output_type -> kagent.api.v1alpha1.GetModelConfigResponse
-	7,  // 29: kagent.api.v1alpha1.ModelService.CreateModelConfig:output_type -> kagent.api.v1alpha1.CreateModelConfigResponse
-	9,  // 30: kagent.api.v1alpha1.ModelService.UpdateModelConfig:output_type -> kagent.api.v1alpha1.UpdateModelConfigResponse
-	11, // 31: kagent.api.v1alpha1.ModelService.DeleteModelConfig:output_type -> kagent.api.v1alpha1.DeleteModelConfigResponse
-	14, // 32: kagent.api.v1alpha1.ModelService.ListSupportedModelProviders:output_type -> kagent.api.v1alpha1.ListSupportedModelProvidersResponse
-	17, // 33: kagent.api.v1alpha1.ModelService.ListConfiguredProviders:output_type -> kagent.api.v1alpha1.ListConfiguredProvidersResponse
-	19, // 34: kagent.api.v1alpha1.ModelService.ListProviderModels:output_type -> kagent.api.v1alpha1.ListProviderModelsResponse
-	23, // 35: kagent.api.v1alpha1.ModelService.ListSupportedModels:output_type -> kagent.api.v1alpha1.ListSupportedModelsResponse
+var file_kagent_api_v1_models_proto_depIdxs = []int32{
+	24, // 0: kagent.api.v1.ModelConfig.ref:type_name -> kagent.api.v1.ResourceReference
+	25, // 1: kagent.api.v1.ModelConfig.resource:type_name -> kagent.api.v1.StructuredObject
+	2,  // 2: kagent.api.v1.ListModelConfigsResponse.model_configs:type_name -> kagent.api.v1.ModelConfig
+	24, // 3: kagent.api.v1.GetModelConfigRequest.ref:type_name -> kagent.api.v1.ResourceReference
+	2,  // 4: kagent.api.v1.GetModelConfigResponse.model_config:type_name -> kagent.api.v1.ModelConfig
+	24, // 5: kagent.api.v1.CreateModelConfigRequest.ref:type_name -> kagent.api.v1.ResourceReference
+	25, // 6: kagent.api.v1.CreateModelConfigRequest.resource:type_name -> kagent.api.v1.StructuredObject
+	0,  // 7: kagent.api.v1.CreateModelConfigRequest.secrets:type_name -> kagent.api.v1.SecretMaterial
+	2,  // 8: kagent.api.v1.CreateModelConfigResponse.model_config:type_name -> kagent.api.v1.ModelConfig
+	24, // 9: kagent.api.v1.UpdateModelConfigRequest.ref:type_name -> kagent.api.v1.ResourceReference
+	25, // 10: kagent.api.v1.UpdateModelConfigRequest.resource:type_name -> kagent.api.v1.StructuredObject
+	0,  // 11: kagent.api.v1.UpdateModelConfigRequest.secrets:type_name -> kagent.api.v1.SecretMaterial
+	2,  // 12: kagent.api.v1.UpdateModelConfigResponse.model_config:type_name -> kagent.api.v1.ModelConfig
+	24, // 13: kagent.api.v1.DeleteModelConfigRequest.ref:type_name -> kagent.api.v1.ResourceReference
+	12, // 14: kagent.api.v1.ListSupportedModelProvidersResponse.providers:type_name -> kagent.api.v1.ProviderDefinition
+	15, // 15: kagent.api.v1.ListConfiguredProvidersResponse.providers:type_name -> kagent.api.v1.ConfiguredProvider
+	20, // 16: kagent.api.v1.ProviderModels.models:type_name -> kagent.api.v1.ModelInfo
+	21, // 17: kagent.api.v1.ListSupportedModelsResponse.providers:type_name -> kagent.api.v1.ProviderModels
+	1,  // 18: kagent.api.v1.ModelService.ListModelConfigs:input_type -> kagent.api.v1.ListModelConfigsRequest
+	4,  // 19: kagent.api.v1.ModelService.GetModelConfig:input_type -> kagent.api.v1.GetModelConfigRequest
+	6,  // 20: kagent.api.v1.ModelService.CreateModelConfig:input_type -> kagent.api.v1.CreateModelConfigRequest
+	8,  // 21: kagent.api.v1.ModelService.UpdateModelConfig:input_type -> kagent.api.v1.UpdateModelConfigRequest
+	10, // 22: kagent.api.v1.ModelService.DeleteModelConfig:input_type -> kagent.api.v1.DeleteModelConfigRequest
+	13, // 23: kagent.api.v1.ModelService.ListSupportedModelProviders:input_type -> kagent.api.v1.ListSupportedModelProvidersRequest
+	16, // 24: kagent.api.v1.ModelService.ListConfiguredProviders:input_type -> kagent.api.v1.ListConfiguredProvidersRequest
+	18, // 25: kagent.api.v1.ModelService.ListProviderModels:input_type -> kagent.api.v1.ListProviderModelsRequest
+	22, // 26: kagent.api.v1.ModelService.ListSupportedModels:input_type -> kagent.api.v1.ListSupportedModelsRequest
+	3,  // 27: kagent.api.v1.ModelService.ListModelConfigs:output_type -> kagent.api.v1.ListModelConfigsResponse
+	5,  // 28: kagent.api.v1.ModelService.GetModelConfig:output_type -> kagent.api.v1.GetModelConfigResponse
+	7,  // 29: kagent.api.v1.ModelService.CreateModelConfig:output_type -> kagent.api.v1.CreateModelConfigResponse
+	9,  // 30: kagent.api.v1.ModelService.UpdateModelConfig:output_type -> kagent.api.v1.UpdateModelConfigResponse
+	11, // 31: kagent.api.v1.ModelService.DeleteModelConfig:output_type -> kagent.api.v1.DeleteModelConfigResponse
+	14, // 32: kagent.api.v1.ModelService.ListSupportedModelProviders:output_type -> kagent.api.v1.ListSupportedModelProvidersResponse
+	17, // 33: kagent.api.v1.ModelService.ListConfiguredProviders:output_type -> kagent.api.v1.ListConfiguredProvidersResponse
+	19, // 34: kagent.api.v1.ModelService.ListProviderModels:output_type -> kagent.api.v1.ListProviderModelsResponse
+	23, // 35: kagent.api.v1.ModelService.ListSupportedModels:output_type -> kagent.api.v1.ListSupportedModelsResponse
 	27, // [27:36] is the sub-list for method output_type
 	18, // [18:27] is the sub-list for method input_type
 	18, // [18:18] is the sub-list for extension type_name
@@ -1347,28 +1347,28 @@ var file_kagent_api_v1alpha1_models_proto_depIdxs = []int32{
 	0,  // [0:18] is the sub-list for field type_name
 }
 
-func init() { file_kagent_api_v1alpha1_models_proto_init() }
-func file_kagent_api_v1alpha1_models_proto_init() {
-	if File_kagent_api_v1alpha1_models_proto != nil {
+func init() { file_kagent_api_v1_models_proto_init() }
+func file_kagent_api_v1_models_proto_init() {
+	if File_kagent_api_v1_models_proto != nil {
 		return
 	}
-	file_kagent_api_v1alpha1_common_proto_init()
-	file_kagent_api_v1alpha1_models_proto_msgTypes[8].OneofWrappers = []any{}
+	file_kagent_api_v1_common_proto_init()
+	file_kagent_api_v1_models_proto_msgTypes[8].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kagent_api_v1alpha1_models_proto_rawDesc), len(file_kagent_api_v1alpha1_models_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kagent_api_v1_models_proto_rawDesc), len(file_kagent_api_v1_models_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_kagent_api_v1alpha1_models_proto_goTypes,
-		DependencyIndexes: file_kagent_api_v1alpha1_models_proto_depIdxs,
-		MessageInfos:      file_kagent_api_v1alpha1_models_proto_msgTypes,
+		GoTypes:           file_kagent_api_v1_models_proto_goTypes,
+		DependencyIndexes: file_kagent_api_v1_models_proto_depIdxs,
+		MessageInfos:      file_kagent_api_v1_models_proto_msgTypes,
 	}.Build()
-	File_kagent_api_v1alpha1_models_proto = out.File
-	file_kagent_api_v1alpha1_models_proto_goTypes = nil
-	file_kagent_api_v1alpha1_models_proto_depIdxs = nil
+	File_kagent_api_v1_models_proto = out.File
+	file_kagent_api_v1_models_proto_goTypes = nil
+	file_kagent_api_v1_models_proto_depIdxs = nil
 }

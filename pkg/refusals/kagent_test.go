@@ -19,27 +19,27 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 	"github.com/giantswarm/klaus-gateway/pkg/refusals"
 )
 
 // fakeController answers SessionService/GetSession from sessions; a missing
 // id answers NotFound, as the controller does for a Session it never had.
 type fakeController struct {
-	sessions map[string]*apiv1alpha1.Session
+	sessions map[string]*apiv1.Session
 	calls    int
 }
 
 func (f *fakeController) Invoke(_ context.Context, method string, args, reply any, _ ...grpc.CallOption) error {
-	if method != apiv1alpha1.SessionService_GetSession_FullMethodName {
+	if method != apiv1.SessionService_GetSession_FullMethodName {
 		return status.Errorf(codes.Unimplemented, "%s", method)
 	}
 	f.calls++
-	session, ok := f.sessions[args.(*apiv1alpha1.GetSessionRequest).GetSessionId()]
+	session, ok := f.sessions[args.(*apiv1.GetSessionRequest).GetSessionId()]
 	if !ok {
 		return status.Error(codes.NotFound, "Session not found")
 	}
-	proto.Merge(reply.(*apiv1alpha1.GetSessionResponse), &apiv1alpha1.GetSessionResponse{Session: session})
+	proto.Merge(reply.(*apiv1.GetSessionResponse), &apiv1.GetSessionResponse{Session: session})
 	return nil
 }
 
@@ -54,11 +54,11 @@ func kagentSessions(t *testing.T, controller *fakeController) *refusals.KagentSe
 }
 
 func TestKagentSessions_DeletedSessionAnswersWithItsTombstone(t *testing.T) {
-	controller := &fakeController{sessions: map[string]*apiv1alpha1.Session{
+	controller := &fakeController{sessions: map[string]*apiv1.Session{
 		"short-lived": {
 			Id:    "short-lived",
-			State: apiv1alpha1.RuntimeState_RUNTIME_STATE_DELETED,
-			Agent: &apiv1alpha1.ResourceReference{Namespace: "org-otter", Name: "refusal-probe"},
+			State: apiv1.RuntimeState_RUNTIME_STATE_DELETED,
+			Agent: &apiv1.AgentProvenance{Ref: &apiv1.ResourceReference{Namespace: "org-otter", Name: "refusal-probe"}},
 		},
 	}}
 	sessions := kagentSessions(t, controller)

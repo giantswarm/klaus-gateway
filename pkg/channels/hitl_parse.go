@@ -23,16 +23,6 @@ const (
 	mdTypeFunctionResponse = "function_response"
 )
 
-// The artifact metadata key kagent sets for one LLM call's token usage: a flat
-// object with the camelCase field names below.
-const (
-	mdUsageCanonical = "kagent.dev/a2a/usage"
-
-	usagePromptTokens     = "promptTokenCount"
-	usageCompletionTokens = "candidatesTokenCount"
-	usageTotalTokens      = "totalTokenCount"
-)
-
 // The status message metadata key kagent sets on a failed task for the
 // runtime's class of the failure, such as connection_required (ClassifyFailure).
 const mdFailureReason = "kagent.dev/a2a/failure-reason"
@@ -274,21 +264,6 @@ func (p *HitlPrompt) summary() string {
 	return p.ToolName
 }
 
-// parseTokenUsage reads kagent's usage object from an artifact's metadata.
-// Returns nil when no usage object is present. Every field is optional (a
-// provider populates only what it reports).
-func parseTokenUsage(md map[string]any) *TokenUsage {
-	raw, ok := md[mdUsageCanonical].(map[string]any)
-	if !ok {
-		return nil
-	}
-	return &TokenUsage{
-		InputTokens:  mdInt(raw, usagePromptTokens),
-		OutputTokens: mdInt(raw, usageCompletionTokens),
-		TotalTokens:  mdInt(raw, usageTotalTokens),
-	}
-}
-
 // toolActivityDelta builds a DeltaToolActivity from a DataPart whose metadata
 // marks it a function_call or function_response, translating the kagent payload
 // into the neutral ToolActivity. Returns a zero delta when the part is not tool
@@ -336,13 +311,6 @@ const confirmationRequiredText = "requires confirmation, please approve or rejec
 func isConfirmationRequired(resp map[string]any) bool {
 	msg, _ := resp["error"].(string)
 	return strings.HasSuffix(msg, confirmationRequiredText)
-}
-
-// mdInt reads an integer usage field. A2A event metadata is JSON-decoded, so
-// numbers arrive as float64.
-func mdInt(md map[string]any, key string) int {
-	f, _ := md[key].(float64)
-	return int(f)
 }
 
 func firstString(md map[string]any, keys ...string) (string, bool) {

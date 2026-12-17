@@ -68,10 +68,6 @@ type Gateway interface {
 	// none of its tasks records usage.
 	SessionUsage(ctx context.Context, msg InboundMessage) (SessionUsage, bool, error)
 
-	// ReconcileBinding compares msg's thread's binding with the controller,
-	// clears it when the controller no longer has its Session, and reports
-	// which of the two it found.
-	ReconcileBinding(ctx context.Context, msg InboundMessage) BindingResult
 	// ResetSession deletes the thread's Session, so the next message
 	// starts a fresh one under a new request id; it reports whether one was
 	// deleted.
@@ -92,45 +88,17 @@ type Gateway interface {
 	ThreadRecords(ctx context.Context, channel string) ([]store.KeyEntry, error)
 }
 
-// BindingResult is what ReconcileBinding found of a thread's binding to a
-// Session.
-type BindingResult int
-
-const (
-	// BindingUnverified: the controller could not be asked or did not answer,
-	// the caller cannot see the Session, or the thread was bound to another
-	// Session meanwhile; the binding is left as it was.
-	BindingUnverified BindingResult = iota
-	// BindingConfirmed: the controller still has the bound Session, in any
-	// state but DELETING.
-	BindingConfirmed
-	// BindingCleared: the controller no longer has the bound Session, and this
-	// call cleared the binding.
-	BindingCleared
-	// BindingAbsent: the thread has no binding, never had one, or another
-	// call cleared it first.
-	BindingAbsent
-)
-
-func (r BindingResult) String() string {
-	switch r {
-	case BindingConfirmed:
-		return "confirmed"
-	case BindingCleared:
-		return "cleared"
-	case BindingAbsent:
-		return "absent"
-	default:
-		return "unverified"
-	}
-}
-
 // InboundMessage is the normalised shape each adapter hands to the gateway.
 type InboundMessage struct {
 	// UpdateTaskRecord applies the channel's queued input transition in the
 	// transaction that records the task. It may run again on a store conflict.
 	// It must only mutate the entry and perform no I/O.
 	UpdateTaskRecord func(*store.Entry) error `json:"-"`
+	// StartingFresh runs when the turn finds that the controller no longer
+	// has the thread's Session and its own write cleared the binding, before
+	// the message goes out again on a fresh Session: once across the
+	// processes sharing the store.
+	StartingFresh func() `json:"-"`
 
 	Channel   string
 	ChannelID string

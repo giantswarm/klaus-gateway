@@ -5,6 +5,8 @@ import (
 
 	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/stretchr/testify/require"
+
+	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 )
 
 func dataPart(t *testing.T, kagentType string, data map[string]any) *a2apkg.Part {
@@ -18,116 +20,103 @@ func dataPart(t *testing.T, kagentType string, data map[string]any) *a2apkg.Part
 // and never a value.
 func TestEventMetadataKeys(t *testing.T) {
 	ev := &a2apkg.TaskStatusUpdateEvent{
-		Metadata: map[string]any{mdUsageCanonical: map[string]any{"promptTokenCount": 3}, "kagent.dev/a2a/timeline-position": "x"},
+		Metadata: map[string]any{"kagent.dev/a2a/usage": map[string]any{"promptTokenCount": 3}, "kagent.dev/a2a/timeline-position": "x"},
 		Status: a2apkg.TaskStatus{
 			State:   a2apkg.TaskStateWorking,
 			Message: &a2apkg.Message{Metadata: map[string]any{mdTypeKagent: mdTypeFunctionCall}},
 		},
 	}
-	require.Equal(t, []string{"kagent.dev/a2a/timeline-position", mdUsageCanonical, "message." + mdTypeKagent}, eventMetadataKeys(ev))
+	require.Equal(t, []string{"kagent.dev/a2a/timeline-position", "kagent.dev/a2a/usage", "message." + mdTypeKagent}, eventMetadataKeys(ev))
 
 	task := &a2apkg.Task{
 		Metadata: map[string]any{"kagent.dev/a2a/task-created-at": "x"},
 		Status: a2apkg.TaskStatus{
 			State:   a2apkg.TaskStateCompleted,
-			Message: &a2apkg.Message{Metadata: map[string]any{mdUsageCanonical: map[string]any{}}},
+			Message: &a2apkg.Message{Metadata: map[string]any{"kagent.dev/a2a/usage": map[string]any{}}},
 		},
 	}
-	require.Equal(t, []string{"kagent.dev/a2a/task-created-at", "message." + mdUsageCanonical}, eventMetadataKeys(task),
+	require.Equal(t, []string{"kagent.dev/a2a/task-created-at", "message." + "kagent.dev/a2a/usage"}, eventMetadataKeys(task),
 		"a whole task's status message is a carrier too")
 
 	artifact := &a2apkg.TaskArtifactUpdateEvent{
 		Metadata: map[string]any{"kagent.dev/a2a/timeline-position": "x"},
-		Artifact: &a2apkg.Artifact{Metadata: map[string]any{mdUsageCanonical: map[string]any{}}},
+		Artifact: &a2apkg.Artifact{Metadata: map[string]any{"kagent.dev/a2a/usage": map[string]any{}}},
 	}
-	require.Equal(t, []string{"artifact." + mdUsageCanonical, "kagent.dev/a2a/timeline-position"}, eventMetadataKeys(artifact),
+	require.Equal(t, []string{"artifact." + "kagent.dev/a2a/usage", "kagent.dev/a2a/timeline-position"}, eventMetadataKeys(artifact),
 		"an artifact update's artifact is a carrier too")
 
 	require.Empty(t, eventMetadataKeys(&a2apkg.Task{}), "an event without metadata lists no key")
 }
 
-func usageMeta(prompt, completion, total float64) map[string]any {
-	return map[string]any{
-		mdUsageCanonical: map[string]any{
-			usagePromptTokens:     prompt,
-			usageCompletionTokens: completion,
-			usageTotalTokens:      total,
-		},
-	}
+const usageKey = pkga2a.UsageExtensionURI
+
+// usageMeta is the metadata kagent's usage extension writes: the task-lifetime
+// total.
+func usageMeta(input, output, reasoning, total float64) map[string]any {
+	return map[string]any{usageKey: map[string]any{
+		"inputTokens": input, "outputTokens": output, "reasoningTokens": reasoning,
+		"cachedInputTokens": float64(0), "totalTokens": total,
+	}}
 }
 
-// kagent puts each LLM call's usage on the artifact of an artifact update,
-// beside the text that call produced; it maps to one usage-only delta.
-func TestMapA2AEvent_ArtifactCarriesUsage(t *testing.T) {
-	ev := &a2apkg.TaskArtifactUpdateEvent{
-		Artifact: &a2apkg.Artifact{
-			ID:       "a1",
-			Metadata: usageMeta(10, 5, 15),
-			Parts:    a2apkg.ContentParts{a2apkg.NewTextPart("16 nodes")},
-		},
-	}
-
-	deltas := newEventMapper().deltas(ev)
-	require.Len(t, deltas, 2)
-	require.Equal(t, DeltaText, deltas[0].Kind)
-	require.Equal(t, "16 nodes", deltas[0].Content)
-	require.NotNil(t, deltas[1].Usage)
-	require.Equal(t, TokenUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}, *deltas[1].Usage)
-}
-
-// One usage delta per artifact that carries usage, so a turn of four LLM calls
-// sums four calls, never one call twice.
-func TestMapA2AEvent_OneUsageDeltaPerCall(t *testing.T) {
-	m := newEventMapper()
-	var usages []TokenUsage
-	for i := range 4 {
-		ev := &a2apkg.TaskArtifactUpdateEvent{Artifact: &a2apkg.Artifact{
-			ID:       a2apkg.ArtifactID(string(rune('a' + i))),
-			Metadata: usageMeta(float64(10*(i+1)), 1, float64(10*(i+1)+1)),
-		}}
-		for _, d := range m.deltas(ev) {
-			if d.Usage != nil {
-				usages = append(usages, *d.Usage)
-			}
-		}
-		// An artifact update without usage adds none.
-		for _, d := range m.deltas(&a2apkg.TaskArtifactUpdateEvent{Artifact: &a2apkg.Artifact{ID: "plain"}}) {
-			require.Nil(t, d.Usage)
-		}
-	}
-	require.Len(t, usages, 4)
-	require.Equal(t, 100, usages[0].InputTokens+usages[1].InputTokens+usages[2].InputTokens+usages[3].InputTokens)
-}
-
-// Usage is read from the artifact only: a status update or a whole task that
-// carried the key would be a second copy of a call already counted.
-func TestMapA2AEvent_UsageOnlyFromTheArtifact(t *testing.T) {
-	working := &a2apkg.TaskStatusUpdateEvent{
-		Metadata: usageMeta(3, 4, 7),
-		Status: a2apkg.TaskStatus{
-			State:   a2apkg.TaskStateWorking,
-			Message: &a2apkg.Message{Metadata: usageMeta(3, 4, 7)},
-		},
-	}
-	require.Empty(t, newEventMapper().deltas(working))
-
+// The status update that ends an execution carries the task's usage total;
+// it maps to a usage-only delta ahead of the state's own delta. Reasoning
+// tokens count as output.
+func TestMapA2AEvent_TerminalStatusCarriesTaskUsage(t *testing.T) {
 	completed := &a2apkg.TaskStatusUpdateEvent{
-		Metadata: usageMeta(10, 5, 15),
+		Metadata: usageMeta(10, 5, 2, 17),
 		Status:   a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 	}
 	deltas := newEventMapper().deltas(completed)
-	require.Len(t, deltas, 1)
-	require.True(t, deltas[0].Done)
-	require.Nil(t, deltas[0].Usage)
+	require.Len(t, deltas, 2)
+	require.Equal(t, TokenUsage{InputTokens: 10, OutputTokens: 7, TotalTokens: 17}, *deltas[0].Usage)
+	require.True(t, deltas[1].Done)
 
 	failed := &a2apkg.TaskStatusUpdateEvent{
-		Metadata: usageMeta(10, 5, 15),
+		Metadata: usageMeta(10, 5, 0, 15),
 		Status:   a2apkg.TaskStatus{State: a2apkg.TaskStateFailed},
 	}
 	deltas = newEventMapper().deltas(failed)
+	require.Len(t, deltas, 2)
+	require.Equal(t, TokenUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}, *deltas[0].Usage)
+	require.Error(t, deltas[1].Err)
+}
+
+// The value is the task's lifetime total, so a later one delivers only what it
+// adds: a task that pauses on a prompt and completes in the same stream
+// counts each token once.
+func TestMapA2AEvent_UsageAddsOnlyWhatTheTotalAdds(t *testing.T) {
+	m := newEventMapper()
+	paused := &a2apkg.TaskStatusUpdateEvent{Metadata: usageMeta(100, 20, 0, 120), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateInputRequired}}
+	completed := &a2apkg.TaskStatusUpdateEvent{Metadata: usageMeta(150, 30, 0, 180), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted}}
+	require.Equal(t, []TokenUsage{{InputTokens: 100, OutputTokens: 20, TotalTokens: 120}}, usagesOf(m.deltas(paused)))
+	require.Equal(t, []TokenUsage{{InputTokens: 50, OutputTokens: 10, TotalTokens: 60}}, usagesOf(m.deltas(completed)))
+	require.Empty(t, usagesOf(m.deltas(completed)), "the same total again adds nothing")
+}
+
+// The per-call key the Go ADK still writes on an artifact is not the task's
+// usage: counting it beside the extension's total would count a call twice.
+func TestMapA2AEvent_PerCallArtifactUsageIsNotCounted(t *testing.T) {
+	ev := &a2apkg.TaskArtifactUpdateEvent{Artifact: &a2apkg.Artifact{
+		ID:       "a1",
+		Metadata: map[string]any{"kagent.dev/a2a/usage": map[string]any{"promptTokenCount": float64(10)}},
+		Parts:    a2apkg.ContentParts{a2apkg.NewTextPart("16 nodes")},
+	}}
+	deltas := newEventMapper().deltas(ev)
 	require.Len(t, deltas, 1)
-	require.Error(t, deltas[0].Err)
+	require.Equal(t, "16 nodes", deltas[0].Content)
 	require.Nil(t, deltas[0].Usage)
+}
+
+// A stream that continues a task (a prompt's answer) starts with the stored
+// task, whose total is what earlier executions consumed: the turn counts from
+// it.
+func TestEventMapper_ResumedTaskCountsFromTheStoredTotal(t *testing.T) {
+	m := newEventMapper()
+	snapshot := &a2apkg.Task{ID: "t1", Metadata: usageMeta(100, 20, 0, 120), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateWorking}}
+	require.Empty(t, m.deltas(snapshot))
+	completed := &a2apkg.TaskStatusUpdateEvent{Metadata: usageMeta(160, 25, 0, 185), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted}}
+	require.Equal(t, []TokenUsage{{InputTokens: 60, OutputTokens: 5, TotalTokens: 65}}, usagesOf(m.deltas(completed)))
 }
 
 func TestMapA2AEvent_ArtifactTextAndToolActivity(t *testing.T) {
@@ -354,33 +343,6 @@ func TestEventMapper_ArtifactReplaceRendersTheRunOnce(t *testing.T) {
 	require.Equal(t, []string{"I'll look for ", "the right tools."}, got)
 }
 
-// The Go ADK streams a run as append chunks and re-sends it whole on the same
-// artifact. With the call's usage on that final replace, the run counts its
-// call once: one usage delta, its text not repeated.
-func TestEventMapper_ArtifactReplaceCountsTheCallOnce(t *testing.T) {
-	m := newEventMapper()
-	final := artifactUpdate("a", false, true, a2apkg.NewTextPart("I'll look for the right tools."))
-	final.Artifact.Metadata = usageMeta(120, 30, 150)
-	var usages []TokenUsage
-	var text []string
-	for _, ev := range []a2apkg.Event{
-		artifactUpdate("a", false, false, a2apkg.NewTextPart("I'll look for ")),
-		artifactUpdate("a", true, false, a2apkg.NewTextPart("the right tools.")),
-		final,
-	} {
-		for _, d := range m.deltas(ev) {
-			if d.Usage != nil {
-				usages = append(usages, *d.Usage)
-			}
-			if d.Kind == DeltaText && d.Content != "" {
-				text = append(text, d.Content)
-			}
-		}
-	}
-	require.Equal(t, []TokenUsage{{InputTokens: 120, OutputTokens: 30, TotalTokens: 150}}, usages)
-	require.Equal(t, []string{"I'll look for ", "the right tools."}, text)
-}
-
 func usagesOf(deltas []OutboundDelta) []TokenUsage {
 	var usages []TokenUsage
 	for _, d := range deltas {
@@ -393,35 +355,31 @@ func usagesOf(deltas []OutboundDelta) []TokenUsage {
 
 func completedTaskWithUsage() *a2apkg.Task {
 	return &a2apkg.Task{
-		ID:     "t1",
-		Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
+		ID:       "t1",
+		Metadata: usageMeta(300, 60, 0, 360),
+		Status:   a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
 		Artifacts: []*a2apkg.Artifact{
-			{ID: "a", Metadata: usageMeta(100, 20, 120), Parts: a2apkg.ContentParts{a2apkg.NewTextPart("Let me check.")}},
-			{ID: "b", Metadata: usageMeta(200, 40, 240), Parts: a2apkg.ContentParts{a2apkg.NewTextPart("7 nodes.")}},
+			{ID: "a", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("Let me check.")}},
+			{ID: "b", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("7 nodes.")}},
 		},
 	}
 }
 
 // A turn recovered as a whole completed task (start-up recovery, a
-// resubscription) counts the usage each of its artifacts carries, ahead of
-// the terminal delta.
-func TestEventMapper_CompletedTaskCountsArtifactUsage(t *testing.T) {
+// resubscription) counts the total the stored task carries, ahead of the
+// terminal delta.
+func TestEventMapper_CompletedTaskCountsItsTotal(t *testing.T) {
 	deltas := newEventMapper().deltas(completedTaskWithUsage())
-	require.Equal(t, []TokenUsage{
-		{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
-		{InputTokens: 200, OutputTokens: 40, TotalTokens: 240},
-	}, usagesOf(deltas))
+	require.Equal(t, []TokenUsage{{InputTokens: 300, OutputTokens: 60, TotalTokens: 360}}, usagesOf(deltas))
 	require.True(t, deltas[len(deltas)-1].Done)
 }
 
-// A completed task after a stream that delivered its artifacts' usage counts
-// none of it again.
+// A completed task after a stream that delivered its total counts none of it
+// again.
 func TestEventMapper_CompletedTaskAfterStreamCountsNoUsage(t *testing.T) {
 	m := newEventMapper()
 	task := completedTaskWithUsage()
-	for _, artifact := range task.Artifacts {
-		require.Len(t, usagesOf(m.deltas(&a2apkg.TaskArtifactUpdateEvent{Artifact: artifact})), 1)
-	}
+	require.Len(t, usagesOf(m.deltas(&a2apkg.TaskStatusUpdateEvent{Metadata: task.Metadata, Status: task.Status})), 1)
 	deltas := m.deltas(task)
 	require.Empty(t, usagesOf(deltas))
 	require.True(t, deltas[len(deltas)-1].Done)

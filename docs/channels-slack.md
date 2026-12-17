@@ -195,9 +195,8 @@ creates one, which a turn that switches agents does mid-thread.
   the share only for a granted user.
 - When the thread holds no usable share (none yet, or one expired) and the
   initiator's token cannot be minted, the gateway refuses the collaborator's turn and tells the thread that
-  the initiator has to be signed in. The binding reconcile on such a turn
-  leaves the binding unverified (the collaborator's own token cannot see the
-  session): it neither clears the binding nor posts the starting-fresh notice.
+  the initiator has to be signed in. Such a turn is not sent, so it neither
+  clears the binding nor posts the starting-fresh notice.
 - A collaborator whose turn opens the thread's binding while the initiator is
   signed out starts the session under their own token. The row records that
   collaborator as the session's creator (`instance_creator`): their turns need
@@ -230,12 +229,13 @@ creates one, which a turn that switches agents does mid-thread.
   a fresh session under a new request id: the controller keeps a deleted session's
   request id and refuses a start under it, so the same write records it as spent
   (`request_generations`, [kagent-a2a.md](kagent-a2a.md)). A session the controller
-  no longer has is found by the binding reconcile that runs before every reply that
-  continues a conversation (not the message that opens one, nor an answer to a paused
-  task): the reply whose reconcile clears the binding gets the starting-fresh notice
-  ("The earlier conversation in this thread was not found, so the agent starts
-  fresh."), once across the processes sharing the store. A reply into a thread that
-  has no binding gets no notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
+  no longer has is found when a reply that continues a conversation (not the message
+  that opens one, nor an answer to a paused task) is refused with `TaskNotFound` and
+  the controller confirms the Session is gone: the reply whose write clears the
+  binding gets the starting-fresh notice ("The earlier conversation in this thread
+  was not found, so the agent starts fresh."), once across the processes sharing the
+  store, and its message goes to a fresh Session in the same turn. A reply into a
+  thread that has no binding gets no notice. A `ResetSession` after a corrupt history posts the corrupt-session notice
   instead — "An earlier interrupted turn corrupted this conversation's history … I've
   reset the session: please resend your message …" — so the person knows to resend.
   A session deleted where the row keeps no record of it — agent-manager deletes the
@@ -932,7 +932,7 @@ Three structured log records (`record=…`, JSON fields) tell a turn's story; jo
   `event` (its Go type), `task_id`, and `metadata_keys`, the metadata keys of the event, of its
   status message (`message.` prefix) and of its artifact (`artifact.` prefix), never their values.
   It shows which keys a runtime sends,
-  for example whether any event carries `kagent.dev/a2a/usage`.
+  for example whether a status update carries `https://kagent.dev/extensions/usage/v1`.
 - `turn_retry` -- a fresh turn failed before it showed anything on a failure a second attempt
   may get past, and is sent once more on the same Session: `channel`, `channel_id`,
   `thread`, `agent`, `failure_class`, `error` (the first attempt's). The thread sees only the
@@ -1088,8 +1088,9 @@ servers first (up to 15 s) and stops the Slack adapter after that (up to 15 s mo
   line in Slack's small muted text, written in the third person without emoji: they name what
   happened and the one thing to do next, apart from the agent's answer.
 - **`usage` reads the thread's Session from the controller.** It lists the Session's tasks
-  with A2A `ListTasks` (the Session as `contextId`, with artifacts), as the person asking, and
-  sums the `kagent.dev/a2a/usage` their artifacts record: **Last turn** is the most recently
+  with A2A `ListTasks` (the Session as `contextId`), as the person asking, and sums the
+  task-lifetime total each task records under kagent's usage extension
+  (`https://kagent.dev/extensions/usage/v1`; reasoning tokens count as output): **Last turn** is the most recently
   updated task that records usage, **Session** every task. It reads up to 20 pages of 100
   tasks. A Session with more shows its total as a lower bound, with how many of its tasks
   were read, and no last turn: A2A lists the most recently updated tasks first (§3.1.4) but

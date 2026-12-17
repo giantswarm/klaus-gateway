@@ -13,11 +13,6 @@ import (
 // turnHooks are the per-entrypoint notification hooks of runTurn, the shared
 // tail of a Slack turn. Every field is optional (nil = nothing).
 type turnHooks struct {
-	// onIdentityResolved runs once the sender's email is resolved and the
-	// turn's forwarded identity is final, so it may look up the Session under
-	// the identity the turn will run as (the binding reconcile behind the
-	// starting-fresh notice).
-	onIdentityResolved func(msg channels.InboundMessage)
 	// onFailure posts the user-visible note when the send fails with err: the
 	// turn dies before any streamed reply, so silence reads as success. Not
 	// called for a corrupt-session failure, where the recovery notice speaks
@@ -66,10 +61,6 @@ func (a *Adapter) runTurn(ctx context.Context, msg channels.InboundMessage, slac
 	// Should the gateway restart mid-turn, the next process delivers the result
 	// under the sender's identity, reacting on the triggering message.
 	msg.Recovery = recoveryData(slackUser, triggerTS)
-
-	if hooks.onIdentityResolved != nil {
-		hooks.onIdentityResolved(msg)
-	}
 
 	// A failure between the take and a running stream would otherwise strand the
 	// paused A2A task (the take deleted the only handle to it); put it back so a
