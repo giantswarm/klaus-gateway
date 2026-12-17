@@ -13,4 +13,4 @@ Do not edit the generated files. To move the pin, set `KAGENT_PROTO_COMMIT` in
 `protoc-gen-go-grpc` on the PATH); the target runs `goimports` over the output because the
 repository's CI formats every Go file with it.
 
-KAGENT_PROTO_COMMIT: 40505c71b9d3bcb3087049e8c2338bc2a59eca3f
+KAGENT_PROTO_COMMIT: 11f79ac7008c77ea671516b4448ee94b27b404f4
