@@ -6,7 +6,7 @@ Slack channel gateway for the Agent Platform's kagent agents
 
 ## Maintainers
 
-| Name | Email | Url |
+| Name | Email | URL |
 | ---- | ------ | --- |
 | Giant Swarm |  | <https://www.giantswarm.io> |
 
