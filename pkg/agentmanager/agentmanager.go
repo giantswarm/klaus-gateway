@@ -359,16 +359,16 @@ func tokenRefused(err error) bool {
 // errors. The codes are agent-manager's: conflict is the controller's
 // FailedPrecondition (the Agent has no ready revision, or the start's request
 // id belongs to a deleted Session) or an organization that cannot take
-// Sessions (its Agent Platform is not enabled, or not ready yet), not_found
-// an unknown Agent or organization, forbidden its PermissionDenied (the
-// caller may not use the Agent), unauthenticated and auth_required a caller
-// it cannot act as (muster refused to bind the Session's sandbox to the
-// person), backend_error a backend it could not reach. Every refusal but
-// conflict, not_found, forbidden and backend_error is a
-// pkga2a.StartRefusedError with agent-manager's reason: no other error names
-// its cause. A text without such a code is not agent-manager's refusal and
-// stays a plain failure. A conflict over the request id of a deleted Session
-// is also pkga2a.ErrRequestOfDeletedSession.
+// Sessions (its Agent Platform is not enabled, or not ready yet), not_found an
+// unknown Agent or organization, forbidden its PermissionDenied (the caller
+// may not use the Agent), invalid_token (unauthenticated on an older
+// agent-manager) and auth_required a caller it cannot act as (muster refused
+// to bind the Session's sandbox to the person), backend_error a backend it
+// could not reach. Every refusal but conflict, not_found, forbidden and
+// backend_error is a pkga2a.StartRefusedError with agent-manager's reason: no
+// other error names its cause. A text without such a code is not
+// agent-manager's refusal and stays a plain failure. A conflict over the
+// request id of a deleted Session is also pkga2a.ErrRequestOfDeletedSession.
 func refusal(ref, text string) error {
 	code, reason, found := strings.Cut(text, ": ")
 	switch code {
@@ -378,7 +378,7 @@ func refusal(ref, text string) error {
 			return fmt.Errorf("%w: %w", pkga2a.ErrRequestOfDeletedSession, unavailable)
 		}
 		return unavailable
-	case "unauthenticated", "auth_required":
+	case "invalid_token", "unauthenticated", "auth_required":
 		return &pkga2a.StartRefusedError{Reason: reason, Err: fmt.Errorf("%w: agent-manager: %s", pkga2a.ErrNoIdentity, reason)}
 	case "not_found":
 		return &pkga2a.AgentNotFoundError{Ref: ref, Reason: reason}
