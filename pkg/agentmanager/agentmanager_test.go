@@ -432,6 +432,10 @@ func TestStartSession_ARefusalForACauseOfAgentManagersCarriesIt(t *testing.T) {
 			answer: "unauthenticated: binding session s-1's sandbox to you in muster failed, so the session was not started: muster did not accept the caller's token (401 Unauthorized): invalid_token",
 			reason: "binding session s-1's sandbox to you in muster failed, so the session was not started: muster did not accept the caller's token (401 Unauthorized): invalid_token",
 		},
+		"caller's token refused": {
+			answer: "invalid_token: the Kubernetes API refused your token",
+			reason: "the Kubernetes API refused your token",
+		},
 		"no toolchains": {
 			answer: "unsupported: the kagent controller created the session without its toolchains: it mounts no session tool images, so the session was deleted again",
 			reason: "the kagent controller created the session without its toolchains: it mounts no session tool images, so the session was deleted again",
