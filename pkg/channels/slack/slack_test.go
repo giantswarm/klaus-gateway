@@ -511,6 +511,8 @@ func TestDispatch_OBO_UnlinkedUserPromptsSignInAndDoesNotDispatch(t *testing.T) 
 	require.Eventually(t, func() bool {
 		return signInPrompted(fake)
 	}, flowWait, 50*time.Millisecond, "unlinked user must be prompted to sign in with a real message")
+	// The ephemeral is sent last, after the DM card and the thread notice.
+	fake.waitForPath(t, "chat.postEphemeral", 1)
 	// In a channel the prompt is ephemeral to its user and carries the link;
 	// the public thread notice anchors it (a thread-scoped ephemeral in a
 	// thread that shows no message is never surfaced by Slack), names who the
