@@ -6,6 +6,8 @@ import (
 	"time"
 
 	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
+
+	pkga2a "github.com/giantswarm/klaus-gateway/pkg/a2a"
 )
 
 // usageListTimeout bounds the whole task listing behind one SessionUsage.
@@ -21,7 +23,7 @@ const usageListPageSize = 100
 const usageListMaxPages = 20
 
 // SessionUsage is the token usage of a thread's current Session, summed from
-// the usage its tasks' artifacts record.
+// the task-lifetime usage each of its tasks records (pkga2a.UsageExtensionURI).
 type SessionUsage struct {
 	// LastTask is the usage of the most recently updated task that records
 	// any. It is zero when Partial: A2A §3.1.4 lists the most recently
@@ -69,10 +71,9 @@ func (f *Facade) SessionUsage(ctx context.Context, msg InboundMessage) (SessionU
 		lastAt   time.Time
 	)
 	request := &a2apkg.ListTasksRequest{
-		ContextID:        entry.AgentInstanceID,
-		PageSize:         usageListPageSize,
-		HistoryLength:    new(0),
-		IncludeArtifacts: true,
+		ContextID:     entry.AgentInstanceID,
+		PageSize:      usageListPageSize,
+		HistoryLength: new(0),
 	}
 	for page := 0; ; page++ {
 		if page == usageListMaxPages {
@@ -86,7 +87,10 @@ func (f *Facade) SessionUsage(ctx context.Context, msg InboundMessage) (SessionU
 		usage.TasksRead += len(listed.Tasks)
 		usage.TasksTotal = max(listed.TotalSize, usage.TasksRead)
 		for _, task := range listed.Tasks {
-			taskUsage, ok := artifactUsage(task)
+			if task == nil {
+				continue
+			}
+			taskUsage, ok := usageOf(task.Metadata)
 			if !ok {
 				continue
 			}
@@ -104,25 +108,18 @@ func (f *Facade) SessionUsage(ctx context.Context, msg InboundMessage) (SessionU
 	return usage, reported, nil
 }
 
-// artifactUsage sums the usage task's artifacts record, one count per
-// artifact as a turn's stream counts it (eventMapper.taskUsageDeltas).
-func artifactUsage(task *a2apkg.Task) (TokenUsage, bool) {
-	if task == nil {
+// usageOf reads the task-lifetime token usage kagent's usage extension stores
+// in md. Reasoning tokens are generated tokens, so they count as output.
+func usageOf(md map[string]any) (TokenUsage, bool) {
+	usage, ok := pkga2a.UsageFromMetadata(md)
+	if !ok {
 		return TokenUsage{}, false
 	}
-	var (
-		total TokenUsage
-		ok    bool
-	)
-	for _, artifact := range task.Artifacts {
-		if artifact == nil {
-			continue
-		}
-		if usage := parseTokenUsage(artifact.Metadata); usage != nil {
-			total, ok = total.add(*usage), true
-		}
-	}
-	return total, ok
+	return TokenUsage{
+		InputTokens:  int(usage.InputTokens),
+		OutputTokens: int(usage.OutputTokens + usage.ReasoningTokens),
+		TotalTokens:  int(usage.TotalTokens),
+	}, true
 }
 
 func statusTime(task *a2apkg.Task) time.Time {
@@ -130,6 +127,16 @@ func statusTime(task *a2apkg.Task) time.Time {
 		return time.Time{}
 	}
 	return *task.Status.Timestamp
+}
+
+// since is what u adds to an earlier total of the same task, no count below
+// zero.
+func (u TokenUsage) since(earlier TokenUsage) TokenUsage {
+	return TokenUsage{
+		InputTokens:  max(u.InputTokens-earlier.InputTokens, 0),
+		OutputTokens: max(u.OutputTokens-earlier.OutputTokens, 0),
+		TotalTokens:  max(u.TotalTokens-earlier.TotalTokens, 0),
+	}
 }
 
 func (u TokenUsage) add(other TokenUsage) TokenUsage {

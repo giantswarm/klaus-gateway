@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,12 +45,15 @@ type fakeAgent struct {
 	// plays attempts[n] instead of events and streamErr.
 	attempts []streamAttempt
 
-	sessions  map[string]pkga2a.Session
-	byRequest map[string]string
-	createErr error
-	getErr    error
-	deleteErr error
-	tasks     map[a2apkg.TaskID]*a2apkg.Task
+	sessions map[string]pkga2a.Session
+	// knowsSessions answers a new task's send into a Session that sessions
+	// does not hold as kagent does, with TaskNotFound.
+	knowsSessions bool
+	byRequest     map[string]string
+	createErr     error
+	getErr        error
+	deleteErr     error
+	tasks         map[a2apkg.TaskID]*a2apkg.Task
 	// reads, when set, script the GetTask calls one by one instead of tasks,
 	// the last one repeating. readAs and readShares are the bearer and the
 	// share token of each GetTask.
@@ -65,6 +69,11 @@ type fakeAgent struct {
 	subscribeHold   chan struct{}
 	subscribed      []a2apkg.TaskID
 	subscribedOn    []string
+
+	// reverted are the Sessions RevertSession was asked for; onRevert, when
+	// set, runs on each and is its answer.
+	reverted []string
+	onRevert func() error
 
 	streamCtx       context.Context
 	streamed        []*a2apkg.Message
@@ -123,6 +132,9 @@ func (a *fakeAgent) Stream(ctx context.Context, sessionID string, msg *a2apkg.Me
 		events, streamErr, tailErr, hold := a.events, a.streamErr, a.tailErr, a.hold
 		if n := len(a.streamed) - 1; n < len(a.attempts) {
 			events, streamErr = a.attempts[n].events, a.attempts[n].err
+		}
+		if _, ok := a.sessions[sessionID]; a.knowsSessions && !ok && msg.TaskID == "" {
+			streamErr = a2apkg.ErrTaskNotFound
 		}
 		a.mu.Unlock()
 		if streamErr != nil {
@@ -244,6 +256,16 @@ func (a *fakeAgent) StartSession(ctx context.Context, agentRef, requestID, name 
 	a.sessions[inst.ID] = inst
 	a.byRequest[requestID] = inst.ID
 	return inst, nil
+}
+
+func (a *fakeAgent) RevertSession(_ context.Context, id string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.reverted = append(a.reverted, id)
+	if a.onRevert != nil {
+		return a.onRevert()
+	}
+	return nil
 }
 
 func (a *fakeAgent) GetSession(_ context.Context, id string) (pkga2a.Session, error) {
@@ -805,58 +827,103 @@ func TestFacade_StoppedTurnCancelsTheTaskServerSide(t *testing.T) {
 	require.NotNil(t, agent.streamCtx)
 }
 
-func TestFacade_ReconcileBinding(t *testing.T) {
-	msg := slackMsg("still there?")
+// kagent answers a new task's send into a conversation it no longer has with
+// TaskNotFound. The turn confirms the Session is gone, clears the binding (the
+// thread keeps its agent and initiator), tells the thread it starts fresh,
+// and sends the message once more on a fresh Session.
+func TestFacade_SendIntoAGoneSessionStartsFresh(t *testing.T) {
 	key := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
+	freshStarts := func(msg *channels.InboundMessage) *int {
+		var n int
+		msg.OnSessionGone = func() { n++ }
+		return &n
+	}
 
-	t.Run("a thread never bound has no binding to reconcile", func(t *testing.T) {
-		f, _ := newA2AFacade(newFakeAgent())
-		require.Equal(t, channels.BindingAbsent, f.ReconcileBinding(t.Context(), msg))
-	})
-
-	t.Run("a binding to a Session the controller has stays", func(t *testing.T) {
-		agent := newFakeAgent()
-		agent.sessions["inst-1"] = pkga2a.Session{ID: "inst-1", State: "RUNTIME_STATE_SUSPENDED"}
+	t.Run("the Session is gone: a fresh one takes the message", func(t *testing.T) {
+		agent := newFakeAgent(completedTurn()...)
+		agent.knowsSessions = true
 		f, routes := newA2AFacade(agent)
-		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-1"}))
-		require.Equal(t, channels.BindingConfirmed, f.ReconcileBinding(t.Context(), msg))
-	})
-
-	t.Run("a binding to a deleted Session is cleared once and the thread kept", func(t *testing.T) {
-		f, routes := newA2AFacade(newFakeAgent())
 		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-gone", Initiator: "U1"}))
-		require.Equal(t, channels.BindingCleared, f.ReconcileBinding(t.Context(), msg))
+		msg := slackMsg("still there?")
+		started := freshStarts(&msg)
+
+		ch, err := f.SendCompletion(t.Context(), msg)
+		require.NoError(t, err)
+		deltas := drain(t, ch)
+		require.True(t, deltas[len(deltas)-1].Done)
+		require.Equal(t, 1, *started, "the turn that cleared the binding tells the thread")
+		require.Len(t, agent.streamedOn, 2)
+		require.Equal(t, "inst-gone", agent.streamedOn[0])
 		entry, ok, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
 		require.True(t, ok)
-		require.Empty(t, entry.AgentInstanceID, "the next turn must create a fresh session")
+		require.Equal(t, agent.streamedOn[1], entry.AgentInstanceID, "the thread is bound to the fresh Session")
+		require.NotEqual(t, "inst-gone", entry.AgentInstanceID)
 		require.Equal(t, "kagent/worker", entry.AgentRef, "the thread keeps its agent")
 		require.Equal(t, "U1", entry.Initiator, "and its initiator")
-		require.Equal(t, channels.BindingAbsent, f.ReconcileBinding(t.Context(), msg), "the binding is cleared once")
+		require.Equal(t, 1, agent.gotIns, "only the refused send asks for the Session")
+	})
+
+	t.Run("the Session is there: TaskNotFound is the turn's", func(t *testing.T) {
+		agent := newFakeAgent()
+		agent.sessions["inst-1"] = pkga2a.Session{ID: "inst-1", State: "RUNTIME_STATE_READY"}
+		agent.streamErr = a2apkg.ErrTaskNotFound
+		f, routes := newA2AFacade(agent)
+		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-1"}))
+		msg := slackMsg("still there?")
+		started := freshStarts(&msg)
+
+		_, err := f.SendCompletion(t.Context(), msg)
+		require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
+		require.Zero(t, *started)
+		require.Equal(t, []string{"inst-1"}, agent.streamedOn)
+		require.Equal(t, "inst-1", threadRow(t, routes).AgentInstanceID)
+	})
+
+	t.Run("a lookup error leaves the binding and returns the refusal", func(t *testing.T) {
+		agent := newFakeAgent(completedTurn()...)
+		agent.knowsSessions = true
+		agent.getErr = errors.New("boom")
+		f, routes := newA2AFacade(agent)
+		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-gone"}))
+
+		_, err := f.SendCompletion(t.Context(), slackMsg("still there?"))
+		require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
+		require.Equal(t, "inst-gone", threadRow(t, routes).AgentInstanceID)
+		require.Len(t, agent.streamedOn, 1)
 	})
 
 	t.Run("a binding to another Session since the read is left alone", func(t *testing.T) {
-		agent := newFakeAgent()
+		agent := newFakeAgent(completedTurn()...)
+		agent.knowsSessions = true
 		agent.sessions["inst-new"] = pkga2a.Session{ID: "inst-new"}
 		_, routes := newA2AFacade(agent)
 		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-new"}))
 		f := &channels.Facade{Agent: agent, Routes: staleRead{Store: routes, entry: store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-gone"}}, ThreadTTL: channels.DefaultThreadTTL}
-		require.Equal(t, channels.BindingUnverified, f.ReconcileBinding(t.Context(), msg))
+		msg := slackMsg("still there?")
+		started := freshStarts(&msg)
+
+		_, err := f.SendCompletion(t.Context(), msg)
+		require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
+		require.Zero(t, *started)
 		entry, _, err := routes.Get(t.Context(), key)
 		require.NoError(t, err)
 		require.Equal(t, "inst-new", entry.AgentInstanceID)
 	})
 
-	t.Run("a lookup error leaves the binding unverified", func(t *testing.T) {
+	t.Run("a resume is not sent on a fresh Session", func(t *testing.T) {
 		agent := newFakeAgent()
-		agent.getErr = errors.New("boom")
+		agent.knowsSessions = true
 		f, routes := newA2AFacade(agent)
-		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-1"}))
-		require.Equal(t, channels.BindingUnverified, f.ReconcileBinding(t.Context(), msg))
-	})
+		require.NoError(t, storetest.Put(t.Context(), routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-gone"}))
+		agent.streamErr = a2apkg.ErrTaskNotFound
+		msg := slackMsg("go on")
+		msg.TaskID = "task-1"
 
-	t.Run("without an agent client the binding is unverified", func(t *testing.T) {
-		require.Equal(t, channels.BindingUnverified, (&channels.Facade{}).ReconcileBinding(t.Context(), msg))
+		_, err := f.SendCompletion(t.Context(), msg)
+		require.ErrorIs(t, err, a2apkg.ErrTaskNotFound)
+		require.Zero(t, agent.gotIns, "the controller is not asked about the Session")
+		require.Equal(t, "inst-gone", threadRow(t, routes).AgentInstanceID)
 	})
 }
 
@@ -871,28 +938,44 @@ func (s staleRead) Get(context.Context, store.Key) (store.Entry, bool, error) {
 	return s.entry, true, nil
 }
 
-// Replicas sharing the routing store reconcile one lost Session: exactly one of
-// them clears its binding, whichever comes first.
-func TestFacade_ReconcileBindingClearsOnceAcrossReplicas(t *testing.T) {
-	msg := slackMsg("still there?")
+// Replicas sharing the routing store meet one lost Session: exactly one of
+// them clears its binding and tells the thread, whichever comes first, and
+// every turn goes out on a fresh Session.
+func TestFacade_GoneSessionIsClearedOnceAcrossReplicas(t *testing.T) {
 	key := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
 	open := durableStores["valkey"](t)
+	// One controller behind every replica.
+	agent := newFakeAgent(completedTurn()...)
+	agent.knowsSessions = true
 	var replicas []*channels.Facade
 	for range 4 {
 		routes := open()
 		t.Cleanup(func() { _ = routes.Close() })
-		replicas = append(replicas, &channels.Facade{Agent: newFakeAgent(), Routes: routes, ThreadTTL: channels.DefaultThreadTTL, Durable: true})
+		replicas = append(replicas, &channels.Facade{Agent: agent, Routes: routes, ThreadTTL: channels.DefaultThreadTTL, Durable: true})
 	}
 	require.NoError(t, storetest.Put(t.Context(), replicas[0].Routes, key, store.Entry{AgentRef: "kagent/worker", AgentInstanceID: "inst-gone"}))
 
-	results := make([]channels.BindingResult, len(replicas))
+	var started atomic.Int32
 	var wg sync.WaitGroup
+	errs := make([]error, len(replicas))
 	for i, replica := range replicas {
-		wg.Go(func() { results[i] = replica.ReconcileBinding(t.Context(), msg) })
+		wg.Go(func() {
+			msg := slackMsg("still there?")
+			msg.OnSessionGone = func() { started.Add(1) }
+			ch, err := replica.SendCompletion(t.Context(), msg)
+			if err == nil {
+				for range ch {
+				}
+			}
+			errs[i] = err
+		})
 	}
 	wg.Wait()
 
-	require.ElementsMatch(t, []channels.BindingResult{channels.BindingCleared, channels.BindingAbsent, channels.BindingAbsent, channels.BindingAbsent}, results)
+	require.EqualValues(t, 1, started.Load())
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
 }
 
 func TestFacade_ResetSession(t *testing.T) {
@@ -1391,27 +1474,28 @@ func TestFacade_RecoverTurnDeliveryDeliversAFinishedTask(t *testing.T) {
 		require.Equal(t, []a2apkg.TaskID{"task-7", "task-7"}, agent.gotTasks, "recovery reads the task before subscribing and after completion")
 	})
 
-	// The calls made before the resubscription are in the snapshot only; the
-	// task read back at completion counts them, and the call that streamed
-	// counts once.
+	// A recovered turn counts the task's whole total: no stream of the turn
+	// delivered any of it. The snapshot's earlier total starts nothing, and
+	// the task read back at completion adds nothing to the total that
+	// streamed.
 	t.Run("still running, usage", func(t *testing.T) {
-		usage := func(prompt, completion int) map[string]any {
-			return map[string]any{"kagent.dev/a2a/usage": map[string]any{
-				"promptTokenCount": float64(prompt), "candidatesTokenCount": float64(completion), "totalTokenCount": float64(prompt + completion),
+		usage := func(input, output int) map[string]any {
+			return map[string]any{pkga2a.UsageExtensionURI: map[string]any{
+				"inputTokens": float64(input), "outputTokens": float64(output), "totalTokens": float64(input + output),
 			}}
 		}
-		before := &a2apkg.Artifact{ID: "a1", Metadata: usage(100, 20), Parts: a2apkg.ContentParts{a2apkg.NewTextPart("Let me check.")}}
-		streamed := &a2apkg.Artifact{ID: "a2", Metadata: usage(200, 40), Parts: a2apkg.ContentParts{a2apkg.NewTextPart("7 nodes.")}}
 		agent := newFakeAgent()
 		info := a2apkg.TaskInfo{TaskID: "task-7", ContextID: "ctx-1"}
+		completed := a2apkg.NewStatusUpdateEvent(info, a2apkg.TaskStateCompleted, nil)
+		completed.Metadata = usage(300, 60)
 		agent.subscribeEvents = []a2apkg.Event{
-			&a2apkg.Task{ID: "task-7", ContextID: "ctx-1", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateWorking}, Artifacts: []*a2apkg.Artifact{before}},
-			&a2apkg.TaskArtifactUpdateEvent{TaskID: "task-7", ContextID: "ctx-1", Artifact: streamed},
-			a2apkg.NewStatusUpdateEvent(info, a2apkg.TaskStateCompleted, nil),
+			&a2apkg.Task{ID: "task-7", ContextID: "ctx-1", Metadata: usage(100, 20), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateWorking}},
+			&a2apkg.TaskArtifactUpdateEvent{TaskID: "task-7", ContextID: "ctx-1", Artifact: &a2apkg.Artifact{ID: "a2", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("7 nodes.")}}},
+			completed,
 		}
 		agent.tasks["task-7"] = &a2apkg.Task{
-			ID: "task-7", ContextID: "ctx-1", Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
-			Artifacts: []*a2apkg.Artifact{before, streamed},
+			ID: "task-7", ContextID: "ctx-1", Metadata: usage(300, 60), Status: a2apkg.TaskStatus{State: a2apkg.TaskStateCompleted},
+			Artifacts: []*a2apkg.Artifact{{ID: "a2", Parts: a2apkg.ContentParts{a2apkg.NewTextPart("7 nodes.")}}},
 		}
 		agent.reads = []taskRead{{task: agent.subscribeEvents[0].(*a2apkg.Task)}, {task: agent.tasks["task-7"]}}
 		f, _ := seed(t, agent)
@@ -1424,10 +1508,7 @@ func TestFacade_RecoverTurnDeliveryDeliversAFinishedTask(t *testing.T) {
 				usages = append(usages, *d.Usage)
 			}
 		}
-		require.ElementsMatch(t, []channels.TokenUsage{
-			{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
-			{InputTokens: 200, OutputTokens: 40, TotalTokens: 240},
-		}, usages)
+		require.Equal(t, []channels.TokenUsage{{InputTokens: 300, OutputTokens: 60, TotalTokens: 360}}, usages)
 		require.True(t, deltas[len(deltas)-1].Done)
 	})
 

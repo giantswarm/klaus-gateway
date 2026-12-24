@@ -19,7 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 )
 
 // sessionCacheMax bounds the Sessions KagentSessions remembers. A Session
@@ -54,7 +54,7 @@ func (k *KagentSessions) SessionAgent(ctx context.Context, sessionID string) (st
 		return "", "", fmt.Errorf("refusals: read the kagent token: %w", err)
 	}
 	callCtx := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+strings.TrimSpace(string(token)))
-	resp, err := apiv1alpha1.NewSessionServiceClient(k.Conn).GetSession(callCtx, &apiv1alpha1.GetSessionRequest{SessionId: sessionID})
+	resp, err := apiv1.NewSessionServiceClient(k.Conn).GetSession(callCtx, &apiv1.GetSessionRequest{SessionId: sessionID})
 	switch status.Code(err) {
 	case codes.OK:
 	case codes.NotFound, codes.InvalidArgument:
@@ -62,7 +62,7 @@ func (k *KagentSessions) SessionAgent(ctx context.Context, sessionID string) (st
 	default:
 		return "", "", fmt.Errorf("refusals: get Session %s: %w", sessionID, err)
 	}
-	agent := resp.GetSession().GetAgent()
+	agent := resp.GetSession().GetAgent().GetRef()
 	if agent.GetName() == "" {
 		return "", "", fmt.Errorf("%w: %s names no Agent", ErrNotSession, sessionID)
 	}

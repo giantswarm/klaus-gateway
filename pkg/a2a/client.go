@@ -1,6 +1,6 @@
 // Package a2a is klaus-gateway's client for a kagent API v2 controller: the
 // A2A v1 protocol over gRPC for the agent turns, and kagent's own gRPC
-// services (kagent.api.v1alpha1) for the Agent roster, the Session that holds
+// services (kagent.api.v1) for the Agent roster, the Session that holds
 // a conversation, and the model behind an agent.
 //
 // Every call is made as the person behind the channel turn: the caller's Dex
@@ -22,7 +22,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	a2apkg "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -35,7 +37,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 
-	apiv1alpha1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1alpha1"
+	apiv1 "github.com/giantswarm/klaus-gateway/pkg/kagent/gen/kagent/api/v1"
 	"github.com/giantswarm/klaus-gateway/pkg/muster"
 	"github.com/giantswarm/klaus-gateway/pkg/workspaces"
 )
@@ -347,10 +349,10 @@ type SessionTarget struct {
 // Client speaks to one kagent controller. It is safe for concurrent use.
 type Client struct {
 	a2a       *a2aclient.Client
-	agents    apiv1alpha1.AgentServiceClient
-	templates apiv1alpha1.AgentTemplateServiceClient
-	sessions  apiv1alpha1.SessionServiceClient
-	models    apiv1alpha1.ModelServiceClient
+	agents    apiv1.AgentServiceClient
+	templates apiv1.AgentTemplateServiceClient
+	sessions  apiv1.SessionServiceClient
+	models    apiv1.ModelServiceClient
 	starter   SessionStarter
 
 	organizations OrganizationNames
@@ -443,10 +445,10 @@ func NewClient(conn grpc.ClientConnInterface, cfg Config) (*Client, error) {
 	}
 	return &Client{
 		a2a:           a2aClient,
-		agents:        apiv1alpha1.NewAgentServiceClient(conn),
-		templates:     apiv1alpha1.NewAgentTemplateServiceClient(conn),
-		sessions:      apiv1alpha1.NewSessionServiceClient(conn),
-		models:        apiv1alpha1.NewModelServiceClient(conn),
+		agents:        apiv1.NewAgentServiceClient(conn),
+		templates:     apiv1.NewAgentTemplateServiceClient(conn),
+		sessions:      apiv1.NewSessionServiceClient(conn),
+		models:        apiv1.NewModelServiceClient(conn),
 		starter:       cfg.Starter,
 		organizations: cfg.Organizations,
 		namespace:     cfg.Namespace,
@@ -566,9 +568,9 @@ func ClientExtensionsFromContext(ctx context.Context) bool {
 
 // a2aCtx attaches the A2A service parameters of a call: the caller's bearer,
 // the share token ctx carries, and, unless an A2A client requests its own
-// (WithClientExtensions), the HITL extension the channels implement. The gRPC
-// transport carries them as metadata (keys lower-cased), so the extension
-// request lands as `a2a-extensions`.
+// (WithClientExtensions), the HITL extension the channels implement and the
+// usage extension they read. The gRPC transport carries them as metadata (keys
+// lower-cased), so the extension request lands as `a2a-extensions`.
 func (c *Client) a2aCtx(ctx context.Context) (context.Context, error) {
 	token, err := c.bearer(ctx)
 	if err != nil {
@@ -576,7 +578,7 @@ func (c *Client) a2aCtx(ctx context.Context) (context.Context, error) {
 	}
 	params := a2aclient.ServiceParams{"authorization": {"Bearer " + token}}
 	if !ClientExtensionsFromContext(ctx) {
-		params[a2apkg.SvcParamExtensions] = []string{HITLExtensionURI}
+		params[a2apkg.SvcParamExtensions] = []string{HITLExtensionURI, UsageExtensionURI}
 	}
 	if share := ShareTokenFromContext(ctx); share != "" {
 		params[ShareTokenHeader] = []string{share}
@@ -598,8 +600,8 @@ func (c *Client) tenant(ctx context.Context) (string, error) {
 // without a TaskID starts a new task; one carrying the id of a paused task
 // resumes it. The message's ContextID is set to the session's: the controller
 // owns the conversation's context id, equal to the session id, and rejects any
-// other value. A session the controller reports SUSPENDED is resumed once and
-// the message sent again.
+// other value. An idle session's runtime is resumed by the send itself, and a
+// send the controller did not accept goes out again (retryUnaccepted).
 func (c *Client) Stream(ctx context.Context, sessionID string, msg *a2apkg.Message) iter.Seq2[a2apkg.Event, error] {
 	return c.StreamWithConfig(ctx, sessionID, msg, nil)
 }
@@ -617,16 +619,16 @@ func (c *Client) SendMessage(ctx context.Context, sessionID string, message *a2a
 	messageCopy := *message
 	messageCopy.ContextID = sessionID
 	request := &a2apkg.SendMessageRequest{Tenant: tenant, Message: &messageCopy, Config: configuration}
-	for attempt := 0; ; attempt++ {
-		result, err := c.a2a.SendMessage(callCtx, request)
-		if err == nil {
-			return result, nil
-		}
-		refusal := c.mapA2AError(ctx, err)
-		if attempt > 0 || !c.resumeIfSuspended(ctx, sessionID, refusal) {
-			return nil, refusal
-		}
+	var result a2apkg.SendMessageResult
+	err = c.retryUnaccepted(ctx, sessionID, func() error {
+		var sendErr error
+		result, sendErr = c.a2a.SendMessage(callCtx, request)
+		return sendErr
+	})
+	if err != nil {
+		return nil, c.mapA2AError(ctx, err)
 	}
+	return result, nil
 }
 
 // StreamWithConfig sends a turn with the caller's response configuration.
@@ -644,56 +646,80 @@ func (c *Client) StreamWithConfig(ctx context.Context, sessionID string, msg *a2
 		}
 		messageCopy := *msg
 		messageCopy.ContextID = sessionID
-		resumed := false
-		for {
-			var refused error
+		request := &a2apkg.SendMessageRequest{Tenant: tenant, Message: &messageCopy, Config: configuration}
+		err = c.retryUnaccepted(ctx, sessionID, func() error {
 			first := true
-			for event, err := range c.a2a.SendStreamingMessage(callCtx, &a2apkg.SendMessageRequest{Tenant: tenant, Message: &messageCopy, Config: configuration}) {
+			for event, err := range c.a2a.SendStreamingMessage(callCtx, request) {
 				if err != nil {
-					// The controller refuses an oversize request on the stream's first
-					// read. The same refusal later is an event too large for this
-					// client, which is not the person's message.
-					if first && isSizeRefusal(err) {
-						err = fmt.Errorf("%w: %s", ErrPayloadTooLarge, err.Error())
+					if first {
+						return err
 					}
-					refused = c.mapA2AError(ctx, err)
-					break
+					// An event arrived, so the message was accepted and never
+					// goes out again.
+					yield(nil, c.mapA2AError(ctx, err))
+					return nil
 				}
 				first = false
 				if !yield(event, nil) {
-					return
+					return nil
 				}
 			}
-			if refused == nil {
-				return
-			}
-			if resumed || !c.resumeIfSuspended(ctx, sessionID, refused) {
-				yield(nil, refused)
-				return
-			}
-			resumed = true
+			return nil
+		})
+		if err == nil {
+			return
 		}
+		// The controller refuses an oversize request on the stream's first read.
+		// The same refusal later is an event too large for this client, which is
+		// not the person's message.
+		if isSizeRefusal(err) {
+			err = fmt.Errorf("%w: %s", ErrPayloadTooLarge, err.Error())
+		}
+		yield(nil, c.mapA2AError(ctx, err))
 	}
 }
 
-// resumeIfSuspended reports whether refusal is the controller declining a
-// send on a SUSPENDED session, after resuming it. Only the protocol's
-// unsupported-operation refusal is looked into; the busy refusal has its own
-// sentinel and any other reason is the caller's to report.
-func (c *Client) resumeIfSuspended(ctx context.Context, sessionID string, refusal error) bool {
-	if errors.Is(refusal, ErrSessionBusy) || !errors.Is(refusal, a2apkg.ErrUnsupportedOperation) {
-		return false
+// The waits of retryUnaccepted, those of kagent's own chat: the controller's
+// retryAfterMs, doubled up to the longest wait, for sendRetryWindow.
+const (
+	sendRetryWindow    = 30 * time.Second
+	sendRetryFirstWait = 100 * time.Millisecond
+	sendRetryMaxWait   = 2 * time.Second
+)
+
+// retryUnaccepted runs send, and runs it again while the controller answers
+// that it did not accept the message (reasonSendNotAccepted): the Session's
+// runtime was busy with idle work, or it had crashed and the controller is
+// recovering it. That answer proves nothing ran, so the same message, with the
+// same message id, may go out again; no other error does. The window bounds
+// the retries, not an accepted turn. Past it, the refusal is returned.
+func (c *Client) retryUnaccepted(ctx context.Context, sessionID string, send func() error) error {
+	deadline := time.Now().Add(sendRetryWindow)
+	wait := sendRetryFirstWait
+	for {
+		err := send()
+		if err == nil {
+			return nil
+		}
+		metadata := refusalMetadata(err)
+		if metadata["reason"] != reasonSendNotAccepted {
+			return err
+		}
+		if ms, parseErr := strconv.Atoi(metadata["retryAfterMs"]); parseErr == nil && ms > 0 {
+			wait = max(wait, time.Duration(ms)*time.Millisecond)
+		}
+		wait = min(wait, sendRetryMaxWait)
+		if time.Now().Add(wait).After(deadline) {
+			return err
+		}
+		c.logger.Info("a2a: the controller did not accept the message, sending it again", "session", sessionID, "state", metadata["state"], "wait", wait)
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(wait):
+		}
+		wait *= 2
 	}
-	session, err := c.GetSession(ctx, sessionID)
-	if err != nil || session.State != apiv1alpha1.RuntimeState_RUNTIME_STATE_SUSPENDED.String() {
-		return false
-	}
-	c.logger.Info("a2a: resuming the suspended session before the turn", "session", sessionID)
-	if _, err := c.ResumeSession(ctx, sessionID); err != nil {
-		c.logger.Warn("a2a: resume the suspended session failed", "session", sessionID, "error", err)
-		return false
-	}
-	return true
 }
 
 // Subscribe yields updates for a nonterminal task. A terminal task is read
@@ -816,7 +842,7 @@ func (c *Client) mapA2AError(ctx context.Context, err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, a2apkg.ErrUnsupportedOperation) && strings.Contains(err.Error(), "already has an active task"):
+	case refusalMetadata(err)["reason"] == reasonTurnActive:
 		return fmt.Errorf("%w: %s", ErrSessionBusy, err.Error())
 	case errors.Is(err, a2apkg.ErrUnauthorized):
 		ref := AgentRefFromContext(ctx)
@@ -827,6 +853,32 @@ func (c *Client) mapA2AError(ctx context.Context, err error) error {
 	default:
 		return err
 	}
+}
+
+// The reasons kagent gives in the ErrorInfo metadata of an
+// UnsupportedOperation refusal of a send.
+const (
+	// reasonTurnActive: an earlier turn of the Session is still open.
+	reasonTurnActive = "KAGENT_TURN_ACTIVE"
+	// reasonSendNotAccepted: the message never reached the runtime and may be
+	// sent again after the metadata's retryAfterMs.
+	reasonSendNotAccepted = "KAGENT_SEND_NOT_ACCEPTED"
+)
+
+// refusalMetadata is the ErrorInfo metadata of an UnsupportedOperation refusal
+// err, nil for any other error. The ErrorInfo's own reason is the A2A
+// protocol's (UNSUPPORTED_OPERATION); kagent refines it in the metadata.
+func refusalMetadata(err error) map[string]string {
+	var refusal *a2apkg.Error
+	if !errors.Is(err, a2apkg.ErrUnsupportedOperation) || !errors.As(err, &refusal) {
+		return nil
+	}
+	info := refusal.ErrorInfo().Value
+	if info["domain"] != a2apkg.ProtocolDomain {
+		return nil
+	}
+	metadata, _ := info["metadata"].(map[string]string)
+	return metadata
 }
 
 // isSizeRefusal reports whether err is gRPC's receive-side message-size limit.

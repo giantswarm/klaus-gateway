@@ -77,6 +77,8 @@ func TestAccess_UnlinkedNewcomerPromptedToSignIn(t *testing.T) {
 		return signInPrompted(fake)
 	}, flowWait, 50*time.Millisecond, "the newcomer is prompted to sign in")
 	require.Equal(t, 1, gw.dispatchCount(), "an unlinked newcomer must not reach the agent")
+	// The ephemeral is sent last, after the DM card and the thread notice.
+	fake.waitForPath(t, "chat.postEphemeral", 1)
 	// The link is minted for the newcomer, so only they may see it: the prompt
 	// is ephemeral to them, and the thread's other readers get a notice that
 	// names who the thread waits for but carries no link (klaus-gateway#185).

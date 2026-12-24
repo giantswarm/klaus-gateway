@@ -511,6 +511,8 @@ func TestDispatch_OBO_UnlinkedUserPromptsSignInAndDoesNotDispatch(t *testing.T) 
 	require.Eventually(t, func() bool {
 		return signInPrompted(fake)
 	}, flowWait, 50*time.Millisecond, "unlinked user must be prompted to sign in with a real message")
+	// The ephemeral is sent last, after the DM card and the thread notice.
+	fake.waitForPath(t, "chat.postEphemeral", 1)
 	// In a channel the prompt is ephemeral to its user and carries the link;
 	// the public thread notice anchors it (a thread-scoped ephemeral in a
 	// thread that shows no message is never surfaced by Slack), names who the
@@ -1241,10 +1243,10 @@ func TestBareCommand_OnlyTheWordAlone(t *testing.T) {
 // --- stubGateway ---
 
 type stubGateway struct {
-	mu              sync.Mutex
-	dispatchCount_  int
-	reconcileCount_ int
-	onDispatch      func(channels.InboundMessage)
+	mu             sync.Mutex
+	dispatchCount_ int
+	freshOffered_  int
+	onDispatch     func(channels.InboundMessage)
 	// dispatchErr, when set, is returned by every SendCompletion call.
 	dispatchErr error
 	deltas      []channels.OutboundDelta
@@ -1264,9 +1266,10 @@ type stubGateway struct {
 	// usageByThread is the Session usage SessionUsage reports per thread; a
 	// thread missing from it has no Session.
 	usageByThread map[string]channels.SessionUsage
-	// onReconcileBinding, when set, backs ReconcileBinding; nil reports the
-	// binding as unverified.
-	onReconcileBinding func(channels.InboundMessage) channels.BindingResult
+	// startsFresh, when set, decides per send whether the facade found the
+	// thread's Session gone and its own write cleared the binding: the send
+	// then runs msg.OnSessionGone before its deltas.
+	startsFresh func(channels.InboundMessage) bool
 	// onResetSession, when set, backs ResetSession; nil reports the reset as
 	// unavailable (false, nil).
 	onResetSession func(channels.InboundMessage) (bool, error)
@@ -1477,10 +1480,12 @@ func (s *stubGateway) sendCauseList() []error {
 	return append([]error(nil), s.sendCauses...)
 }
 
-func (s *stubGateway) reconcileCount() int {
+// freshOffered counts the sends that carried an OnSessionGone hook: the
+// replies the facade may tell that the conversation starts fresh.
+func (s *stubGateway) freshOffered() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.reconcileCount_
+	return s.freshOffered_
 }
 
 func (s *stubGateway) ResetSession(_ context.Context, msg channels.InboundMessage) (bool, error) {
@@ -1489,17 +1494,6 @@ func (s *stubGateway) ResetSession(_ context.Context, msg channels.InboundMessag
 	s.mu.Unlock()
 	if cb == nil {
 		return false, nil
-	}
-	return cb(msg)
-}
-
-func (s *stubGateway) ReconcileBinding(_ context.Context, msg channels.InboundMessage) channels.BindingResult {
-	s.mu.Lock()
-	s.reconcileCount_++
-	cb := s.onReconcileBinding
-	s.mu.Unlock()
-	if cb == nil {
-		return channels.BindingUnverified
 	}
 	return cb(msg)
 }
@@ -1515,9 +1509,16 @@ func (s *stubGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 	s.dispatchCount_++
 	cb := s.onDispatch
 	dispatchErr := s.dispatchErr
+	startsFresh := s.startsFresh
+	if msg.OnSessionGone != nil {
+		s.freshOffered_++
+	}
 	s.mu.Unlock()
 	if cb != nil {
 		cb(msg)
+	}
+	if startsFresh != nil && msg.OnSessionGone != nil && startsFresh(msg) {
+		msg.OnSessionGone()
 	}
 	if dispatchErr != nil {
 		return nil, dispatchErr
@@ -2740,18 +2741,13 @@ func startingFreshNotices(fake *fakeSlackAPI) int {
 	return strings.Count(allText(fake.pathCalls("chat.postMessage")), "starts fresh")
 }
 
-// The starting-fresh notice is posted by the reply whose reconcile cleared the
-// thread's binding, and by no other.
+// The starting-fresh notice is posted by the reply whose send found the
+// thread's Session gone and cleared the binding, and by no other.
 func TestStartingFresh_PostedOnlyWhenTheBindingIsCleared(t *testing.T) {
-	for result, notices := range map[channels.BindingResult]int{
-		channels.BindingCleared:    1,
-		channels.BindingConfirmed:  0,
-		channels.BindingAbsent:     0,
-		channels.BindingUnverified: 0,
-	} {
-		t.Run(result.String(), func(t *testing.T) {
+	for name, cleared := range map[string]bool{"cleared": true, "kept": false} {
+		t.Run(name, func(t *testing.T) {
 			fake := newFakeSlackAPI()
-			gw := &stubGateway{onReconcileBinding: func(channels.InboundMessage) channels.BindingResult { return result }}
+			gw := &stubGateway{startsFresh: func(channels.InboundMessage) bool { return cleared }}
 			continuedThread(t, gw)
 			a, srv := newEventsAdapter(t, gw, fake.server(t).URL)
 
@@ -2759,52 +2755,47 @@ func TestStartingFresh_PostedOnlyWhenTheBindingIsCleared(t *testing.T) {
 			require.Eventually(t, func() bool { return gw.dispatchCount() == 1 }, flowWait, 20*time.Millisecond)
 			waitThreadIdle(t, a, "100.000")
 
-			require.Equal(t, notices, startingFreshNotices(fake))
-			require.Equal(t, 1, gw.reconcileCount())
-		})
-	}
-}
-
-// Every reply that continues a conversation reconciles its binding, so a
-// binding left unverified is reconciled again on the next reply, and a Session
-// lost after several turns is announced on the reply that finds it gone.
-func TestStartingFresh_EveryReplyReconcilesTheBinding(t *testing.T) {
-	for name, results := range map[string][]channels.BindingResult{
-		"unverified, then cleared": {channels.BindingUnverified, channels.BindingCleared},
-		"lost mid-conversation":    {channels.BindingConfirmed, channels.BindingConfirmed, channels.BindingCleared},
-		"cleared, then absent":     {channels.BindingCleared, channels.BindingAbsent},
-	} {
-		t.Run(name, func(t *testing.T) {
-			fake := newFakeSlackAPI()
-			var replies atomic.Int32
-			gw := &stubGateway{onReconcileBinding: func(channels.InboundMessage) channels.BindingResult {
-				return results[replies.Add(1)-1]
-			}}
-			continuedThread(t, gw)
-			a, srv := newEventsAdapter(t, gw, fake.server(t).URL)
-
-			for reply := range results {
-				sendEvent(t, srv, dmThreadEvent("U1", "and now?", fmt.Sprintf("%d.000", 201+reply), "100.000"))
-				require.Eventually(t, func() bool { return gw.dispatchCount() == reply+1 }, flowWait, 20*time.Millisecond)
-				waitThreadIdle(t, a, "100.000")
+			want := 0
+			if cleared {
+				want = 1
 			}
-
-			require.Equal(t, len(results), gw.reconcileCount())
-			require.Equal(t, 1, startingFreshNotices(fake), "the reply that cleared the binding posts the notice once")
+			require.Equal(t, want, startingFreshNotices(fake))
+			require.Equal(t, 1, gw.freshOffered())
 		})
 	}
 }
 
-// A reply that answers a paused task is using its Session: its binding is not
-// reconciled.
-func TestStartingFresh_ReplyToAPausedTaskIsNotReconciled(t *testing.T) {
+// Every reply that continues a conversation may find its Session gone, so a
+// Session lost after several turns is announced on the reply that finds it
+// gone, once.
+func TestStartingFresh_EveryReplyMayStartFresh(t *testing.T) {
+	results := []bool{false, false, true, false}
+	fake := newFakeSlackAPI()
+	var replies atomic.Int32
+	gw := &stubGateway{startsFresh: func(channels.InboundMessage) bool { return results[replies.Add(1)-1] }}
+	continuedThread(t, gw)
+	a, srv := newEventsAdapter(t, gw, fake.server(t).URL)
+
+	for reply := range results {
+		sendEvent(t, srv, dmThreadEvent("U1", "and now?", fmt.Sprintf("%d.000", 201+reply), "100.000"))
+		require.Eventually(t, func() bool { return gw.dispatchCount() == reply+1 }, flowWait, 20*time.Millisecond)
+		waitThreadIdle(t, a, "100.000")
+	}
+
+	require.Equal(t, len(results), gw.freshOffered())
+	require.Equal(t, 1, startingFreshNotices(fake), "the reply that cleared the binding posts the notice once")
+}
+
+// A reply that answers a paused task is using its Session: it never starts
+// fresh.
+func TestStartingFresh_ReplyToAPausedTaskNeverStartsFresh(t *testing.T) {
 	fake := newFakeSlackAPI()
 	gw := &stubGateway{
 		sendQueue: [][]channels.OutboundDelta{
 			{{Kind: channels.DeltaPrompt, TaskID: "task-1", Content: "Which account should I use?"}},
 			{{Content: "done"}, {Done: true}},
 		},
-		onReconcileBinding: func(channels.InboundMessage) channels.BindingResult { return channels.BindingCleared },
+		startsFresh: func(channels.InboundMessage) bool { return true },
 	}
 	a, srv := newEventsAdapter(t, gw, fake.server(t).URL)
 
@@ -2812,14 +2803,14 @@ func TestStartingFresh_ReplyToAPausedTaskIsNotReconciled(t *testing.T) {
 	sendEvent(t, srv, dmEvent("U1", "set me up", "970.000"))
 	fake.waitForPath(t, "chat.postMessage", 1)
 	waitThreadIdle(t, a, "970.000")
-	before := gw.reconcileCount()
+	before := gw.freshOffered()
 
 	sendEvent(t, srv, dmThreadEvent("U1", "the staging one", "971.000", "970.000"))
 	require.Eventually(t, func() bool { return gw.dispatchCount() == 2 }, flowWait, 50*time.Millisecond,
 		"the answer must reach the paused task")
 	waitThreadIdle(t, a, "970.000")
 
-	require.Equal(t, before, gw.reconcileCount())
+	require.Equal(t, before, gw.freshOffered())
 }
 
 // A top-level DM /usage keys a thread of its own, which has no Session, so
