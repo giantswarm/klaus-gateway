@@ -407,9 +407,15 @@ ran as (a collaborator through the thread's share):
 
 A runtime that crashed during the turn leaves the task open at the controller, and the thread's
 next message waits behind it. So every attempt after the first calls `RevertSession` before it
-reads the task: the controller restores a crashed runtime to its last snapshot and fails the
-interrupted task, which ends the turn with its failure note, and leaves any other Session
-unchanged. A caller who may not update the Session is refused, and the attempts go on.
+reads the task: where Substrate reports the runtime crashed, the controller restores it to its
+last snapshot and fails the interrupted task, which ends the turn with its failure note. It
+leaves any other Session unchanged. A caller who may not update the Session is refused, and the
+attempts go on.
+
+A lost worker pod is not such a crash: Substrate restores the runtime on another worker from its
+last snapshot, without the running task, and the controller keeps that task working. The thread
+then waits until someone stops the turn (`stop`), which cancels the task, or until the turn's
+deadline (30 min).
 
 Each attempt to pick the task up logs `record=turn_retry` with `reason=stream_lost` and the
 `task_id`, and counts in `turn_complete`'s `retries`. The thread's record of the task in flight stays meanwhile, so a
