@@ -701,18 +701,18 @@ func (c *Client) retryUnaccepted(ctx context.Context, sessionID string, send fun
 		if err == nil {
 			return nil
 		}
-		refusal := kagentRefusal(err)
-		if refusal["reason"] != reasonSendNotAccepted {
+		metadata := refusalMetadata(err)
+		if metadata["reason"] != reasonSendNotAccepted {
 			return err
 		}
-		if ms, parseErr := strconv.Atoi(refusal["retryAfterMs"]); parseErr == nil && ms > 0 {
+		if ms, parseErr := strconv.Atoi(metadata["retryAfterMs"]); parseErr == nil && ms > 0 {
 			wait = max(wait, time.Duration(ms)*time.Millisecond)
 		}
 		wait = min(wait, sendRetryMaxWait)
 		if time.Now().Add(wait).After(deadline) {
 			return err
 		}
-		c.logger.Info("a2a: the controller did not accept the message, sending it again", "session", sessionID, "state", refusal["state"], "wait", wait)
+		c.logger.Info("a2a: the controller did not accept the message, sending it again", "session", sessionID, "state", metadata["state"], "wait", wait)
 		select {
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), err)
@@ -842,7 +842,7 @@ func (c *Client) mapA2AError(ctx context.Context, err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case kagentRefusal(err)["reason"] == reasonTurnActive:
+	case refusalMetadata(err)["reason"] == reasonTurnActive:
 		return fmt.Errorf("%w: %s", ErrSessionBusy, err.Error())
 	case errors.Is(err, a2apkg.ErrUnauthorized):
 		ref := AgentRefFromContext(ctx)
@@ -865,10 +865,10 @@ const (
 	reasonSendNotAccepted = "KAGENT_SEND_NOT_ACCEPTED"
 )
 
-// kagentRefusal is the ErrorInfo metadata of an UnsupportedOperation refusal
+// refusalMetadata is the ErrorInfo metadata of an UnsupportedOperation refusal
 // err, nil for any other error. The ErrorInfo's own reason is the A2A
 // protocol's (UNSUPPORTED_OPERATION); kagent refines it in the metadata.
-func kagentRefusal(err error) map[string]string {
+func refusalMetadata(err error) map[string]string {
 	var refusal *a2apkg.Error
 	if !errors.Is(err, a2apkg.ErrUnsupportedOperation) || !errors.As(err, &refusal) {
 		return nil

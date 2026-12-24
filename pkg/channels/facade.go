@@ -137,28 +137,24 @@ func (r bindingResult) String() string {
 // thread was bound to when the turn was sent, and clears the binding when the
 // controller no longer has it: the thread keeps its agent, its initiator and
 // its grants, and its next start gets a fresh Session under a new request id
-// (clearBinding). The clear is the row's compare-and-set, so of the callers that find the same Session gone, on any
-// process sharing the store, one gets bindingCleared and the others
-// bindingAbsent. A collaborator's turn that holds neither the Session
-// creator's token nor a usable share cannot see the Session, so its binding
-// stays unverified rather than cleared.
-func (f *Facade) clearGoneBinding(ctx context.Context, msg InboundMessage, sessionID string) bindingResult {
-	result := f.clearBindingIfGone(ctx, msg, sessionID)
-	level := slog.LevelDebug
-	if result == bindingCleared {
-		level = slog.LevelInfo
-	}
-	slog.Log(ctx, level, "channels: thread's Session binding checked", "record", "binding_checked",
-		"channel", msg.Channel, "channel_id", msg.ChannelID, "thread", msg.ThreadID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "session", sessionID, "result", result)
-	return result
-}
-
-func (f *Facade) clearBindingIfGone(ctx context.Context, msg InboundMessage, sessionID string) bindingResult {
-	ctx = withOwnerAuth(ctx, msg)
-	ctx, cancel := context.WithTimeout(ctx, sessionCheckTimeout)
+// (clearBinding). The clear is the row's compare-and-set, so of the callers
+// that find the same Session gone, on any process sharing the store, one gets
+// bindingCleared and the others bindingAbsent. A collaborator's turn that
+// holds neither the Session creator's token nor a usable share cannot see the
+// Session, so its binding stays unverified rather than cleared.
+func (f *Facade) clearGoneBinding(ctx context.Context, msg InboundMessage, sessionID string) (result bindingResult) {
+	defer func() {
+		level := slog.LevelDebug
+		if result == bindingCleared {
+			level = slog.LevelInfo
+		}
+		slog.Log(ctx, level, "channels: thread's Session binding checked", "record", "binding_checked",
+			"channel", msg.Channel, "channel_id", msg.ChannelID, "thread", msg.ThreadID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "session", sessionID, "result", result)
+	}()
+	checkCtx, cancel := context.WithTimeout(withOwnerAuth(ctx, msg), sessionCheckTimeout)
 	defer cancel()
 	key := threadKey(msg.Channel, msg.ChannelID, msg.ThreadID)
-	entry, ok, err := f.Routes.Get(ctx, key)
+	entry, ok, err := f.Routes.Get(checkCtx, key)
 	if err != nil {
 		return bindingUnverified
 	}
@@ -166,28 +162,29 @@ func (f *Facade) clearBindingIfGone(ctx context.Context, msg InboundMessage, ses
 	if !ok || entry.AgentInstanceID != sessionID {
 		return bindingAbsent
 	}
-	ctx, ok = f.withSessionAuth(ctx, msg, entry)
+	checkCtx, ok = f.withSessionAuth(checkCtx, msg, entry)
 	if !ok {
 		return bindingUnverified
 	}
-	if _, err := f.Agent.GetSession(ctx, sessionID); err != nil {
-		if !pkga2a.IsNotFound(err) {
-			return bindingUnverified
-		}
-		var result bindingResult
-		clearSession := clearBinding(key, sessionID)
-		if err := f.Routes.Update(ctx, key, func(e *store.Entry, found bool) bool {
-			result = bindingAbsent
-			if found && e.AgentInstanceID == sessionID {
-				result = bindingCleared
-			}
-			return clearSession(e, found)
-		}); err != nil {
-			return bindingUnverified
-		}
-		return result
+	_, err = f.Agent.GetSession(checkCtx, sessionID)
+	if err == nil {
+		return bindingConfirmed
 	}
-	return bindingConfirmed
+	if !pkga2a.IsNotFound(err) {
+		return bindingUnverified
+	}
+	cleared := bindingAbsent
+	clearSession := clearBinding(key, sessionID)
+	if err := f.Routes.Update(checkCtx, key, func(e *store.Entry, found bool) bool {
+		cleared = bindingAbsent
+		if found && e.AgentInstanceID == sessionID {
+			cleared = bindingCleared
+		}
+		return clearSession(e, found)
+	}); err != nil {
+		return bindingUnverified
+	}
+	return cleared
 }
 
 // sessionCheckTimeout bounds the controller lookup of clearGoneBinding and
@@ -198,10 +195,9 @@ const sessionCheckTimeout = 3 * time.Second
 // binding — the thread keeps its agent, its initiator and its grants — so the
 // next turn starts a fresh session, under a new request id (clearBinding).
 // Used when the conversation's history has become unusable (the model API
-// rejects it on every turn). Returns false when
-// no kagent client is configured or the thread has no binding, and
-// ErrShareUnavailable on a collaborator's turn that holds neither the
-// session creator's token nor a usable share.
+// rejects it on every turn). Returns false when no kagent client is configured
+// or the thread has no binding, and ErrShareUnavailable on a collaborator's
+// turn that holds neither the session creator's token nor a usable share.
 func (f *Facade) ResetSession(ctx context.Context, msg InboundMessage) (bool, error) {
 	if f == nil || f.Agent == nil || f.Routes == nil {
 		return false, nil
