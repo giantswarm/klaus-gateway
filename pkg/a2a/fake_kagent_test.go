@@ -69,7 +69,9 @@ type fakeKagent struct {
 	// session, answered to its creator as FailedPrecondition.
 	shareRefusal string
 	refuse       error // returned by SendStreamingMessage and SubscribeToTask
-	createState  apiv1.RuntimeState
+	// refuseSends are returned by the next sends, one each, before refuse.
+	refuseSends []error
+	createState apiv1.RuntimeState
 	// permitted, when set, is the controller's RBAC answer: per caller (the
 	// authorization metadata, "Bearer <token>"), the namespaces whose Agents
 	// they may list and use. A caller it does not name may use none. Unset,
@@ -293,7 +295,7 @@ func (f *fakeKagent) SendMessage(ctx context.Context, request *a2apb.SendMessage
 	metadataValues, _ := metadata.FromIncomingContext(ctx)
 	f.requestExtensions = metadataValues.Get("a2a-extensions")
 	f.sent = append(f.sent, message)
-	refusal, busy := f.refuse, f.busy
+	refusal, busy := f.nextRefusal(), f.busy
 	f.mu.Unlock()
 	if refusal != nil {
 		return nil, refusal
@@ -333,7 +335,7 @@ func (f *fakeKagent) SendStreamingMessage(req *a2apb.SendMessageRequest, stream 
 	}
 	f.mu.Lock()
 	f.sent = append(f.sent, msg)
-	busy, events, refuse := f.busy, f.events, f.refuse
+	busy, events, refuse := f.busy, f.events, f.nextRefusal()
 	f.mu.Unlock()
 	if refuse != nil {
 		return refuse
@@ -353,6 +355,17 @@ func (f *fakeKagent) SendStreamingMessage(req *a2apb.SendMessageRequest, stream 
 	return nil
 }
 
+// nextRefusal is what the send in hand is refused with, nil for none. The
+// caller holds f.mu.
+func (f *fakeKagent) nextRefusal() error {
+	if len(f.refuseSends) == 0 {
+		return f.refuse
+	}
+	next := f.refuseSends[0]
+	f.refuseSends = f.refuseSends[1:]
+	return next
+}
+
 // unsupportedOperation mirrors the a2a-go gRPC error shape of
 // a2a.ErrUnsupportedOperation: FailedPrecondition with the protocol's
 // ErrorInfo reason.
@@ -361,13 +374,25 @@ func unsupportedOperation(msg string) error {
 }
 
 // turnActive mirrors kagent's refusal of a send while an earlier turn is
-// open: the protocol's unsupported operation, refined by the ErrorInfo
-// metadata reason KAGENT_TURN_ACTIVE.
+// open.
 func turnActive() error {
-	st, err := status.New(codes.FailedPrecondition, "resource conflict").WithDetails(&errdetails.ErrorInfo{
+	return kagentRefusal("resource conflict", map[string]string{"reason": "KAGENT_TURN_ACTIVE"})
+}
+
+// sendNotAccepted mirrors kagent's refusal of a send that never reached the
+// runtime, because it is recovering from a crash.
+func sendNotAccepted() error {
+	return kagentRefusal("input was not accepted; the runtime is recovering from a crash",
+		map[string]string{"reason": "KAGENT_SEND_NOT_ACCEPTED", "state": "RECOVERING", "retryAfterMs": "1"})
+}
+
+// kagentRefusal is the protocol's unsupported operation, refined by the
+// ErrorInfo metadata kagent sets.
+func kagentRefusal(msg string, metadata map[string]string) error {
+	st, err := status.New(codes.FailedPrecondition, msg).WithDetails(&errdetails.ErrorInfo{
 		Reason:   "UNSUPPORTED_OPERATION",
 		Domain:   a2apkg.ProtocolDomain,
-		Metadata: map[string]string{"reason": "KAGENT_TURN_ACTIVE"},
+		Metadata: metadata,
 	})
 	if err != nil {
 		return status.Error(codes.Internal, err.Error())

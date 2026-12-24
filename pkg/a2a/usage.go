@@ -7,9 +7,9 @@ import "encoding/json"
 // in the metadata of the status update that ends an execution (completed,
 // input-required, failed or canceled), and a2a-go merges it into the stored
 // task's metadata. A BYO runtime reports none unless it implements the
-// extension. The value covers
-// the whole task lifetime: a task that pauses and resumes continues from the
-// total persisted on it, so a later value replaces an earlier one.
+// extension. The value covers the whole task lifetime: a task that pauses and
+// resumes continues from the total persisted on it, so a later value replaces
+// an earlier one.
 const UsageExtensionURI = "https://kagent.dev/extensions/usage/v1"
 
 // TaskUsage is the payload stored under UsageExtensionURI. CachedInputTokens

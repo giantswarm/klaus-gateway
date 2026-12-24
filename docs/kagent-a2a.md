@@ -268,11 +268,15 @@ thread to exactly one session:
 
 The controller runs one task per session at a time. A send it refuses because a turn is still
 open carries the ErrorInfo metadata reason `KAGENT_TURN_ACTIVE`, and surfaces to the channel as
-the "still working" notice; the gateway goes by that reason, never by the refusal's text. Any
-other refusal of the send is the turn's failure, sent once. An idle Session stays `READY`: the
+the "still working" notice; the gateway goes by that reason, never by the refusal's text. A send
+refused with `KAGENT_SEND_NOT_ACCEPTED` never reached the runtime, which was busy with idle work
+or had crashed: the gateway sends the same message, with the same message id, again for up to
+30 seconds, waiting the refusal's `retryAfterMs` first and doubling the wait up to two seconds.
+Any other refusal of the send is the turn's failure, sent once. An idle Session stays `READY`: the
 controller suspends its runtime underneath it, and the next send resumes it, so the gateway
 never resumes a Session. A Session whose runtime crashed is recovered by the controller on the
-next send when the installation turns on kagent's `config.sessions.automaticRecovery`; one that
+next send, answered `KAGENT_SEND_NOT_ACCEPTED` until the runtime is back, when the installation
+turns on kagent's `config.sessions.automaticRecovery`; one that
 reads `FAILED` is the end of that conversation for the gateway.
 
 **"Starting fresh" and resets.** The controller answers a new task's send into a conversation

@@ -209,6 +209,43 @@ func TestClient_Stream_OnlyTheTurnActiveReasonIsBusy(t *testing.T) {
 	require.Zero(t, f.callCount("GetSession"), "a refused send asks nothing more of the controller")
 }
 
+// A send the controller did not accept never reached the runtime, so the same
+// message goes out again, under the same message id, until it is accepted.
+func TestClient_ResendsWhatTheControllerDidNotAccept(t *testing.T) {
+	message := a2apkg.NewMessage(a2apkg.MessageRoleUser, a2apkg.NewTextPart("hi"))
+	for name, send := range map[string]func(*pkga2a.Client) error{
+		"stream": func(client *pkga2a.Client) error {
+			_, err := streamMessage(asUser(t.Context(), userToken), client, message)
+			return err
+		},
+		"send": func(client *pkga2a.Client) error {
+			_, err := client.SendMessage(asUser(t.Context(), userToken), sessionID, message, nil)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := readyFake(t)
+			f.refuseSends = []error{sendNotAccepted(), sendNotAccepted()}
+			require.NoError(t, send(f.serve(t, pkga2a.Config{})))
+			require.Len(t, f.sent, 3)
+			for _, sent := range f.sent {
+				require.Equal(t, message.ID, sent.ID)
+			}
+		})
+	}
+}
+
+func streamMessage(ctx context.Context, client *pkga2a.Client, message *a2apkg.Message) ([]a2apkg.Event, error) {
+	var events []a2apkg.Event
+	for event, err := range client.Stream(ctx, sessionID, message) {
+		if err != nil {
+			return events, err
+		}
+		events = append(events, event)
+	}
+	return events, nil
+}
+
 // streamErr runs one turn and returns the events before the error, and the
 // error.
 func streamErr(t *testing.T, client *pkga2a.Client, text string) ([]a2apkg.Event, error) {

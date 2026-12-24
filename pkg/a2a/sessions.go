@@ -32,8 +32,9 @@ func (s Session) Ready() bool {
 	return s.State == apiv1.RuntimeState_RUNTIME_STATE_READY.String()
 }
 
-// sessionReadyTimeout bounds the wait for a freshly created session to reach READY: the controller converges it synchronously, so the
-// poll only covers a create that was interrupted and retried.
+// sessionReadyTimeout bounds the wait for a freshly created session to reach
+// READY: the controller converges it synchronously, so the poll only covers a
+// create that was interrupted and retried.
 const sessionReadyTimeout = 90 * time.Second
 
 // sessionPollInterval is the GetSession cadence while waiting for READY.
