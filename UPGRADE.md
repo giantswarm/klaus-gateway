@@ -24,7 +24,9 @@ installation on agent-platform 4.x stays on the previous gateway line.
   need `HarnessService`: the gateway has not called `ListHarnesses` since 4.6.2, whatever the
   4.2.0 note below says.
 - A crashed Session is recovered by the controller on the next send only with kagent's
-  `config.sessions.automaticRecovery` on (agent-platform 2.0 turns it on). Without it the
+  `config.sessions.automaticRecovery` on (agent-platform 2.0 turns it on). The gateway sends a
+  message the controller did not accept (`KAGENT_SEND_NOT_ACCEPTED`) again for up to 30 seconds,
+  so the person's message survives the recovery. Without the setting the
   Session reads `FAILED` and the thread's turns fail until the person resets the conversation.
   The gateway no longer resumes Sessions: an idle Session stays `READY` and the next send
   resumes its runtime.
@@ -32,10 +34,13 @@ installation on agent-platform 4.x stays on the previous gateway line.
   notice and runs on a fresh Session in the same turn, as before, but the check now runs only
   when the controller refuses the send with `TaskNotFound`, not as a `GetSession` before every
   reply. The routing store needs no migration.
-- Token counts (`usage`, the turn record's `input_tokens`, `output_tokens` and `total_tokens`) come from kagent's usage extension
-  (`https://kagent.dev/extensions/usage/v1`), which the kagent, claude and codex runtimes
-  write; a BYO runtime reports no usage unless it implements the extension. Output tokens now include reasoning tokens, so dashboards on the turn's output
+- Token counts (`usage`, the turn record's `input_tokens`, `output_tokens` and `total_tokens`)
+  come from kagent's usage extension (`https://kagent.dev/extensions/usage/v1`), which the
+  kagent, claude and codex runtimes write; a BYO runtime reports no usage unless it implements
+  the extension. Output tokens now include reasoning tokens, so dashboards on the turn's output
   tokens may read higher for reasoning models.
+- The log record of a thread's Session check is `binding_checked`, in place of
+  `binding_reconciled`.
 
 ## 4.24.0 - gateway replicas spread across nodes
 

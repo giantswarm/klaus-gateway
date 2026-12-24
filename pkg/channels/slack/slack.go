@@ -1729,7 +1729,7 @@ func (a *Adapter) dispatchFrom(ctx context.Context, msg channels.InboundMessage,
 	// task is using its Session.
 	if !opener && task == nil {
 		threadID := msg.ThreadID
-		msg.StartingFresh = func() { a.postStartingFreshNotice(ctx, slackChannel, threadID) }
+		msg.OnSessionGone = func() { a.postStartingFreshNotice(ctx, slackChannel, threadID) }
 	}
 	return a.runTurn(ctx, msg, slackChannel, msg.MessageID, initiator, task, agentSource, turnHooks{
 		onFailure: func(err error) { a.postDispatchFailureNote(ctx, slackChannel, msg.ThreadID, msg.Attachments, err) },

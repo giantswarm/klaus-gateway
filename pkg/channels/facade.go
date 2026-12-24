@@ -135,26 +135,25 @@ func (r bindingResult) String() string {
 
 // clearGoneBinding asks the controller for sessionID, the Session msg's
 // thread was bound to when the turn was sent, and clears the binding when the
-// controller no longer has it: the thread keeps its
-// agent, its initiator and its grants, and its next start gets a fresh Session
-// under a new request id (clearBinding). The clear is the row's
-// compare-and-set, so of the callers that find the same Session gone, on any
+// controller no longer has it: the thread keeps its agent, its initiator and
+// its grants, and its next start gets a fresh Session under a new request id
+// (clearBinding). The clear is the row's compare-and-set, so of the callers that find the same Session gone, on any
 // process sharing the store, one gets bindingCleared and the others
 // bindingAbsent. A collaborator's turn that holds neither the Session
 // creator's token nor a usable share cannot see the Session, so its binding
 // stays unverified rather than cleared.
 func (f *Facade) clearGoneBinding(ctx context.Context, msg InboundMessage, sessionID string) bindingResult {
-	result := f.checkBinding(ctx, msg, sessionID)
+	result := f.clearBindingIfGone(ctx, msg, sessionID)
 	level := slog.LevelDebug
 	if result == bindingCleared {
 		level = slog.LevelInfo
 	}
-	slog.Log(ctx, level, "channels: thread's Session binding reconciled", "record", "binding_reconciled",
+	slog.Log(ctx, level, "channels: thread's Session binding checked", "record", "binding_checked",
 		"channel", msg.Channel, "channel_id", msg.ChannelID, "thread", msg.ThreadID, "subject", cmp.Or(msg.SenderEmail, msg.SenderID), "session", sessionID, "result", result)
 	return result
 }
 
-func (f *Facade) checkBinding(ctx context.Context, msg InboundMessage, sessionID string) bindingResult {
+func (f *Facade) clearBindingIfGone(ctx context.Context, msg InboundMessage, sessionID string) bindingResult {
 	ctx = withOwnerAuth(ctx, msg)
 	ctx, cancel := context.WithTimeout(ctx, sessionCheckTimeout)
 	defer cancel()
@@ -606,7 +605,7 @@ const bindingWriteTimeout = 5 * time.Second
 // a missing Agent. GetSession tells them apart: when the Session is gone, the
 // binding is cleared (clearGoneBinding) and the message is sent once more, on a
 // fresh Session. The turn whose write cleared the binding runs
-// msg.StartingFresh first; a turn that finds the thread bound elsewhere
+// msg.OnSessionGone first; a turn that finds the thread bound elsewhere
 // already goes on that binding without it.
 func (f *Facade) sendViaA2A(ctx context.Context, msg InboundMessage) (<-chan OutboundDelta, error) {
 	sessionID, deltas, err := f.sendOnSession(ctx, msg)
@@ -615,8 +614,8 @@ func (f *Facade) sendViaA2A(ctx context.Context, msg InboundMessage) (<-chan Out
 	}
 	switch f.clearGoneBinding(ctx, msg, sessionID) {
 	case bindingCleared:
-		if msg.StartingFresh != nil {
-			msg.StartingFresh()
+		if msg.OnSessionGone != nil {
+			msg.OnSessionGone()
 		}
 	case bindingAbsent:
 	default:

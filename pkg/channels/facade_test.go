@@ -820,7 +820,7 @@ func TestFacade_SendIntoAGoneSessionStartsFresh(t *testing.T) {
 	key := store.Key{Channel: "slack", ChannelID: "C1", ThreadID: "1700.0001"}
 	freshStarts := func(msg *channels.InboundMessage) *int {
 		var n int
-		msg.StartingFresh = func() { n++ }
+		msg.OnSessionGone = func() { n++ }
 		return &n
 	}
 
@@ -946,7 +946,7 @@ func TestFacade_GoneSessionIsClearedOnceAcrossReplicas(t *testing.T) {
 	for i, replica := range replicas {
 		wg.Go(func() {
 			msg := slackMsg("still there?")
-			msg.StartingFresh = func() { started.Add(1) }
+			msg.OnSessionGone = func() { started.Add(1) }
 			ch, err := replica.SendCompletion(t.Context(), msg)
 			if err == nil {
 				for range ch {

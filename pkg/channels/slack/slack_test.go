@@ -1266,7 +1266,7 @@ type stubGateway struct {
 	usageByThread map[string]channels.SessionUsage
 	// startsFresh, when set, decides per send whether the facade found the
 	// thread's Session gone and its own write cleared the binding: the send
-	// then runs msg.StartingFresh before its deltas.
+	// then runs msg.OnSessionGone before its deltas.
 	startsFresh func(channels.InboundMessage) bool
 	// onResetSession, when set, backs ResetSession; nil reports the reset as
 	// unavailable (false, nil).
@@ -1478,7 +1478,7 @@ func (s *stubGateway) sendCauseList() []error {
 	return append([]error(nil), s.sendCauses...)
 }
 
-// freshOffered counts the sends that carried a StartingFresh hook: the
+// freshOffered counts the sends that carried an OnSessionGone hook: the
 // replies the facade may tell that the conversation starts fresh.
 func (s *stubGateway) freshOffered() int {
 	s.mu.Lock()
@@ -1508,15 +1508,15 @@ func (s *stubGateway) SendCompletion(ctx context.Context, msg channels.InboundMe
 	cb := s.onDispatch
 	dispatchErr := s.dispatchErr
 	startsFresh := s.startsFresh
-	if msg.StartingFresh != nil {
+	if msg.OnSessionGone != nil {
 		s.freshOffered_++
 	}
 	s.mu.Unlock()
 	if cb != nil {
 		cb(msg)
 	}
-	if startsFresh != nil && msg.StartingFresh != nil && startsFresh(msg) {
-		msg.StartingFresh()
+	if startsFresh != nil && msg.OnSessionGone != nil && startsFresh(msg) {
+		msg.OnSessionGone()
 	}
 	if dispatchErr != nil {
 		return nil, dispatchErr

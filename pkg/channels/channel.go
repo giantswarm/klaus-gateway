@@ -94,11 +94,11 @@ type InboundMessage struct {
 	// transaction that records the task. It may run again on a store conflict.
 	// It must only mutate the entry and perform no I/O.
 	UpdateTaskRecord func(*store.Entry) error `json:"-"`
-	// StartingFresh runs when the turn finds that the controller no longer
+	// OnSessionGone runs when the turn finds that the controller no longer
 	// has the thread's Session and its own write cleared the binding, before
 	// the message goes out again on a fresh Session: once across the
 	// processes sharing the store.
-	StartingFresh func() `json:"-"`
+	OnSessionGone func() `json:"-"`
 
 	Channel   string
 	ChannelID string
