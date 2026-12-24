@@ -48,6 +48,9 @@ type AgentClient interface {
 	StartSession(ctx context.Context, agentRef, requestID, name string, grant workspaces.Grant) (pkga2a.Session, error)
 	// GetSession returns a session; pkga2a.ErrSessionNotFound when gone.
 	GetSession(ctx context.Context, id string) (pkga2a.Session, error)
+	// RevertSession restores a session whose runtime crashed, which fails the
+	// turn the crash interrupted; any other session stays unchanged.
+	RevertSession(ctx context.Context, id string) error
 	// DeleteSession removes a session; a missing one is not an error.
 	DeleteSession(ctx context.Context, id string) error
 	// CreateShare mints a read-write share of a session, which only its
@@ -841,7 +844,7 @@ func (f *Facade) streamTask(ctx context.Context, key store.Key, sessionID string
 				if cause == nil {
 					cause = errStreamEnded
 				}
-				if ev, n, s, picked := f.pickUp(ctx, key, taskID, cause, &retry); picked {
+				if ev, n, s, picked := f.pickUp(ctx, key, sessionID, taskID, cause, &retry); picked {
 					stop()
 					next, stop = n, s
 					event, streamErr, more = ev, nil, true
@@ -1009,14 +1012,36 @@ func (f *Facade) readTask(ctx context.Context, taskID a2apkg.TaskID) (*a2apkg.Ta
 	return f.Agent.GetTask(rctx, taskID)
 }
 
+// sessionRevertTimeout bounds one revert of a crashed Session.
+const sessionRevertTimeout = 30 * time.Second
+
+// revertCrashed has the controller restore sessionID's runtime if it crashed,
+// so the read that follows finds taskID failed. A refusal, as for a
+// collaborator whose share may not update the Session, leaves the task as it is.
+func (f *Facade) revertCrashed(ctx context.Context, sessionID string, taskID a2apkg.TaskID) {
+	ctx, cancel := context.WithTimeout(ctx, sessionRevertTimeout)
+	defer cancel()
+	if err := f.Agent.RevertSession(ctx, sessionID); err != nil {
+		slog.Warn("channels: the Session of the turn's broken stream could not be reverted",
+			"session", sessionID, "task_id", string(taskID), "error", err)
+	}
+}
+
 // pickUp picks taskID up again after the turn's stream broke with cause, as
 // the identity on ctx: the one the turn ran with, a collaborator through the
 // thread's share. Every attempt is a retry of the turn; a failed one is tried
 // again after retry's wait, until it fails in a lasting way or ctx ends
 // (false). It returns the first event and the pull functions of the rest.
-func (f *Facade) pickUp(ctx context.Context, key store.Key, taskID a2apkg.TaskID, cause error, retry *backoff) (a2apkg.Event, func() (a2apkg.Event, error, bool), func(), bool) {
+//
+// A task whose runtime crashed stays open at the controller until its Session
+// is reverted, and the thread's next message waits for this turn, so every
+// attempt after the first asks for that (revertCrashed).
+func (f *Facade) pickUp(ctx context.Context, key store.Key, sessionID string, taskID a2apkg.TaskID, cause error, retry *backoff) (a2apkg.Event, func() (a2apkg.Event, error, bool), func(), bool) {
 	for retry.wait(ctx) {
 		noteStreamLost(ctx, key, taskID, cause)
+		if retry.delay > 0 {
+			f.revertCrashed(ctx, sessionID, taskID)
+		}
 		event, next, stop, err := f.pickUpOnce(ctx, taskID)
 		if err == nil {
 			return event, next, stop, true

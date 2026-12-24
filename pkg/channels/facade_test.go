@@ -70,6 +70,11 @@ type fakeAgent struct {
 	subscribed      []a2apkg.TaskID
 	subscribedOn    []string
 
+	// reverted are the Sessions RevertSession was asked for; onRevert, when
+	// set, runs on each and is its answer.
+	reverted []string
+	onRevert func() error
+
 	streamCtx       context.Context
 	streamed        []*a2apkg.Message
 	streamedOn      []string
@@ -251,6 +256,16 @@ func (a *fakeAgent) StartSession(ctx context.Context, agentRef, requestID, name 
 	a.sessions[inst.ID] = inst
 	a.byRequest[requestID] = inst.ID
 	return inst, nil
+}
+
+func (a *fakeAgent) RevertSession(_ context.Context, id string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.reverted = append(a.reverted, id)
+	if a.onRevert != nil {
+		return a.onRevert()
+	}
+	return nil
 }
 
 func (a *fakeAgent) GetSession(_ context.Context, id string) (pkga2a.Session, error) {

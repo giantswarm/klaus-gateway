@@ -306,6 +306,8 @@ func (k *ownedKagent) GetSession(ctx context.Context, id string) (pkga2a.Session
 	return pkga2a.Session{ID: id, State: "RUNTIME_STATE_READY"}, nil
 }
 
+func (k *ownedKagent) RevertSession(context.Context, string) error { return nil }
+
 func (k *ownedKagent) DeleteSession(ctx context.Context, _ string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()

@@ -166,6 +166,20 @@ func (c *Client) GetSession(ctx context.Context, id string) (Session, error) {
 	return session, nil
 }
 
+// RevertSession restores a Session whose runtime crashed to its last snapshot,
+// which fails the turn the crash interrupted. The controller leaves a Session
+// whose runtime did not crash unchanged.
+func (c *Client) RevertSession(ctx context.Context, id string) error {
+	callCtx, err := c.serviceCtx(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err = c.sessions.RevertSession(callCtx, &apiv1.RevertSessionRequest{SessionId: id}); err != nil {
+		return fmt.Errorf("a2a: revert Session %s: %w", id, err)
+	}
+	return nil
+}
+
 // DeleteSession removes the session so the conversation can start over. A
 // missing session is success: it is gone either way.
 func (c *Client) DeleteSession(ctx context.Context, id string) error {

@@ -1073,6 +1073,9 @@ func TestClient_GetAndDeleteSession(t *testing.T) {
 	require.Equal(t, sessionID, session.ID)
 	require.True(t, session.Ready())
 
+	require.NoError(t, client.RevertSession(ctx, sessionID))
+	require.Equal(t, 1, f.callCount("RevertSession"))
+
 	require.NoError(t, client.DeleteSession(ctx, sessionID))
 	require.Equal(t, []string{sessionID}, f.deleted)
 	_, err = client.GetSession(ctx, sessionID)

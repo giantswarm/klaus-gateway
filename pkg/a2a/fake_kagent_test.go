@@ -706,6 +706,20 @@ func (f *fakeKagent) GetSession(ctx context.Context, req *apiv1.GetSessionReques
 	return &apiv1.GetSessionResponse{Session: session}, nil
 }
 
+func (f *fakeKagent) RevertSession(ctx context.Context, req *apiv1.RevertSessionRequest) (*apiv1.RevertSessionResponse, error) {
+	f.record(ctx, "RevertSession")
+	if _, err := creator(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	session, err := f.ownedSession(ctx, req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	return &apiv1.RevertSessionResponse{Session: session}, nil
+}
+
 func (f *fakeKagent) DeleteSession(ctx context.Context, req *apiv1.DeleteSessionRequest) (*apiv1.DeleteSessionResponse, error) {
 	f.record(ctx, "DeleteSession")
 	if _, err := creator(ctx); err != nil {

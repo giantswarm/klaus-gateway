@@ -260,12 +260,52 @@ func TestFacade_BrokenStreamPicksTheTaskUpAgain(t *testing.T) {
 				require.Len(t, agent.streamed, 1, "the message is never sent again")
 				require.Len(t, agent.subscribed, tc.subscribed)
 				require.Equal(t, tc.retries, timer.Retries())
+				require.Len(t, agent.reverted, max(tc.retries-1, 0), "every attempt after the first reverts a crashed Session")
 				records := retries()
 				require.Len(t, records, tc.retries)
 				for _, r := range records {
 					require.Equal(t, "stream_lost", r["reason"])
 					require.Equal(t, string(taskInfo.TaskID), r["task_id"])
 				}
+			})
+		})
+	}
+}
+
+// A runtime that crashed leaves its task working at the controller until the
+// Session is reverted, so the turn ends with the task's failure instead of
+// holding the thread's queue until its deadline. A refused revert leaves the
+// attempts going.
+func TestFacade_CrashedRuntimeIsRevertedAndEndsTheTurn(t *testing.T) {
+	task := func(state a2apkg.TaskState) *a2apkg.Task {
+		return &a2apkg.Task{ID: taskInfo.TaskID, ContextID: taskInfo.ContextID, Status: a2apkg.TaskStatus{State: state}}
+	}
+	for name, refused := range map[string]int{"reverted at once": 0, "refused at first": 1} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				agent := newFakeAgent(submitted())
+				agent.tailErr = errors.New("server closed the stream without sending trailers")
+				agent.reads = []taskRead{{task: task(a2apkg.TaskStateWorking)}}
+				agent.subscribeEvents = []a2apkg.Event{task(a2apkg.TaskStateWorking)}
+				agent.onRevert = func() error {
+					if len(agent.reverted) <= refused {
+						return errors.New("rpc error: code = PermissionDenied desc = denied")
+					}
+					agent.reads = []taskRead{{task: task(a2apkg.TaskStateFailed)}}
+					return nil
+				}
+				f, _ := newSharingFacade(t, agent)
+
+				start := time.Now()
+				deltas, _, err := sendTimed(t, f, slackMsg("count to a thousand"))
+				require.NoError(t, err)
+
+				_, done, turnErr := answerOf(deltas)
+				require.Error(t, turnErr)
+				require.False(t, done)
+				require.Len(t, agent.streamed, 1, "the message is never sent again")
+				require.Len(t, agent.reverted, refused+1)
+				require.Equal(t, []time.Duration{10 * time.Second, 30 * time.Second}[refused], time.Since(start))
 			})
 		})
 	}
