@@ -1238,6 +1238,11 @@ notice per agent and destination within `refusals.window` (24 h): later refusals
 that message with the new count and time, and the first refusal after it posts a new one. A
 second destination of the same agent is a second notice. Nothing goes through Alertmanager.
 
+On Substrate 2.0 a hostname outside the agent's egress policy does not resolve in the sandbox
+(`NXDOMAIN`), so the connection never reaches the egress and no notice is sent. A connection to
+an IP address the policy does not allow is still refused by the egress and noticed
+(agent-substrate/substrate#3228).
+
 - **Remedy.** The notice words it as the Dev Portal's Session alert does
   (`plugins/agent-platform/src/lib/egressCopy.ts` in giantswarm/backstage,
   giantswarm/giantswarm#38814), by the runtime of the Agent's Harness (`spec.harnessRef`; the

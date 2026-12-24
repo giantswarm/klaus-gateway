@@ -41,6 +41,9 @@ installation on agent-platform 4.x stays on the previous gateway line.
   tokens may read higher for reasoning models.
 - The log record of a thread's Session check is `binding_checked`, in place of
   `binding_reconciled`.
+- With Substrate 2.0, the egress refusal notices (`refusals.enabled`) no longer cover hostnames:
+  the sandbox does not resolve a hostname outside the agent's egress policy, so the egress sees
+  no connection to refuse. Refused IP addresses are still noticed.
 
 ## 4.24.0 - gateway replicas spread across nodes
 
